@@ -1048,6 +1048,7 @@ class TelegramBot:
         last_error: Exception | None = None
         max_attempts = op.max_attempts if isinstance(op.max_attempts, int) and op.max_attempts > 0 else None
         while True:
+            topic_missing_exc: Exception | None = None
             for candidate in candidates:
                 await self._wait_for_chat_send_slot(op.route.chat_id)
                 try:
@@ -1111,12 +1112,20 @@ class TelegramBot:
                         or "topic_deleted" in msg_lower
                         or "topic_closed" in msg_lower
                     ):
+                        # ops-641.3: Telegram reports existing topics as missing
+                        # transiently (mostly seconds after creation), and only
+                        # for some senders; ask the other senders before
+                        # concluding the topic is gone.
                         logger.warning(
-                            "Topic deleted/closed for route=%s: %s",
+                            "Topic reported deleted/closed for route=%s by sender %d/%d: %s",
                             op.route,
+                            candidates.index(candidate) + 1,
+                            len(candidates),
                             exc,
                         )
-                        raise _TopicDeletedError(op.route) from exc
+                        topic_missing_exc = exc
+                        last_error = exc
+                        continue
                     raise
                 except TelegramError as exc:
                     attempt += 1
@@ -1131,6 +1140,8 @@ class TelegramBot:
                     last_error = exc
                     break
             else:
+                if topic_missing_exc is not None:
+                    raise _TopicDeletedError(op.route) from topic_missing_exc
                 if last_error is not None:
                     raise last_error
                 raise RuntimeError("All Telegram sender candidates failed")
@@ -1264,37 +1275,56 @@ class TelegramBot:
         priority: int,
         max_attempts: int | None = None,
     ):
-        await self._ensure_transport_worker()
-        future = asyncio.get_running_loop().create_future()
-        self._increment_pending_chat_ops(route.chat_id)
-        await self._transport_queue.put(
-            _TransportEnvelope(
-                priority=priority,
-                sequence=self._next_transport_sequence(),
-                op=_TransportSendOp(
-                    route=route,
-                    text=text,
-                    disable_notification=disable_notification,
-                    parse_mode=parse_mode,
-                    reply_to_message_id=reply_to_message_id,
-                    fallback_bot=fallback_bot,
-                    max_attempts=max_attempts,
-                    future=future,
-                ),
+        # ops-641.3: a "topic missing" answer is often transient (103 of 151
+        # such answers 2026-11-28..12-01 were followed by successful sends to
+        # the same topic). Re-check after delays, outside the shared transport
+        # worker, before dropping a live agent's route state.
+        confirm_delays = tuple(getattr(self, "_topic_missing_confirm_delays", (3.0, 10.0)))
+        check = 0
+        while True:
+            await self._ensure_transport_worker()
+            future = asyncio.get_running_loop().create_future()
+            self._increment_pending_chat_ops(route.chat_id)
+            await self._transport_queue.put(
+                _TransportEnvelope(
+                    priority=priority,
+                    sequence=self._next_transport_sequence(),
+                    op=_TransportSendOp(
+                        route=route,
+                        text=text,
+                        disable_notification=disable_notification,
+                        parse_mode=parse_mode,
+                        reply_to_message_id=reply_to_message_id,
+                        fallback_bot=fallback_bot,
+                        max_attempts=max_attempts,
+                        future=future,
+                    ),
+                )
             )
-        )
-        try:
-            return await future
-        except _TopicDeletedError:
-            logger.warning(
-                "Topic deleted for route=%s — dropping route state and sending bounce-backs",
-                route,
-            )
-            await self._drop_route_state(route, terminal_status="failed")
-            await self._send_bounce_backs_for_dead_agent(route)
-            return None
-        finally:
-            await self._maybe_stop_transport_worker()
+            try:
+                return await future
+            except _TopicDeletedError:
+                if check < len(confirm_delays):
+                    delay = float(confirm_delays[check])
+                    check += 1
+                    logger.warning(
+                        "Topic reported missing for route=%s; re-checking in %.1fs (%d/%d) before dropping route state",
+                        route,
+                        delay,
+                        check,
+                        len(confirm_delays),
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                logger.warning(
+                    "Topic deleted for route=%s — dropping route state and sending bounce-backs",
+                    route,
+                )
+                await self._drop_route_state(route, terminal_status="failed")
+                await self._send_bounce_backs_for_dead_agent(route)
+                return None
+            finally:
+                await self._maybe_stop_transport_worker()
 
     async def _enqueue_delete_topic(
         self,
