@@ -11459,6 +11459,110 @@ class TelegramBot:
             model_defaults=self._config.model_effort_levels,
             environ=os.environ, session_env=env_override,
         ), {**os.environ, **(env_override or {})})
+        child_lineage: tuple[str, ...] | None = None
+        normalized_lineage_name = normalize_lineage_name(lineage_name)
+        if normalized_lineage_name:
+            parent_lineage = self._ensure_state_lineage(
+                parent_state,
+                # A fork of a foreign session_source belongs under the LAUNCHER in the tree,
+                # never under the source session's own lineage.
+                session_id=(parent_state.session_id if launcher_lineage else None)
+                or source_session_id
+                or parent_state.session_id,
+            )
+            child_lineage = parent_lineage + (normalized_lineage_name,)
+            # Children inherit the parent's root_team_key — only trunk generates
+            # a new timestamp-based key. The agent_name is always computed fresh.
+            default_agent_name = agent_name_for_lineage(child_lineage)
+            parent_team_key = self._get_parent_team_key(parent_state)
+            team_name = (team_name or "").strip() or parent_team_key or root_team_key_for_lineage(child_lineage)
+            agent_name = (agent_name or "").strip() or default_agent_name
+            if not (team_name or "").strip():
+                team_name = root_team_key_for_lineage(child_lineage)
+            if not _SAFE_AGENT_IDENTITY_RE.fullmatch(agent_name.lower()):
+                raise ValueError("agent_name must be hash-prefixed stable identity")
+            if agent_name != default_agent_name:
+                # ops-641.3: parent and ancestor lookups (search_team, bootstraps,
+                # SendInboxMessage from children) recompute names from the lineage,
+                # so an explicit agent_name that differed from the lineage-derived
+                # one was unreachable under the name its children used. The leaf
+                # now carries the explicit name, so both are the same name.
+                expected_prefix = default_agent_name.split("-", 1)[0] + "-"
+                leaf = agent_name[len(expected_prefix):] if agent_name.startswith(expected_prefix) else ""
+                if not leaf or agent_name_for_lineage(parent_lineage + (leaf,)) != agent_name:
+                    raise ValueError(
+                        f"agent_name {agent_name!r} must be {expected_prefix!r} (this parent's "
+                        "lineage hash) followed by a lowercase slug; nothing was launched"
+                    )
+                normalized_lineage_name = leaf
+                child_lineage = parent_lineage + (leaf,)
+            # Collision detection is based on current bindings, not merely on
+            # inbox-file existence. Deleted topics intentionally leave inbox
+            # files behind so backlog can survive until the same identity is
+            # respawned.
+            is_auto_generated = bool(
+                re.match(r"^F\d+$", normalized_lineage_name, re.IGNORECASE)
+            )
+            if team_name and agent_name:
+                inbox_path = (
+                    Path.home() / ".claude" / "teams" / team_name
+                    / "inboxes" / f"{agent_name}.json"
+                )
+                agent_key = self._team_worker_key(team_name, agent_name)
+                projection_is_bound = False
+                if agent_key is not None:
+                    projection_is_bound = (
+                        self._resolve_route_inbox_target(
+                            team_name=team_name,
+                            agent_name=agent_name,
+                        ) is not None
+                        or self._resolve_team_worker_record(
+                            team_name=team_name,
+                            agent_name=agent_name,
+                        ) is not None
+                    )
+                if inbox_path.exists() and projection_is_bound:
+                    if is_auto_generated:
+                        # Auto-increment: try F2, F3, ... until we find a free name
+                        counter = int(normalized_lineage_name[1:])
+                        for attempt in range(100):
+                            counter += 1
+                            candidate_name = f"F{counter}"
+                            candidate_lineage = parent_lineage + (candidate_name,)
+                            _, candidate_agent = self._default_team_projection(candidate_lineage)
+                            candidate_inbox = (
+                                Path.home() / ".claude" / "teams" / team_name
+                                / "inboxes" / f"{candidate_agent}.json"
+                            )
+                            candidate_bound = (
+                                self._resolve_route_inbox_target(
+                                    team_name=team_name,
+                                    agent_name=candidate_agent,
+                                ) is not None
+                                or self._resolve_team_worker_record(
+                                    team_name=team_name,
+                                    agent_name=candidate_agent,
+                                ) is not None
+                            )
+                            if not candidate_inbox.exists() or not candidate_bound:
+                                # Found a free name — update everything
+                                normalized_lineage_name = candidate_name
+                                child_lineage = candidate_lineage
+                                agent_name = candidate_agent
+                                # Update the parent's fork counter so next auto-gen starts from here
+                                parent_state.child_fork_count = counter
+                                self._persist_state_for_route(parent_state.route)
+                                break
+                        else:
+                            raise RuntimeError(
+                                f"Agent name collision: could not find a free auto-generated name "
+                                f"after 100 attempts in team '{team_name}'."
+                            )
+                    else:
+                        raise RuntimeError(
+                            f"Agent name collision: '{agent_name}' already exists in team '{team_name}'. "
+                            f"Choose a different name for this child agent."
+                        )
         if is_fork:
             if not source_session_id or not source_uuid:
                 raise RuntimeError("Cannot create fork child topic: source session head is unavailable")
@@ -11537,95 +11641,6 @@ class TelegramBot:
                 child_route=child_route,
                 is_fork=is_fork,
             )
-        child_lineage: tuple[str, ...] | None = None
-        normalized_lineage_name = normalize_lineage_name(lineage_name)
-        if normalized_lineage_name:
-            parent_lineage = self._ensure_state_lineage(
-                parent_state,
-                # A fork of a foreign session_source belongs under the LAUNCHER in the tree,
-                # never under the source session's own lineage.
-                session_id=(parent_state.session_id if launcher_lineage else None)
-                or source_session_id
-                or parent_state.session_id,
-            )
-            child_lineage = parent_lineage + (normalized_lineage_name,)
-            # Children inherit the parent's root_team_key — only trunk generates
-            # a new timestamp-based key. The agent_name is always computed fresh.
-            default_agent_name = agent_name_for_lineage(child_lineage)
-            parent_team_key = self._get_parent_team_key(parent_state)
-            team_name = (team_name or "").strip() or parent_team_key or root_team_key_for_lineage(child_lineage)
-            agent_name = (agent_name or "").strip() or default_agent_name
-            if not (team_name or "").strip():
-                team_name = root_team_key_for_lineage(child_lineage)
-            if not _SAFE_AGENT_IDENTITY_RE.fullmatch(agent_name.lower()):
-                raise ValueError("agent_name must be hash-prefixed stable identity")
-            # Collision detection is based on current bindings, not merely on
-            # inbox-file existence. Deleted topics intentionally leave inbox
-            # files behind so backlog can survive until the same identity is
-            # respawned.
-            is_auto_generated = bool(
-                re.match(r"^F\d+$", normalized_lineage_name, re.IGNORECASE)
-            )
-            if team_name and agent_name:
-                inbox_path = (
-                    Path.home() / ".claude" / "teams" / team_name
-                    / "inboxes" / f"{agent_name}.json"
-                )
-                agent_key = self._team_worker_key(team_name, agent_name)
-                projection_is_bound = False
-                if agent_key is not None:
-                    projection_is_bound = (
-                        self._resolve_route_inbox_target(
-                            team_name=team_name,
-                            agent_name=agent_name,
-                        ) is not None
-                        or self._resolve_team_worker_record(
-                            team_name=team_name,
-                            agent_name=agent_name,
-                        ) is not None
-                    )
-                if inbox_path.exists() and projection_is_bound:
-                    if is_auto_generated:
-                        # Auto-increment: try F2, F3, ... until we find a free name
-                        counter = int(normalized_lineage_name[1:])
-                        for attempt in range(100):
-                            counter += 1
-                            candidate_name = f"F{counter}"
-                            candidate_lineage = parent_lineage + (candidate_name,)
-                            _, candidate_agent = self._default_team_projection(candidate_lineage)
-                            candidate_inbox = (
-                                Path.home() / ".claude" / "teams" / team_name
-                                / "inboxes" / f"{candidate_agent}.json"
-                            )
-                            candidate_bound = (
-                                self._resolve_route_inbox_target(
-                                    team_name=team_name,
-                                    agent_name=candidate_agent,
-                                ) is not None
-                                or self._resolve_team_worker_record(
-                                    team_name=team_name,
-                                    agent_name=candidate_agent,
-                                ) is not None
-                            )
-                            if not candidate_inbox.exists() or not candidate_bound:
-                                # Found a free name — update everything
-                                normalized_lineage_name = candidate_name
-                                child_lineage = candidate_lineage
-                                agent_name = candidate_agent
-                                # Update the parent's fork counter so next auto-gen starts from here
-                                parent_state.child_fork_count = counter
-                                self._persist_state_for_route(parent_state.route)
-                                break
-                        else:
-                            raise RuntimeError(
-                                f"Agent name collision: could not find a free auto-generated name "
-                                f"after 100 attempts in team '{team_name}'."
-                            )
-                    else:
-                        raise RuntimeError(
-                            f"Agent name collision: '{agent_name}' already exists in team '{team_name}'. "
-                            f"Choose a different name for this child agent."
-                        )
         # Clear dropped key if name is being reused (respawn)
         await self._activate_route_session(child_state, child_session_id or None)
         team_env = self._build_team_worker_env(
@@ -13294,6 +13309,14 @@ class TelegramBot:
             inherit_hooks=inherit_hooks,
         )
         child_route: TelegramRoute = created["child_route"]
+        if self._get_state(child_route, create=False) is None:
+            # ops-641.3: the route was dropped while the topic was being set up
+            # (Telegram reported it missing). Fail the call itself rather than
+            # returning "launched" for a child that can never run.
+            raise RuntimeError(
+                f"child topic {child_route.thread_id} was lost during launch "
+                "(Telegram reported it missing); nothing was started, launch again"
+            )
         child_service_message_id: int | None = created["child_service_message_id"]
         child_link: str | None = created["child_link"]
         team_name = str(created.get("team_name") or team_name or "").strip() or None
