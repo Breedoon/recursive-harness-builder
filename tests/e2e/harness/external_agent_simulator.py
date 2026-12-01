@@ -131,7 +131,7 @@ class FakeHelperRunner:
         output = io.StringIO()
         with patch.object(helper, "MissionMutex", FakeMutex), patch.object(helper, "DotBrowser", FakeBrowser), \
              patch.object(helper.DotFlow, "prepare", fake_prepare), patch.object(helper.DotFlow, "fill_and_send", fake_fill), \
-             patch.object(helper, "load_json", return_value={}), patch.object(helper, "time", clock), \
+             patch.object(helper, "load_json", return_value={"profile_display_sha256": "a" * 64, "expected_model_label": "simulated", "plan_label": "simulated"}), patch.object(helper, "time", clock), \
              patch("sys.stdin", io.StringIO(input_text or "")), contextlib.redirect_stdout(output):
             return helper.main(["--pending-file", str(self.root / "pending.json"), *argv[2:]])
 
