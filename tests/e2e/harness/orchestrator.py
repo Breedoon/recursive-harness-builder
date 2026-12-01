@@ -75,23 +75,7 @@ class ForumRegistry:
             return False
 
     async def _create(self, lane: str) -> int:
-        from telethon import functions, types, utils
-        bot = await self._bot(lane)
-        created = await self.client(functions.channels.CreateChannelRequest(
-            title=f"OBS E2E {lane} {self.run_dir.name}-{uuid.uuid4().hex[:6]}",
-            about="Isolated OBS E2E harness test forum", megagroup=True, forum=True))
-        channel = next((chat for chat in created.chats if isinstance(chat, types.Channel)), None)
-        if channel is None:
-            raise HarnessError("forum creation returned no channel")
-        await self.client(functions.channels.InviteToChannelRequest(channel=channel, users=[bot]))
-        await self.client(functions.channels.EditAdminRequest(
-            channel=channel, user_id=bot, rank="obs-e2e-bot",
-            admin_rights=types.ChatAdminRights(change_info=True, delete_messages=True, ban_users=True,
-                                              invite_users=True, pin_messages=True, manage_topics=True, other=True)))
-        chat_id = int(utils.get_peer_id(channel))
-        if not await self._probe(chat_id, bot):
-            raise HarnessError("new lane forum failed membership/admin probe")
-        return chat_id
+        raise HarnessError(f"existing authorized test forum required for {lane}; chat creation is not authorized")
 
     async def ensure(self) -> dict:
         # StringSession does not persist entity access hashes: populate this client's cache.
