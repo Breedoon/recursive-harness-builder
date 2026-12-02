@@ -422,3 +422,15 @@ async def test_route_pruning_off_when_age_eviction_disabled(bot):
 
     assert await bot._prune_idle_claude_processes() == 0
     assert trunk.disconnect_calls == []
+
+
+@pytest.mark.asyncio
+async def test_route_with_live_cli_children_is_kept(bot, monkeypatch):
+    import obs_agent.telegram as tg
+
+    bot._config.claude_idle_evict_seconds = 60
+    _, manager = _idle_route(bot, 1, idle_for=3600)
+    monkeypatch.setattr(tg, "_cli_has_child_processes", lambda state: True)
+
+    assert await bot._prune_idle_claude_processes() == 0
+    assert manager.disconnect_calls == []
