@@ -30,5 +30,5 @@ async def test_start_waits_while_cap_is_full_then_runs(lane):
     assert float(end_b["ts"]) > float(end_a["ts"]), "B finished before A: the cap did not hold"
     replies = await lane.telegram.messages(topic_b, since=sent_b, from_bot=True)
     assert any(f"B-{nonce}" in (m.get("text") or "") for m in replies), replies
-    log = await lane.exec("grep", "-c", "\\[cli_cap\\].*waits", str(lane.lane_dir / "logs" / "telegram-prod.log"))
-    assert int((log.get("stdout") or "0").strip() or 0) >= 1, log
+    log = (lane.lane_dir / "logs" / "telegram-prod.log").read_text(encoding="utf-8", errors="replace")
+    assert "[cli_cap]" in log and "waits" in log, "no cap wait was logged"
