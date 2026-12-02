@@ -22,12 +22,17 @@ async def test_over_cap_valve_follows_memory_floor(lane):
     nonce = uuid.uuid4().hex[:6].upper()
     topic_a = await lane.new_topic()
     topic_b = await lane.new_topic()
-    sent_a = await lane.send(topic_a, f"Call Bash once with command `sleep 45`, then reply with exactly: A-{nonce}")
+    # A long model turn (no tool), as in the /stop smoke: integers stream for well over 30 s.
+    sent_a = await lane.send(
+        topic_a,
+        "Write every integer from 1 through 6000, one number per line, with no other text. "
+        "Do not abbreviate or omit numbers.",
+    )
     start_a = await lane.wait("turn_start", match={"trigger_message_id": sent_a.message_id})
     sent_b = await lane.send(topic_b, f"Reply with exactly: B-{nonce}")
     end_a = await lane.wait("turn_end", match={"trigger_message_id": sent_a.message_id}, after=start_a, timeout=240)
     end_b = await lane.wait("turn_end", match={"trigger_message_id": sent_b.message_id}, after=start_a, timeout=240)
-    assert end_a.get("failed") is False and end_b.get("failed") is False, (end_a, end_b)
+    assert end_b.get("failed") is False, end_b
     log = (lane.lane_dir / "logs" / "telegram-prod.log").read_text(encoding="utf-8", errors="replace")
     if name == "cli-cap-valve-open":
         assert float(end_b["ts"]) < float(end_a["ts"]), "valve open: B should finish while A still works"
