@@ -76,6 +76,31 @@ async def _collect_events(runner, message):
     return events
 
 
+class TestTurnPriority:
+    @pytest.mark.parametrize("direct,pending,expected", [
+        (True, [], True),
+        (False, [], False),
+        (False, [QueuedMessage(text="inbox")], False),
+        (False, [QueuedMessage(text="human", direct_human=True)], False),
+    ])
+    @patch("obs_agent.session.SessionManager.get_client")
+    async def test_trigger_and_pending_classification(self, mock_get_client, config, direct, pending, expected):
+        from obs_agent.session import SessionManager
+
+        msg = MagicMock()
+        msg.content = [TextBlock(text="ok")]
+        msg.session_id = None
+        client = _make_mock_client([msg])
+        mock_get_client.return_value = client
+        state = HookState()
+        manager = SessionManager(config=config, hook_state=state)
+        seen = []
+        manager.set_turn_foreground = lambda foreground: seen.append(foreground)
+        runner = ConversationRunner(manager, state, config, pending_messages=pending, direct_human=direct)
+        await _collect_events(runner, "trigger")
+        assert seen == [expected, False]
+
+
 # --- drain_queue ---
 
 
@@ -500,6 +525,28 @@ class TestRunnerPendingMessages:
 
 
 class TestRunnerContinuation:
+    @pytest.mark.parametrize("first,queued,expected", [
+        (True, [QueuedMessage(text="inbox")], [True, False, False]),
+        (False, [QueuedMessage(text="human", direct_human=True)], [False, True, False]),
+        (False, [QueuedMessage(text="inbox"), QueuedMessage(text="human", direct_human=True)], [False, False, False]),
+    ])
+    @patch("obs_agent.session.SessionManager.get_client")
+    async def test_continuation_reclassifies_turn(self, mock_get_client, config, first, queued, expected):
+        from obs_agent.session import SessionManager
+        mock_msg = MagicMock()
+        mock_msg.content = [TextBlock(text="ok")]
+        mock_msg.session_id = None
+        client = _make_mock_client([mock_msg])
+        mock_get_client.return_value = client
+        state = HookState()
+        for message in queued:
+            state.message_queue.put_nowait(message)
+        manager = SessionManager(config=config, hook_state=state)
+        seen = []
+        manager.set_turn_foreground = lambda foreground: seen.append(foreground)
+        await _collect_events(ConversationRunner(manager, state, config, direct_human=first), "trigger")
+        assert seen == expected
+
     @patch("obs_agent.session.SessionManager.get_client")
     async def test_continuation_processes_queued(self, mock_get_client, config):
         call_count = 0

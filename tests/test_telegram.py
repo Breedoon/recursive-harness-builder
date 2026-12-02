@@ -138,6 +138,30 @@ def _attach_live_client(state, client) -> None:
     state.session_manager._connected = True
 
 class TestTimezoneAndSenderIdentity:
+    @pytest.mark.parametrize("user_id,is_bot,expected", [
+        (227177188, False, True), (1350518665, False, True),
+        (227177188, True, False), (227177188, None, False), (12345, False, False),
+    ])
+    async def test_only_direct_owner_messages_are_foreground(self, config, user_id, is_bot, expected):
+        bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
+        update = _make_update("hello", user_id=user_id)
+        update.effective_user.is_bot = is_bot
+        with patch.object(bot, "_run_and_send", new=AsyncMock()) as run_mock:
+            await bot._process_message("hello", update, _make_context(), pre_sent_status_message_ids=[999])
+        assert run_mock.await_args.kwargs["trigger_message"].direct_human is expected
+        assert run_mock.await_args.kwargs["direct_human"] is expected
+
+    @pytest.mark.asyncio
+    async def test_auto_delivery_does_not_inherit_human_priority(self, config):
+        bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
+        state = _state(bot)
+        state.pending_messages = [QueuedMessage("background"), QueuedMessage("human", direct_human=True)]
+        with patch.object(bot, "_bot_for_state", return_value=object()), patch.object(bot, "_run_and_send", new=AsyncMock()) as run_mock:
+            await bot._deliver_background_queue(state)
+        run_mock.assert_awaited_once()
+        assert run_mock.await_args.kwargs["trigger_message"].direct_human
+        assert not run_mock.await_args.kwargs.get("direct_human", False)
+
     def test_schedule_times_render_in_warsaw(self, config):
         bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
         route = TelegramRoute(chat_id=67890, thread_id=42)

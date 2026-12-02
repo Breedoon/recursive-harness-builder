@@ -2624,7 +2624,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def _upstream_headers(self, upstream: str = ANTHROPIC_UPSTREAM) -> dict:
         h = {}
         for k, v in self.headers.items():
-            if k.lower() not in ("host", "content-length", "accept-encoding"):
+            if k.lower() not in ("host", "content-length", "accept-encoding", "x-obs-turn-key"):
                 h[k] = v
         h["host"] = urlparse(upstream).netloc
         # Don't request compression — we need to parse SSE for usage stats.
@@ -2723,6 +2723,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     "status": None, "usage": None, "error": None}
         post_bytes = None
         info = {}
+        spark_turn = False
         try:
             # M3: undo the CLI's billing-hash mutation of an earlier message
             # (see restore_cch_placeholder). raw_body itself stays untouched so
@@ -2765,6 +2766,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
             # Resolve OBS shorthand and strip context-window suffix before sending upstream.
             clean_model = _normalize_model_name(raw_model)
+            spark_turn = clean_model.lower().startswith("local-sparks-")
             if clean_model != raw_model:
                 data["model"] = clean_model
 
@@ -2804,6 +2806,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         log(f"local compaction request: {info['local_compact']}")
                 except Exception as e:
                     log(f"local compaction share error, sending as-is: {e}")
+            if spark_turn:
+                from obs_agent.turn_priority import HEADER, priority
+                data["priority"] = priority(self.headers.get(HEADER))
+                info["turn_priority"] = data["priority"]
             if not is_local:
                 try:
                     info["volatile_pin"] = pin_volatile_config(data)
@@ -2868,7 +2874,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
             # its historical pass-through-to-Anthropic behaviour. But a local body
             # carries the gate credential, so sniff the raw bytes rather than
             # forwarding that credential to a third party.
-            if _RAW_LOCAL_MODEL_RE.search(raw_body):
+            if spark_turn:
+                fallback = json.loads(raw_body)
+                fallback.update(model=clean_model, priority="background")
+                body = json.dumps(fallback, separators=(",", ":")).encode()
+                route_label, log_model = "local", clean_model
+                info = {"turn_priority": "background"}
+            elif _RAW_LOCAL_MODEL_RE.search(raw_body):
                 if not LOCAL_UPSTREAM:
                     stats["local_unconfigured"] += 1
                     log("unparseable local-* body and no local upstream — refusing")
@@ -2945,7 +2957,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                      ("action", "billing", "strings", "reminders", "git_status",
                       "tools", "metadata", "effort_stripped", "schema_sanitized",
                       "dynamic_boundary", "ws_trimmed", "volatile_pin", "ttl_pin", "cache_key",
-                      "local_compact", "media_floor", "max_tokens")
+                      "local_compact", "media_floor", "max_tokens", "turn_priority")
                      if isinstance(info, dict) and k in info},
             # which proxy code produced these bytes (load-time hash, short)
             "proxy_source": _LOADED_SOURCE_SHA256[:12],

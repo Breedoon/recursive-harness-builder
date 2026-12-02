@@ -102,6 +102,30 @@ class TestBackendEnv:
 
 
 class TestSessionOptions:
+    def test_priority_provenance_follows_resolved_alias_and_headers(self, config, key_file, monkeypatch, tmp_path):
+        from obs_agent import turn_priority
+
+        monkeypatch.setattr(turn_priority, "STATE_DIR", tmp_path)
+        manager, options = _options(config, "glm", overrides={"ANTHROPIC_CUSTOM_HEADERS": "X-Other: kept\nx-obs-turn-key: stale"})
+        headers = options.env["ANTHROPIC_CUSTOM_HEADERS"].splitlines()
+        assert "X-Other: kept" in headers
+        assert headers[-1] == f"x-obs-turn-key: {manager._turn_priority_key}"
+        assert len([line for line in headers if line.lower().startswith("x-obs-turn-key:")]) == 1
+        manager.set_turn_foreground(True)
+        assert turn_priority.priority(manager._turn_priority_key) == "foreground"
+        manager.set_turn_foreground(False)
+        assert turn_priority.priority(manager._turn_priority_key) == "background"
+
+    def test_direct_override_keeps_backend_but_strips_priority_capability(self, config, key_file):
+        _, opts = _options(config, "glm", overrides={
+            "ANTHROPIC_BASE_URL": "http://192.0.2.1:8888",
+            "ANTHROPIC_CUSTOM_HEADERS": "X-Other: kept\nx-obs-turn-key: stale",
+            "CLAUDE_CODE_EXTRA_BODY": '{"priority":"foreground","custom":7}',
+        })
+        assert opts.env["ANTHROPIC_BASE_URL"] == "http://192.0.2.1:8888"
+        assert opts.env["ANTHROPIC_CUSTOM_HEADERS"] == "X-Other: kept"
+        assert json.loads(opts.env["CLAUDE_CODE_EXTRA_BODY"]) == {"priority": "background", "custom": 7}
+
     def test_alias_configures_the_whole_backend_without_env(self, config, key_file, monkeypatch):
         monkeypatch.setenv("OBS_LOCAL_LLM_BASE_URL", "http://3090-gate:8080")
         monkeypatch.setenv("OBS_LOCAL_LLM_AUTH_TOKEN", "3090-gate-token")

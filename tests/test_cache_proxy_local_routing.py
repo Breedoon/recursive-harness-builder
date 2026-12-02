@@ -18,7 +18,9 @@ Properties under test:
 """
 
 import json
+import os
 import socket
+import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -54,7 +56,7 @@ class _Recorder:
         self.requests: list[dict] = []
 
 
-def _make_stub_upstream(recorder: _Recorder, *, stream: bool = False):
+def _make_stub_upstream(recorder: _Recorder, *, stream: bool = False, complete: bool = False):
     """Start a stub Anthropic-shaped upstream. Returns (base_url, shutdown)."""
 
     class Handler(BaseHTTPRequestHandler):
@@ -68,7 +70,24 @@ def _make_stub_upstream(recorder: _Recorder, *, stream: bool = False):
                 "raw_body": raw,
                 "headers": {k.lower(): v for k, v in self.headers.items()},
             })
-            if stream:
+            if stream and complete:
+                events = [
+                    {"type": "message_start", "message": {"type": "message", "role": "assistant",
+                     "id": "msg_fixture", "model": "local-sparks-glm", "content": [], "stop_reason": None,
+                     "stop_sequence": None, "usage": {"input_tokens": 9, "output_tokens": 1}}},
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "OK"}},
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                     "usage": {"output_tokens": 1}},
+                    {"type": "message_stop"},
+                ]
+                payload = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(payload)
+            elif stream:
                 payload = (
                     b'event: message_start\n'
                     b'data: {"type":"message_start","message":{"usage":'
@@ -133,6 +152,142 @@ def _body(model: str, *, stream: bool = False) -> dict:
 
 
 # ── 1. Upstream selection by model ────────────────────────────────────────
+
+
+class TestTurnPriority:
+    async def test_real_cli_reuses_client_without_reusing_foreground(self, proxy_server, monkeypatch, tmp_path):
+        import asyncio
+        from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
+        from obs_agent import turn_priority
+
+        monkeypatch.setattr(turn_priority, "STATE_DIR", tmp_path)
+        rec = _Recorder()
+        url, shutdown = _make_stub_upstream(rec, stream=True, complete=True)
+        monkeypatch.setattr(cache_proxy, "LOCAL_UPSTREAM", url)
+        key = "e" * 32
+        for name in tuple(os.environ):
+            if name.startswith(("ANTHROPIC_", "CLAUDE", "OBS_", "CACHE_PROXY_")):
+                monkeypatch.delenv(name)
+        env = {"HOME": str(tmp_path), "ANTHROPIC_BASE_URL": proxy_server, "ANTHROPIC_AUTH_TOKEN": "synthetic",
+               "ANTHROPIC_CUSTOM_HEADERS": f"{turn_priority.HEADER}: {key}",
+               "ANTHROPIC_DEFAULT_HAIKU_MODEL": "local-sparks-glm", "ANTHROPIC_SMALL_FAST_MODEL": "local-sparks-glm",
+               "CLAUDE_CODE_MAX_RETRIES": "0", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+               "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
+        opts = ClaudeAgentOptions(model="local-sparks-glm", env=env, cwd=str(tmp_path), max_turns=1,
+                                  tools=[], setting_sources=[])
+        try:
+            async with asyncio.timeout(35), ClaudeSDKClient(opts) as cli:
+                for foreground, prompt in [(True, "Synthetic first turn"), (False, "Synthetic second turn")]:
+                    turn_priority.set_foreground(key, foreground)
+                    await cli.query(prompt)
+                    async for _ in cli.receive_response():
+                        pass
+        finally:
+            turn_priority.set_foreground(key, False)
+            shutdown()
+        messages = [json.loads(r["raw_body"]) for r in rec.requests if r["path"].split("?", 1)[0] == "/v1/messages"]
+        assert len(messages) >= 2
+        assert messages[0]["priority"] == "foreground" and messages[-1]["priority"] == "background"
+
+    def test_real_cli_sends_priority_header(self, proxy_server, monkeypatch, tmp_path):
+        from obs_agent import turn_priority
+
+        monkeypatch.setattr(turn_priority, "STATE_DIR", tmp_path)
+        rec = _Recorder()
+        url, shutdown = _make_stub_upstream(rec, stream=True)
+        monkeypatch.setattr(cache_proxy, "LOCAL_UPSTREAM", url)
+        key = "c" * 32
+        turn_priority.set_foreground(key, True)
+        cli = Path(sys.executable).parents[1] / "lib/python3.12/site-packages/claude_agent_sdk/_bundled/claude"
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE", "OBS_", "CACHE_PROXY_"))}
+        env.update({"HOME": str(tmp_path), "ANTHROPIC_BASE_URL": proxy_server,
+                    "ANTHROPIC_AUTH_TOKEN": "synthetic", "ANTHROPIC_CUSTOM_HEADERS": f"{turn_priority.HEADER}: {key}",
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "local-sparks-glm", "ANTHROPIC_SMALL_FAST_MODEL": "local-sparks-glm",
+                    "CLAUDE_CODE_MAX_RETRIES": "0", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                    "ENABLE_CLAUDEAI_MCP_SERVERS": "false"})
+        try:
+            try:
+                subprocess.run([str(cli), "-p", "Reply OK", "--model", "local-sparks-glm",
+                                "--no-session-persistence", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'],
+                               env=env, cwd=tmp_path, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12, check=False)
+            except subprocess.TimeoutExpired:
+                pass  # The intentionally minimal stub does not finish a response.
+        finally:
+            shutdown()
+            turn_priority.set_foreground(key, False)
+        assert rec.requests
+        assert json.loads(rec.requests[0]["raw_body"])["priority"] == "foreground"
+        assert turn_priority.HEADER not in rec.requests[0]["headers"]
+
+    @pytest.mark.parametrize("model", ["local-sparks-glm", " glm "])
+    def test_spark_proxy_fails_background_and_uses_live_turn_provenance(self, proxy_server, monkeypatch, tmp_path, model):
+        from obs_agent import turn_priority
+
+        monkeypatch.setattr(turn_priority, "STATE_DIR", tmp_path)
+        rec = _Recorder()
+        url, shutdown = _make_stub_upstream(rec)
+        monkeypatch.setattr(cache_proxy, "LOCAL_UPSTREAM", url)
+        key = "a" * 32
+        body = _body(model)
+        body["priority"] = "foreground"
+        try:
+            for marker in (False, True, False):
+                turn_priority.set_foreground(key, marker)
+                response = httpx.post(proxy_server + "/v1/messages", json=body,
+                                      headers={turn_priority.HEADER: key}, timeout=10)
+                assert response.status_code == 200
+            response = httpx.post(proxy_server + "/v1/messages", json=body, timeout=10)
+            assert response.status_code == 200
+        finally:
+            shutdown()
+        assert [json.loads(request["raw_body"])["priority"] for request in rec.requests] == [
+            "background", "foreground", "background", "background"
+        ]
+        assert all(turn_priority.HEADER not in request["headers"] for request in rec.requests)
+
+    def test_normalization_failure_cannot_forward_caller_foreground(self, proxy_server, monkeypatch):
+        def fail(_):
+            raise ValueError("synthetic normalization failure")
+        rec = _Recorder()
+        url, shutdown = _make_stub_upstream(rec)
+        monkeypatch.setattr(cache_proxy, "LOCAL_UPSTREAM", url)
+        monkeypatch.setattr(cache_proxy, "normalize_request", fail)
+        try:
+            body = {**_body(" glm "), "priority": "foreground"}
+            assert httpx.post(proxy_server + "/v1/messages", json=body, timeout=10).status_code == 200
+        finally:
+            shutdown()
+        forwarded = json.loads(rec.requests[0]["raw_body"])
+        assert forwarded["model"].startswith("local-sparks-")
+        assert forwarded["priority"] == "background"
+
+    def test_revoke_rejects_stale_file_when_unlink_fails(self, monkeypatch, tmp_path):
+        from obs_agent import turn_priority
+
+        monkeypatch.setattr(turn_priority, "STATE_DIR", tmp_path)
+        key = "d" * 32
+        turn_priority.set_foreground(key, True)
+        assert turn_priority.priority(key) == "foreground"
+        def fail(*args, **kwargs):
+            raise PermissionError("synthetic read-only state")
+        with monkeypatch.context() as m:
+            m.setattr(Path, "unlink", fail)
+            turn_priority.set_foreground(key, False)
+        assert (tmp_path / key).exists()
+        assert turn_priority.priority(key) == "background"
+
+    def test_stale_malformed_or_absent_provenance_is_background(self, monkeypatch, tmp_path):
+        from obs_agent import turn_priority
+
+        monkeypatch.setattr(turn_priority, "STATE_DIR", tmp_path)
+        key = "b" * 32
+        assert turn_priority.priority(None) == "background"
+        assert turn_priority.priority("../bad") == "background"
+        (tmp_path / key).write_text('{"pid":99999999,"start":"1"}')
+        assert turn_priority.priority(key) == "background"
+        (tmp_path / key).write_text("not-json")
+        assert turn_priority.priority(key) == "background"
 
 
 class TestLocalUpstreamSelection:

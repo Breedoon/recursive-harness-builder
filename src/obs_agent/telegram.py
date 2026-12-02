@@ -10132,6 +10132,7 @@ class TelegramBot:
         triggered_schedule_id: str | None = None,
         suppress_completion_summary: bool = False,
         quiet_error: bool = False,
+        direct_human: bool = False,
     ) -> _RunOutcome:
         pending_messages = list(state.pending_messages)
         if extra_pending:
@@ -10194,6 +10195,7 @@ class TelegramBot:
             state.hook_state,
             self._config,
             pending_messages=pending_messages,
+            direct_human=direct_human,
         )
 
         def _store_remaining_pending() -> None:
@@ -10861,6 +10863,8 @@ class TelegramBot:
             text=annotated_user_text,
             telegram_message_id=update.effective_message.message_id,
             reply_to_message_id=reply_to_message_id,
+            direct_human=(update.effective_user.id in (227177188, 1350518665)
+                          and getattr(update.effective_user, "is_bot", None) is False),
         )
         if lock.locked() or state.busy:
             state.hook_state.message_queue.put_nowait(incoming)
@@ -10916,6 +10920,7 @@ class TelegramBot:
                     bot=context.bot,
                     trigger_message=incoming,
                     trigger_status_message_ids=trigger_status_message_ids,
+                    direct_human=incoming.direct_human,
                 )
                 logger.info("[process_message] _run_and_send returned route=%s", route)
         finally:
