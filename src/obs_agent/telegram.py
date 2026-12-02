@@ -296,6 +296,7 @@ class _ObservabilityChunk:
 
 _CLI_CAP_WAIT_SECONDS = 2.0
 _CLI_CAP_MAX_WAIT_SECONDS = 600.0
+_IDLE_KILL_SETTLE_SECONDS = 2.0
 
 
 def _cli_has_child_processes(state: "TelegramSessionState") -> bool:
@@ -905,6 +906,7 @@ class TelegramBot:
         self._schedule_poller_task: asyncio.Task | None = None
         self._idle_evict_task: asyncio.Task | None = None
         self._cli_slots_pending = 0
+        self._idle_kill_tasks: set[asyncio.Task] = set()
         self._cli_hang_task: asyncio.Task | None = None
         # Loop-stall fix (2026-10-21): last head uuid validated by a per-stream-event
         # refresh, per session. Turn/done/post_run refreshes always re-validate.
@@ -3161,60 +3163,79 @@ class TelegramBot:
         pruned = await self._prune_idle_task_processes(completing_task_id=completing_task_id)
         return pruned + await self._prune_idle_route_processes(completing_task_id=completing_task_id)
 
+    def _evictable_idle_state(
+        self,
+        state: TelegramSessionState,
+        active_task_ids: set[str],
+        *,
+        completing_task_id: str | None = None,
+    ) -> bool:
+        """An idle route whose CLI may be closed: not working, nothing waiting, no live children."""
+        if state.busy or state.hook_state.execution_active:
+            return False
+        if state.pending_messages or state.inbox_wake_pending:
+            return False
+        lock = self._route_locks.get(state.route)
+        if lock is not None and lock.locked():
+            return False
+        if not state.session_manager.has_connected_client() or _cli_has_child_processes(state):
+            return False
+        task_id = self._fork_task_by_child_route.get(state.route)
+        record = self._fork_tasks_by_id.get(task_id) if task_id else None
+        return record is None or not self._is_fork_task_running(
+            record, completing_task_id=completing_task_id, active_task_ids=active_task_ids,
+        )
+
+    def _route_idle_kill_after(self) -> float | None:
+        """Seconds of idleness after which any route's CLI closes; None disables.
+
+        Daniel 2026-12-02 13:12Z: kill every agent's CLI the moment it goes idle and
+        rebuild it from JSONL on the next message. claude_kill_on_idle (on in prod)
+        now covers every route kind; without it the age eviction still applies.
+        """
+        if self._config.claude_kill_on_idle:
+            return 0.0
+        evict_after = float(getattr(self._config, "claude_idle_evict_seconds", 0.0) or 0.0)
+        return evict_after if evict_after > 0 else None
+
     def _make_cli_slot_acquirer(self, state: TelegramSessionState):
         async def _acquire():
             return await self._acquire_cli_slot(state)
 
         return _acquire
 
-    def _evictable_idle_state(self, state: TelegramSessionState, active_task_ids: set[str]) -> bool:
-        if state.busy or state.hook_state.execution_active:
-            return False
-        if state.pending_messages or state.inbox_wake_pending:
-            return False
-        if not state.session_manager.has_connected_client() or _cli_has_child_processes(state):
-            return False
-        task_id = self._fork_task_by_child_route.get(state.route)
-        record = self._fork_tasks_by_id.get(task_id) if task_id else None
-        return record is None or not self._is_fork_task_running(record, active_task_ids=active_task_ids)
+    def _is_active_cli_state(self, state: TelegramSessionState) -> bool:
+        return state.session_manager.has_connected_client() and (
+            state.busy or state.hook_state.execution_active
+        )
 
     async def _acquire_cli_slot(self, state: TelegramSessionState):
-        """vault-s40i5: hard cap on live claude CLIs. Returns the slot's release callable.
+        """vault-s40i5: at most claude_live_process_cap agents working at once.
 
-        Live = connected clients of other routes plus starts already admitted but not yet
-        connected. At the cap the longest-idle CLI is closed; if every CLI is working the
-        start waits (it never fails), and is logged once.
+        Counts only working agents (Daniel 2026-12-02 13:12Z: "the 20 limit ... for
+        active agents"), plus starts already admitted but not yet connected. Idle CLIs
+        are closed by the idle kill, not here. When the cap is full the start waits, never
+        fails; after _CLI_CAP_MAX_WAIT_SECONDS it is admitted over the cap, loudly, so a
+        parent blocked on its own child cannot deadlock the fleet. Returns a release callable.
         """
         cap = int(getattr(self._config, "claude_live_process_cap", 0) or 0)
         if cap <= 0:
             return None
         waited_since: float | None = None
         while True:
-            live = [
-                other for other in self._states_by_route.values()
-                if other is not state and other.session_manager.has_connected_client()
-            ]
-            if len(live) + self._cli_slots_pending < cap:
+            active = sum(
+                1 for other in self._states_by_route.values()
+                if other is not state and self._is_active_cli_state(other)
+            )
+            if active + self._cli_slots_pending < cap:
                 break
-            active_task_ids = self._active_fork_task_ids()
-            idle = [other for other in live if self._evictable_idle_state(other, active_task_ids)]
-            if idle:
-                oldest = min(idle, key=lambda other: getattr(other.session_manager, "last_activity", None) or 0.0)
-                if await oldest.session_manager.disconnect_idle_client(direct_kill=True):
-                    logger.info(
-                        "[cli_cap] cap=%d live=%d closed idle route=%s for start on route=%s",
-                        cap, len(live), oldest.route, state.route,
-                    )
-                continue
             if waited_since is None:
                 waited_since = time.monotonic()
                 logger.warning(
-                    "[cli_cap] cap=%d reached with every CLI working; start on route=%s waits",
-                    cap, state.route,
+                    "[cli_cap] cap=%d active=%d pending=%d; start on route=%s waits",
+                    cap, active, self._cli_slots_pending, state.route,
                 )
             elif time.monotonic() - waited_since >= _CLI_CAP_MAX_WAIT_SECONDS:
-                # A working parent can be blocked on this very child (AgentTaskOutput
-                # block=true); never deadlock the fleet: admit over the cap, loudly.
                 logger.error(
                     "[cli_cap] cap=%d still full after %.0fs; admitting route=%s over the cap",
                     cap, time.monotonic() - waited_since, state.route,
@@ -3234,49 +3255,56 @@ class TelegramBot:
 
         return _release
 
+    def _schedule_idle_route_kill(self, state: TelegramSessionState) -> None:
+        """Close this route's CLI right after its turn, once nothing else claims the route."""
+        if self._route_idle_kill_after() != 0.0:
+            return
+
+        async def _kill_when_idle() -> None:
+            await asyncio.sleep(_IDLE_KILL_SETTLE_SECONDS)
+            if self._states_by_route.get(state.route) is not state:
+                return
+            if not self._evictable_idle_state(state, self._active_fork_task_ids()):
+                return
+            if await state.session_manager.disconnect_idle_client(direct_kill=True):
+                logger.info("[idle_kill] closed CLI of idle route=%s", state.route)
+
+        task = asyncio.create_task(_kill_when_idle())
+        self._idle_kill_tasks.add(task)
+        task.add_done_callback(self._idle_kill_tasks.discard)
+
     async def _prune_idle_route_processes(self, *, completing_task_id: str | None = None) -> int:
-        """vault-s40i5: disconnect any route's CLI idle past ``claude_idle_evict_seconds``.
+        """vault-s40i5: close any route's idle CLI, whatever kind of agent it is.
 
         The task sweep only sees idle-ready AgentTask records, so trunks, direct chats,
         the Registry, schedule-driven roots and tasks resumed after a restart (which never
-        get idle_ready back) kept their CLIs forever: 153-158 of them held 32-34 GiB RAM
-        plus 16 GiB swap before the 2026-12-02 host OOM storm. The next message resumes
-        the session from its JSONL, as after any task eviction.
+        get idle_ready back) kept their CLIs forever: 153-158 of them held 32-34 GB RAM
+        plus 16 GB swap before the 2026-12-02 host OOM storm. The turn-end kill
+        (_schedule_idle_route_kill) is the main path; this sweep catches the rest.
+        The next message resumes the session from its JSONL.
         """
-        evict_after = float(getattr(self._config, "claude_idle_evict_seconds", 0.0) or 0.0)
-        if evict_after <= 0:
+        kill_after = self._route_idle_kill_after()
+        if kill_after is None:
             return 0
         now = time.time()
         active_task_ids = self._active_fork_task_ids()
         pruned = 0
         selected: list[str] = []
         for route, state in list(self._states_by_route.items()):
-            if state.busy or state.hook_state.execution_active:
-                continue
-            if state.pending_messages or state.inbox_wake_pending:
+            if state.busy:
                 continue
             last_activity = getattr(state.session_manager, "last_activity", None)
-            if last_activity is None or now - last_activity < evict_after:
+            if last_activity is None or now - last_activity < kill_after:
                 continue
-            if not state.session_manager.has_connected_client():
-                continue
-            if _cli_has_child_processes(state):
-                # A live background shell or tool belongs to this CLI; killing it
-                # would kill or orphan that work (vault-s40i5).
-                continue
-            task_id = self._fork_task_by_child_route.get(route)
-            record = self._fork_tasks_by_id.get(task_id) if task_id else None
-            if record is not None and self._is_fork_task_running(
-                record, completing_task_id=completing_task_id, active_task_ids=active_task_ids,
-            ):
+            if not self._evictable_idle_state(state, active_task_ids, completing_task_id=completing_task_id):
                 continue
             if await state.session_manager.disconnect_idle_client(direct_kill=True):
                 pruned += 1
                 selected.append(f"{route.chat_id}:{route.thread_id}")
         if pruned:
             logger.info(
-                "Claude idle route pruning evict_after=%.0fs pruned=%d routes=%s",
-                evict_after, pruned, selected,
+                "Claude idle route pruning kill_after=%.0fs pruned=%d routes=%s",
+                kill_after, pruned, selected,
             )
         return pruned
 
@@ -7406,7 +7434,7 @@ class TelegramBot:
 
     async def shutdown(self) -> None:
         """Stop background tasks owned by this adapter."""
-        for task in [self._crash_snapshot_task, self._idle_evict_task, self._cli_hang_task, *self._stop_escalation_tasks]:
+        for task in [*self._idle_kill_tasks, self._crash_snapshot_task, self._idle_evict_task, self._cli_hang_task, *self._stop_escalation_tasks]:
             if task is not None and not task.done():
                 task.cancel()
                 try:
@@ -10789,6 +10817,7 @@ class TelegramBot:
             state.inflight_first_turn = False
             state.hook_state.execution_active = False
             state.hook_state.interrupt_requested = False
+            self._schedule_idle_route_kill(state)
             try:
                 await self._flush_observability_buffer(route=state.route, bot=bot, priority=_PRIORITY_ASSISTANT)
             except Exception:
