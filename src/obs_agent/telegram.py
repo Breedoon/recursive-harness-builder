@@ -299,6 +299,30 @@ _CLI_CAP_MAX_WAIT_SECONDS = 600.0
 _IDLE_KILL_SETTLE_SECONDS = 2.0
 
 
+def _available_memory_gib() -> float | None:
+    """Memory this process can still get: host MemAvailable, capped by the cgroup's
+    headroom (memory.max - memory.current + reclaimable inactive file cache)."""
+    try:
+        meminfo = Path("/proc/meminfo").read_text()
+        host = int(next(line.split()[1] for line in meminfo.splitlines() if line.startswith("MemAvailable:"))) * 1024
+    except (OSError, StopIteration, ValueError, IndexError):
+        return None
+    available = host
+    try:
+        limit = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        if limit != "max":
+            current = int(Path("/sys/fs/cgroup/memory.current").read_text())
+            stat = dict(
+                line.split() for line in Path("/sys/fs/cgroup/memory.stat").read_text().splitlines()
+                if len(line.split()) == 2
+            )
+            headroom = int(limit) - current + int(stat.get("inactive_file", 0))
+            available = min(available, headroom)
+    except (OSError, ValueError):
+        pass
+    return max(available, 0) / 2**30
+
+
 def _cli_has_child_processes(state: "TelegramSessionState") -> bool:
     """True when the route's CLI process has live children (background shell or tool)."""
     client = getattr(state.session_manager, "_client", None)
@@ -3222,6 +3246,7 @@ class TelegramBot:
         if cap <= 0:
             return None
         waited_since: float | None = None
+        overflow_refusal_logged = False
         while True:
             active = sum(
                 1 for other in self._states_by_route.values()
@@ -3235,12 +3260,29 @@ class TelegramBot:
                     "[cli_cap] cap=%d active=%d pending=%d; start on route=%s waits",
                     cap, active, self._cli_slots_pending, state.route,
                 )
-            elif time.monotonic() - waited_since >= _CLI_CAP_MAX_WAIT_SECONDS:
-                logger.error(
-                    "[cli_cap] cap=%d still full after %.0fs; admitting route=%s over the cap",
-                    cap, time.monotonic() - waited_since, state.route,
-                )
-                break
+            elif time.monotonic() - waited_since >= float(
+                getattr(self._config, "claude_cap_overflow_after_seconds", _CLI_CAP_MAX_WAIT_SECONDS)
+            ):
+                # Deadlock valve: working parents can block on children that need a slot.
+                # The cap protects memory, so go over it only with ample memory left
+                # (trunk 2026-12-02 14:07Z); otherwise keep waiting.
+                floor = float(getattr(self._config, "claude_cap_overflow_min_available_gib", 16.0) or 0.0)
+                available = _available_memory_gib()
+                if available is not None and available >= floor:
+                    logger.error(
+                        "[cli_cap] cap=%d still full after %.0fs; admitting route=%s over the cap "
+                        "(available %.1f GiB >= %.1f GiB)",
+                        cap, time.monotonic() - waited_since, state.route, available, floor,
+                    )
+                    break
+                if not overflow_refusal_logged:
+                    overflow_refusal_logged = True
+                    logger.error(
+                        "[cli_cap] cap=%d still full after %.0fs; route=%s keeps waiting "
+                        "(available %s GiB < %.1f GiB)",
+                        cap, time.monotonic() - waited_since, state.route,
+                        "unknown" if available is None else f"{available:.1f}", floor,
+                    )
             await asyncio.sleep(_CLI_CAP_WAIT_SECONDS)
         if waited_since is not None:
             logger.info("[cli_cap] start on route=%s admitted after %.1fs", state.route, time.monotonic() - waited_since)
