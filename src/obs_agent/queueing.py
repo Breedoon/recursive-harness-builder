@@ -12,6 +12,7 @@ class QueuedMessage:
     text: str
     telegram_message_id: int | None = None
     reply_to_message_id: int | None = None
+    direct_human: bool = False
 
 
 def coerce_queued_message(item: QueuedMessage | str) -> QueuedMessage:

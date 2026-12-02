@@ -23,6 +23,7 @@ from pathlib import Path
 import logging
 import os
 import time
+import secrets
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
@@ -164,6 +165,7 @@ class SessionManager:
         self.config = config
         self.hook_state = hook_state if hook_state is not None else HookState()
         self._session_id: str | None = None
+        self._turn_priority_key = secrets.token_hex(16)
         self.last_activity: float | None = None
         self._client: ClaudeSDKClient | None = None
         self._connected: bool = False
@@ -214,6 +216,13 @@ class SessionManager:
     def touch(self) -> None:
         """Update last_activity to current time."""
         self.last_activity = time.time()
+
+    def set_turn_foreground(self, foreground: bool) -> None:
+        from obs_agent.config import resolve_model_context
+        from obs_agent.spark import is_spark_model
+        from obs_agent.turn_priority import set_foreground
+        if is_spark_model(resolve_model_context(self.effective_model).model):
+            set_foreground(self._turn_priority_key, foreground)
 
     def set_sdk_env_overrides(self, env: dict[str, str] | None) -> None:
         """Set per-session SDK env overrides for newly created clients.
@@ -453,6 +462,18 @@ class SessionManager:
         if is_spark_model(clean_model):
             spark_env = spark_backend_env(clean_model, effective_env)
             effective_env.update(spark_env)
+            from obs_agent.effort import parse_extra_body
+            from obs_agent.turn_priority import HEADER
+            headers = effective_env.get("ANTHROPIC_CUSTOM_HEADERS", os.environ.get("ANTHROPIC_CUSTOM_HEADERS", ""))
+            lines = [line for line in headers.splitlines() if line.partition(":")[0].strip().lower() != HEADER]
+            # Never pass the local capability to a direct/custom Spark URL. Such routes cannot attest a turn.
+            if _is_cache_proxy_url(effective_env.get("ANTHROPIC_BASE_URL", ""), 28931):
+                lines.append(f"{HEADER}: {self._turn_priority_key}")
+            else:
+                extra = parse_extra_body(effective_env.get("CLAUDE_CODE_EXTRA_BODY", os.environ.get("CLAUDE_CODE_EXTRA_BODY")))
+                extra["priority"] = "background"
+                effective_env["CLAUDE_CODE_EXTRA_BODY"] = json.dumps(extra)
+            effective_env["ANTHROPIC_CUSTOM_HEADERS"] = "\n".join(lines)
 
         # Local models whose requests reach the upstream gate directly (proxy
         # disabled, or an explicit per-session ANTHROPIC_BASE_URL): the gate

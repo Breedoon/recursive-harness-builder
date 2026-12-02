@@ -338,7 +338,9 @@ class ConversationRunner:
         config: OBSConfig,
         *,
         pending_messages: list[QueuedMessage | str] | None = None,
+        direct_human: bool = False,
     ) -> None:
+        self._direct_human = direct_human
         self._session_mgr = session_manager
         self._hook_state = hook_state
         self._config = config
@@ -792,6 +794,7 @@ class ConversationRunner:
             async for event in self._run_turn(user_message):
                 yield event
         finally:
+            self._session_mgr.set_turn_foreground(False)
             self._pending_messages.extend(_drain_queue(self._hook_state.message_queue))
 
         self._session_mgr.touch()
@@ -810,6 +813,7 @@ class ConversationRunner:
         had_pending = bool(pending)
         pending_count = len(pending)
         actual_message = user_message
+        self._session_mgr.set_turn_foreground(self._direct_human)
 
         if pending:
             prefix = "\n".join(
@@ -901,6 +905,7 @@ class ConversationRunner:
                 + "\n\n(User sent these while you were responding. Address them briefly.)"
             )
 
+            self._session_mgr.set_turn_foreground(all(message.direct_human for message in remaining))
             if not await self._query_or_reconnect(continuation_prompt):
                 break
             del self._pending_messages[:len(remaining)]
@@ -955,6 +960,7 @@ class ConversationRunner:
                 + "\n\n(Background fork results arrived. Process and summarize them.)"
             )
 
+            self._session_mgr.set_turn_foreground(False)
             if not await self._query_or_reconnect(bg_prompt):
                 break
             del self._pending_messages[:len(bg_remaining)]
