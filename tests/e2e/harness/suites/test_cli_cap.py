@@ -1,8 +1,9 @@
-"""vault-s40i5 live check: the live-CLI cap holds and a capped-out route still resumes.
+"""vault-s40i5 live check: the cap on working agents makes a new start wait, not fail.
 
-Run with the ``cli-cap`` profile (cap 2, no age eviction). Three topics each take a turn;
-at no point after a turn are more than two CLIs alive, and the first topic, whose CLI
-the cap closed, still answers from the same session.
+Run with the ``cli-cap`` profile (kill-on-idle, cap 1). Topic A is given a turn that
+works for about 20 s; topic B gets a message while A works. B must wait for A's turn to
+end (OBS logs "[cli_cap] ... waits"), then answer normally. Daniel 2026-12-02: "20 agents
+... at once", the limit counting active agents only.
 """
 
 from __future__ import annotations
@@ -14,26 +15,20 @@ import pytest
 pytestmark = [pytest.mark.suite("cli-cap")]
 
 
-def _clis(procs: list[dict]) -> list[dict]:
-    return [p for p in procs if p.get("args") and p["args"][0].endswith("/claude") and p.get("state") != "Z"]
-
-
-async def test_live_cli_cap_holds_and_closed_route_resumes(lane):
+async def test_start_waits_while_cap_is_full_then_runs(lane):
     if lane.profile.name != "cli-cap":
-        pytest.skip("needs the cli-cap profile (cap 2)")
-    code = "K" + uuid.uuid4().hex[:6].upper()
-    topics, firsts = [], []
-    for index in range(3):
-        topic = await lane.new_topic()
-        text = f"Remember the codeword {code}. Reply with exactly: NOTED" if index == 0 else "Reply with exactly: NOTED"
-        turn = await lane.turn(topic, text)
-        assert "NOTED" in turn.text, turn.messages
-        topics.append(topic)
-        firsts.append(turn)
-        alive = _clis(await lane.procs())
-        assert len(alive) <= 2, [p["args"][:1] for p in alive]
-
-    again = await lane.turn(topics[0], "What codeword did I ask you to remember? Reply with only the codeword.")
-    assert code in again.text, again.messages
-    assert again.end.get("session_id") == firsts[0].end.get("session_id"), (firsts[0].end, again.end)
-    assert len(_clis(await lane.procs())) <= 2
+        pytest.skip("needs the cli-cap profile (cap 1)")
+    nonce = uuid.uuid4().hex[:6].upper()
+    topic_a = await lane.new_topic()
+    topic_b = await lane.new_topic()
+    sent_a = await lane.send(topic_a, f"Call Bash once with command `sleep 20`, then reply with exactly: A-{nonce}")
+    start_a = await lane.wait("turn_start", match={"trigger_message_id": sent_a.message_id})
+    sent_b = await lane.send(topic_b, f"Reply with exactly: B-{nonce}")
+    end_a = await lane.wait("turn_end", match={"trigger_message_id": sent_a.message_id}, after=start_a, timeout=180)
+    end_b = await lane.wait("turn_end", match={"trigger_message_id": sent_b.message_id}, after=start_a, timeout=180)
+    assert end_a.get("failed") is False and end_b.get("failed") is False, (end_a, end_b)
+    assert float(end_b["ts"]) > float(end_a["ts"]), "B finished before A: the cap did not hold"
+    replies = await lane.telegram.messages(topic_b, since=sent_b, from_bot=True)
+    assert any(f"B-{nonce}" in (m.get("text") or "") for m in replies), replies
+    log = await lane.exec("grep", "-c", "\\[cli_cap\\].*waits", str(lane.lane_dir / "logs" / "telegram-prod.log"))
+    assert int((log.get("stdout") or "0").strip() or 0) >= 1, log

@@ -1,4 +1,4 @@
-# idle-reap (vault-s40i5): dev with a 60 s idle eviction. Claude lane on the single existing Claude OAuth credential (lane copy without
+# idle-reap (vault-s40i5): dev with kill-on-idle, as in prod (CLI closes as soon as the route is idle). Claude lane on the single existing Claude OAuth credential (lane copy without
 # the refresh token, tests/e2e/harness/creds.py), a test bot from the pool, Haiku.
 # Secret references only; values live in the secrets file (default /workspace/obs/.env).
 name = "idle-reap"
@@ -17,4 +17,4 @@ OBS_AGENT_MODEL = "haiku"
 OBS_DEFAULT_MODEL = "haiku"
 OBS_EFFORT_LEVEL = "low"
 OBS_NEW_SESSION_EFFORT_LEVEL = "low"
-OBS_CLAUDE_IDLE_EVICT_SECONDS = "60"
+OBS_CLAUDE_KILL_ON_IDLE = "1"
