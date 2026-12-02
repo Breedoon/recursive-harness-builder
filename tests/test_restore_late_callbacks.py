@@ -667,11 +667,22 @@ async def test_last_outage_child_with_waiting_parent_is_called_back_exactly_once
 
 @pytest.mark.asyncio
 async def test_historical_backlog_stays_unowed_and_untouched_across_starts(config):
-    """Neutralisation: old unfinished records are never owed, and restores do not rewrite them."""
+    """Neutralisation: old unfinished records are never owed and never call anyone back.
+
+    obs-105 (2026-12-02) reverses the old "restores do not rewrite them" half:
+    such a record is not running, so the first start shows it as interrupted
+    (failed, no callback, no parent message); later starts leave it unchanged.
+    """
+    ids = ("t-old-0", "t-old-1", "t-old-2")
     records = [_child_record(TelegramRoute(chat_id=67890, thread_id=530 + i), task_id=f"t-old-{i}") for i in range(3)]
     await _first_daemon(config, records, crash=False, parent_waiting=False)
+    first = await _restored(config)
+    assert all(first._fork_tasks_by_id[i].status == "failed" for i in ids)
+    assert not any(first._fork_tasks_by_id[i].callback_owed for i in ids)
+    await first.shutdown()
     before = _db_rows(config)
-    assert set(before) >= {"t-old-0", "t-old-1", "t-old-2"}
+    assert set(before) >= set(ids)
+    assert all(before[i][3:6] == (None, None, 4242) for i in ids)  # nothing terminal-requested or called back
     for _ in range(3):
         # Each start follows a crash whose snapshot lists nothing in flight.
         maint.write_marker(

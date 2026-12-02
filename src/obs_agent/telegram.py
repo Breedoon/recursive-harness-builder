@@ -478,6 +478,9 @@ class _ForkTaskRecord:
     # called back: the launching parent is still owed a completion callback.
     # The next run of this child (inbox wake included) delivers it once.
     callback_owed: bool = False
+    # obs-105: start of the current no-progress stretch of an open turn, set by
+    # the CLI stall sweep once it passes OBS_CLI_STALL_NOTIFY_SECONDS. In memory only.
+    stalled_since: float | None = None
 
 
 @dataclass
@@ -1832,16 +1835,15 @@ class TelegramBot:
 
     def _restore_state_from_store(self) -> None:
         snapshot = self._state_store.load_snapshot()
-        # A fresh maintenance marker or crash snapshot (and no kill-switch
-        # sentinel) means the previous daemon did not go down by the kill
-        # switch. Only then are late parent callbacks owed (vault-u3b.35).
         self._outage_inbox_floor = self._compute_outage_inbox_floor()
-        owe_late_callbacks = self._outage_inbox_floor is not None
-        # Only runs cut off by *this* outage owe a callback: in flight in the
-        # previous daemon (listed by its last marker/snapshot) or launched after
-        # that file was written. Children left over from older outages never do
-        # (vault-u3b.81).
-        owed_scope = self._last_outage_inflight_scope() if owe_late_callbacks else None
+        # A maintenance marker or crash snapshot (and no kill-switch sentinel)
+        # means the previous daemon did not go down by the kill switch. Only
+        # then are late parent callbacks owed (vault-u3b.35), and only for runs
+        # cut off by *this* outage: in flight in the previous daemon (listed by
+        # its last marker/snapshot) or launched after that file was written.
+        # Children left over from older outages never are (vault-u3b.81). Unlike
+        # the inbox floor, the marker's age does not matter here (obs-105).
+        owed_scope = self._last_outage_inflight_scope()
         for entry in snapshot.route_states:
             route = TelegramRoute(chat_id=entry.chat_id, thread_id=entry.thread_id)
             if entry.topic_title or entry.topic_icon_custom_emoji_id:
@@ -2102,6 +2104,15 @@ class TelegramBot:
                     record.child_route,
                     record.parent_route,
                 )
+            if (record.status or "completed") not in {"completed", "failed", "stopped"} and not record.terminal_request:
+                # obs-105: no run survives a restart, so an unfinished record is
+                # not running. Show it as interrupted (idle, wakeable) instead of
+                # "launched" forever; a resume re-arms it. In memory only: the
+                # stored row changes when the record next changes (vault-u3b.81).
+                record.status = "failed"
+                record.error = _RESTART_INTERRUPTED_ERROR
+                if record.team_name and record.agent_name:
+                    record.idle_ready = True
             self._fork_tasks_by_id[record.task_id] = record
             self._fork_task_by_child_route[child_route] = record.task_id
             if record.team_name and record.agent_name:
@@ -2216,14 +2227,17 @@ class TelegramBot:
         written only by the daemon that just went down (each start consumes the
         previous files), so the set cannot reach back to an older outage.
         """
-        max_age = _maint.max_age_from_env()
+        # obs-105: no age limit here. Every start consumes the previous files, so
+        # even a marker too old to auto-resume (host froze, slow start) still
+        # names the runs the daemon that just went down was waiting on; their
+        # parents must hear that they were cut off (2026-12-02: stale:989s).
         markers = [
             _maint.peek_marker(self._shutdown_marker_path(), max_age_seconds=None),
-            _maint.peek_marker(self._maintenance_marker_path(), max_age_seconds=max_age),
+            _maint.peek_marker(self._maintenance_marker_path(), max_age_seconds=None),
         ]
         sentinel = os.environ.get(_maint.KILLSWITCH_SENTINEL_ENV)
         if not (sentinel and Path(sentinel).exists()):
-            markers.append(_maint.peek_marker(self._crash_snapshot_path(), max_age_seconds=max_age))
+            markers.append(_maint.peek_marker(self._crash_snapshot_path(), max_age_seconds=None))
         fresh = [marker for marker in markers if marker is not None]
         if not fresh:
             return None
@@ -2531,7 +2545,9 @@ class TelegramBot:
             marker = crash
             kind = "crash"
         else:
+            self._start_restart_interrupted_notices(None)
             return None
+        self._start_restart_interrupted_notices(marker)
         logger.warning(
             "[%s] resuming routes=%d source=%s requested_at=%.0f",
             "shutdown_resume" if kind == "shutdown" else "maintenance_restart" if kind == "maintenance" else "crash_resume",
@@ -2542,6 +2558,71 @@ class TelegramBot:
         task = asyncio.create_task(self._run_maintenance_resume(marker, kind=kind))
         self._maintenance_resume_task = task
         return task
+
+    def _start_restart_interrupted_notices(self, marker: _maint.ResumeMarker | None) -> asyncio.Task | None:
+        """obs-105: tell parents now about children the restart cut off and does not resume."""
+        resumed_tasks: set[str] = set()
+        resumed_routes: set[TelegramRoute] = set()
+        for entry in marker.entries if marker is not None else []:
+            if entry.task_id:
+                resumed_tasks.add(entry.task_id)
+            resumed_routes.add(TelegramRoute(chat_id=entry.chat_id, thread_id=entry.thread_id))
+        records = [
+            record
+            for record in self._fork_tasks_by_id.values()
+            if record.callback_owed
+            and record.status == "failed"
+            and record.error == _RESTART_INTERRUPTED_ERROR
+            and record.task_id not in resumed_tasks
+            and record.child_route not in resumed_routes
+        ]
+        if not records:
+            return None
+        task = asyncio.create_task(self._notify_restart_interrupted_children(records))
+        self._detached_wake_tasks.add(task)
+        task.add_done_callback(self._on_detached_wake_done)
+        return task
+
+    async def _notify_restart_interrupted_children(self, records: list[_ForkTaskRecord]) -> None:
+        for record in records:
+            try:
+                await self._notify_parent_of_restart_interruption(record)
+            except Exception:
+                logger.warning(
+                    "[restore] interrupted-child notice failed task_id=%s", record.task_id, exc_info=True
+                )
+
+    async def _notify_parent_of_restart_interruption(self, record: _ForkTaskRecord) -> None:
+        if record.parent_callback_message_id is not None or not self._owed_callback_deliverable(record):
+            return
+        parent_state = self._get_state(record.parent_route, create=False)
+        if parent_state is None:
+            return
+        if parent_state.last_bot is None:
+            parent_state.last_bot = self._bot_for_state(parent_state)
+        logger.warning(
+            "[restore] notifying parent of interrupted child task_id=%s parent=%s child=%s",
+            record.task_id, record.parent_route, record.child_route,
+        )
+        if parent_state.last_bot is not None:
+            child_anchor = record.launch_child_message_id
+            link = self._build_message_link(record.child_route, child_anchor) if child_anchor else None
+            task_prefix = "fork task" if record.is_fork else "agent task"
+            marker = f"{task_prefix} interrupted by an OBS restart, not resumed"
+            if link:
+                marker += f': <a href="{html.escape(link)}">open child</a>'
+            messages = await self._send_system_html_message(
+                route=record.parent_route,
+                bot=parent_state.last_bot,
+                html_text=marker,
+                disable_notification=True,
+                reply_to_message_id=self._reply_anchor(record.launch_parent_message_id),
+            )
+            record.parent_callback_message_id = self._sent_message_id(messages[0]) if messages else None
+        # callback_owed stays set: if the child is woken through its record, its
+        # finished result still goes to this parent once (vault-u3b.35).
+        parent_state.hook_state.message_queue.put_nowait(self._build_fork_task_callback_payload(record))
+        self._persist_task_handle_record(record)
 
     async def _run_maintenance_resume(self, marker: _maint.ResumeMarker, *, kind: str = "maintenance") -> None:
         hosted, local = _maint.split_resume_order(marker.entries)
@@ -3742,7 +3823,9 @@ class TelegramBot:
                 child_state = self._states_by_route.get(record.child_route)
                 if child_state is not None:
                     running = running or child_state.busy or child_state.hook_state.execution_active
-                if running:
+                if running and record.stalled_since is not None:
+                    runtime_status = "stalled"
+                elif running:
                     runtime_status = "running"
                 elif record.idle_ready:
                     runtime_status = "idle"
@@ -3762,6 +3845,8 @@ class TelegramBot:
                 }
                 if record.completed_at is not None:
                     payload["completed_at"] = record.completed_at
+                if runtime_status == "stalled":
+                    payload["stalled_since"] = record.stalled_since
                 if child_state is not None and child_state.session_manager.last_activity is not None:
                     payload["last_activity"] = child_state.session_manager.last_activity
                 records[(record_team, record_agent)] = payload
@@ -3780,7 +3865,8 @@ class TelegramBot:
                 )
                 running = bool(state.busy or state.hook_state.execution_active)
                 payload["running"] = running
-                payload["runtime_status"] = "running" if running else payload.get("runtime_status", "unknown")
+                if payload.get("runtime_status") != "stalled":
+                    payload["runtime_status"] = "running" if running else payload.get("runtime_status", "unknown")
                 if state.session_manager.last_activity is not None:
                     payload["last_activity"] = state.session_manager.last_activity
             return records
@@ -7384,6 +7470,7 @@ class TelegramBot:
             sample = self._cli_hang_samples.get(key)
             if sample is None or sample.get("mtime") != mtime:
                 self._cli_hang_samples[key] = {"since": now, "cpu0": cpu, "mtime": mtime, "last_log": now}
+                self._clear_route_stall(route)
                 continue
             stalled = now - float(sample["since"] or now)
             busy = (cpu - float(sample["cpu0"] or 0.0)) / max(stalled, 1.0)
@@ -7395,12 +7482,88 @@ class TelegramBot:
                 )
             if stalled >= threshold and busy >= 0.8:
                 self._cli_hang_samples.pop(key, None)
+                self._clear_route_stall(route)
                 await self._kill_hung_cli(state, pid=pid, stalled=stalled, busy=busy, now=now)
                 killed += 1
+                continue
+            notify_after = _cli_stall_notify_seconds()
+            if notify_after > 0 and stalled >= notify_after:
+                # obs-105: a quiet hang (tool or hook wait at ~0% CPU) is not
+                # killed, but it must not pass for healthy work. Mark the child
+                # stalled for discovery and tell its parent once per episode.
+                record = self._stalled_child_record(route)
+                if record is not None:
+                    record.stalled_since = float(sample["since"] or now)
+                    if not sample.get("notified"):
+                        sample["notified"] = now
+                        await self._notify_parent_of_stall(record, stalled=stalled, busy=busy)
         for key in list(self._cli_hang_samples):
             if key not in live:
                 self._cli_hang_samples.pop(key, None)
+                self._clear_route_stall(key[0])
         return killed
+
+    def _stalled_child_record(self, route: TelegramRoute) -> _ForkTaskRecord | None:
+        task_id = self._fork_task_by_child_route.get(route)
+        record = self._fork_tasks_by_id.get(task_id) if task_id else None
+        if record is None or record.terminal_request:
+            return None
+        return record
+
+    def _clear_route_stall(self, route: TelegramRoute) -> None:
+        task_id = self._fork_task_by_child_route.get(route)
+        record = self._fork_tasks_by_id.get(task_id) if task_id else None
+        if record is not None:
+            record.stalled_since = None
+
+    async def _notify_parent_of_stall(self, record: _ForkTaskRecord, *, stalled: float, busy: float) -> None:
+        """Tell the launching parent that its child's open turn has made no progress."""
+        if record.parent_route == record.child_route or not self._owed_callback_deliverable(record):
+            return
+        parent_state = self._get_state(record.parent_route, create=False)
+        if parent_state is None:
+            return
+        if parent_state.last_bot is None:
+            parent_state.last_bot = self._bot_for_state(parent_state)
+        minutes = int(stalled // 60)
+        label = record.description or self._current_topic_title(record.child_route) or record.task_id
+        logger.warning(
+            "[cli_stall] notifying parent task_id=%s parent=%s child=%s stalled=%.0fs",
+            record.task_id, record.parent_route, record.child_route, stalled,
+        )
+        if parent_state.last_bot is not None:
+            child_anchor = record.launch_child_message_id
+            link = self._build_message_link(record.child_route, child_anchor) if child_anchor else None
+            marker = f"agent task stalled: no progress for {minutes} min"
+            if link:
+                marker += f': <a href="{html.escape(link)}">open child</a>'
+            try:
+                await self._send_system_html_message(
+                    route=record.parent_route,
+                    bot=parent_state.last_bot,
+                    html_text=marker,
+                    disable_notification=True,
+                    reply_to_message_id=self._reply_anchor(record.launch_parent_message_id),
+                )
+            except Exception:
+                logger.warning("[cli_stall] parent stall marker failed task_id=%s", record.task_id, exc_info=True)
+        summary = (
+            f'Agent task "{label}" stalled: its turn is still open but its transcript has not '
+            f"changed for {minutes} min (CLI alive, {busy * 100:.0f}% CPU), so it is probably "
+            "stuck on a tool or hook. It still holds its route. Check it with AgentTaskOutput, "
+            "message it, or stop it with AgentTaskStop and relaunch."
+        )
+        parent_state.hook_state.message_queue.put_nowait(
+            "\n".join(
+                [
+                    "<task-notification>",
+                    f"  <task-id>{html.escape(record.task_id)}</task-id>",
+                    "  <status>stalled</status>",
+                    f"  <summary>{html.escape(summary)}</summary>",
+                    "</task-notification>",
+                ]
+            )
+        )
 
     def _session_jsonl_mtime(self, session_id: str | None) -> float | None:
         if not session_id:
@@ -14035,7 +14198,7 @@ class TelegramBot:
                 return self._build_fork_task_output_result(
                     record=record,
                     retrieval_status="not_ready",
-                    status="running",
+                    status="stalled" if record.stalled_since is not None else "running",
                     output=running_output,
                     output_file=output_file,
                 )
@@ -14700,6 +14863,21 @@ def _cli_hang_watchdog_seconds() -> float:
         return max(0.0, float(raw)) if raw else 900.0
     except ValueError:
         return 900.0
+
+
+_RESTART_INTERRUPTED_ERROR = (
+    "interrupted: OBS restarted while this agent was mid-turn and did not resume the turn; "
+    "it is idle now, and a message wakes it to continue"
+)
+
+
+def _cli_stall_notify_seconds() -> float:
+    """Seconds without JSONL progress before a child's parent is told it stalled (0 = off)."""
+    raw = (os.environ.get("OBS_CLI_STALL_NOTIFY_SECONDS") or "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else 1800.0
+    except ValueError:
+        return 1800.0
 
 
 def _read_proc_cpu_seconds(pid: int) -> float | None:

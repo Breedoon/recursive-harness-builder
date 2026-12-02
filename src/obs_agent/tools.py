@@ -2354,7 +2354,7 @@ def create_obs_tools(
             details["running"] = running
             runtime_status = details.get("runtime_status")
             if not isinstance(runtime_status, str) or runtime_status not in {
-                "running", "idle", "completed", "failed", "stopped", "unknown",
+                "running", "stalled", "idle", "completed", "failed", "stopped", "unknown",
             }:
                 runtime_status = "running" if running is True else "unknown"
             details["runtime_status"] = runtime_status
