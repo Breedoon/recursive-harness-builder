@@ -1,8 +1,9 @@
-"""vault-s40i5 live check: a plain (non-AgentTask) route's idle CLI is reaped, and the
-next message resumes the same conversation.
+"""vault-s40i5 live check: a plain (non-AgentTask) route's CLI is killed as soon as the
+route goes idle, and the next message resumes the same conversation from JSONL.
 
-Run with the ``idle-reap`` profile (60 s idle eviction). Before vault-s40i5 a trunk-like
-route kept its CLI forever; on 2026-12-02 158 such CLIs held 34 GiB before a host OOM storm.
+Run with the ``idle-reap`` profile (kill-on-idle, as in prod). Before vault-s40i5 a
+trunk-like route kept its CLI forever; on 2026-12-02 158 such CLIs held 34 GiB before a
+host OOM storm. Daniel 2026-12-02 13:12Z: kill on idle straight away, every agent kind.
 """
 
 from __future__ import annotations
@@ -21,18 +22,16 @@ def _clis(procs: list[dict]) -> list[dict]:
 
 async def test_idle_plain_route_cli_is_reaped_and_resumes(lane):
     if lane.profile.name != "idle-reap":
-        pytest.skip("needs the idle-reap profile (60 s eviction)")
+        pytest.skip("needs the idle-reap profile (kill on idle)")
     topic = await lane.new_topic()
     code = "C" + uuid.uuid4().hex[:6].upper()
     first = await lane.turn(topic, f"Remember the codeword {code}. Reply with exactly: NOTED")
     assert "NOTED" in first.text, first.messages
-    assert _clis(await lane.procs()), "no CLI alive right after the turn"
-
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + 240  # 60 s threshold + 60 s sweep interval + slack
+    deadline = loop.time() + 30  # turn-end kill after a ~2 s settle; never the 60 s sweep
     while _clis(await lane.procs()):  # obs-e2e-lint: allow (process reaping emits no tap event)
-        assert loop.time() < deadline, "idle route CLI was never reaped"
-        await asyncio.sleep(5)  # obs-e2e-lint: allow (bounded reaping poll)
+        assert loop.time() < deadline, "idle route CLI was not killed within 30 s of its turn"
+        await asyncio.sleep(1)  # obs-e2e-lint: allow (bounded reaping poll)
 
     second = await lane.turn(topic, "What codeword did I ask you to remember? Reply with only the codeword.")
     assert code in second.text, second.messages
