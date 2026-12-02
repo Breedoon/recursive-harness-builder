@@ -150,9 +150,12 @@ async def test_burst_of_children_all_routable_then_loud_teardown(lane):
         status = connection.execute(
             "SELECT status FROM task_handle_state WHERE agent_name=? ORDER BY updated_at DESC LIMIT 1", (victim,)
         ).fetchone()
+        route_left = connection.execute("SELECT count(*) FROM route_state WHERE thread_id=?", (victim_topic,)).fetchone()[0]
     finally:
         connection.close()
-    assert status and status[0] in ("failed", "stopped"), status
+    # Torn down: the handle is either gone with the route or terminal, never live.
+    assert status is None or status[0] in ("failed", "stopped", "completed"), status
+    assert route_left == 0, route_left
     refused = await _message(lane, team, victim, "should be refused")
     assert not refused.get("ok"), refused
     survivors = _worker_rows(lane, team)
