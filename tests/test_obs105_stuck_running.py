@@ -245,3 +245,51 @@ async def test_resumed_child_is_not_reported_interrupted(config, monkeypatch):
     parent = restored._get_state(PARENT, create=False)
     assert parent.hook_state.message_queue.qsize() == 0
     await restored.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_notice_survives_a_failed_telegram_send(config, monkeypatch):
+    """V1 finding 1: a send error must not swallow the queued notice to the parent."""
+    rec = _record(TelegramRoute(chat_id=67890, thread_id=1025506), "t-sendfail")
+    await _crashed_daemon_with_old_snapshot(config, rec, age=989.0)
+    restored = _bot(config)
+    await restored.initialize_runtime()
+    restored._primary_bot = MagicMock()
+    monkeypatch.setattr(restored, "_send_system_html_message", AsyncMock(side_effect=RuntimeError("Bad Gateway")))
+    restored.start_maintenance_resume()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    parent = restored._get_state(PARENT, create=False)
+    assert parent.hook_state.message_queue.qsize() == 1
+    await restored.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_resume_entry_that_is_skipped_still_notifies_the_parent(config, monkeypatch):
+    """V1 finding 3: a marker entry whose resume is skipped (no bot) is not silently dropped."""
+    rec = _record(TelegramRoute(chat_id=67890, thread_id=1025507), "t-skipped")
+    await _crashed_daemon_with_old_snapshot(config, rec, age=989.0)
+    restored = _bot(config)
+    await restored.initialize_runtime()
+    restored._primary_bot = MagicMock()
+    monkeypatch.setattr(restored, "_send_system_html_message", AsyncMock(return_value=[]))
+    child_state = restored._get_state(rec.child_route, create=False)
+    real_bot_for_state = restored._bot_for_state
+    monkeypatch.setattr(
+        restored, "_bot_for_state", lambda state: None if state is child_state else real_bot_for_state(state)
+    )
+    entry = maint.ResumeEntry(
+        chat_id=rec.child_route.chat_id,
+        thread_id=rec.child_route.thread_id,
+        session_id=rec.child_session_id,
+        task_id=rec.task_id,
+    )
+    assert restored._start_restart_interrupted_notices(
+        maint.ResumeMarker(requested_at=time.time(), source="test", entries=[entry])
+    ) is None  # excluded up front: it is meant to resume
+    assert await restored._resume_maintenance_entry(entry, requested_at=time.time(), kind="crash") is None
+    for _ in range(5):
+        await asyncio.sleep(0)
+    parent = restored._get_state(PARENT, create=False)
+    assert parent.hook_state.message_queue.qsize() == 1
+    await restored.shutdown()

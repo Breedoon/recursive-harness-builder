@@ -2583,6 +2583,25 @@ class TelegramBot:
         task.add_done_callback(self._on_detached_wake_done)
         return task
 
+    def _notify_skipped_resume(self, entry: _maint.ResumeEntry) -> None:
+        """A marker entry that could not be resumed after all still owes its parent a notice."""
+        record = self._fork_tasks_by_id.get(entry.task_id or "") if entry.task_id else None
+        if record is None:
+            record = self._fork_tasks_by_id.get(
+                self._fork_task_by_child_route.get(TelegramRoute(chat_id=entry.chat_id, thread_id=entry.thread_id))
+                or ""
+            )
+        if (
+            record is None
+            or not record.callback_owed
+            or record.status != "failed"
+            or record.error != _RESTART_INTERRUPTED_ERROR
+        ):
+            return
+        task = asyncio.create_task(self._notify_restart_interrupted_children([record]))
+        self._detached_wake_tasks.add(task)
+        task.add_done_callback(self._on_detached_wake_done)
+
     async def _notify_restart_interrupted_children(self, records: list[_ForkTaskRecord]) -> None:
         for record in records:
             try:
@@ -2611,14 +2630,20 @@ class TelegramBot:
             marker = f"{task_prefix} interrupted by an OBS restart, not resumed"
             if link:
                 marker += f': <a href="{html.escape(link)}">open child</a>'
-            messages = await self._send_system_html_message(
-                route=record.parent_route,
-                bot=parent_state.last_bot,
-                html_text=marker,
-                disable_notification=True,
-                reply_to_message_id=self._reply_anchor(record.launch_parent_message_id),
-            )
-            record.parent_callback_message_id = self._sent_message_id(messages[0]) if messages else None
+            try:
+                messages = await self._send_system_html_message(
+                    route=record.parent_route,
+                    bot=parent_state.last_bot,
+                    html_text=marker,
+                    disable_notification=True,
+                    reply_to_message_id=self._reply_anchor(record.launch_parent_message_id),
+                )
+                record.parent_callback_message_id = self._sent_message_id(messages[0]) if messages else None
+            except Exception:
+                # The queued payload below still reaches the parent agent.
+                logger.warning(
+                    "[restore] interrupted-child marker failed task_id=%s", record.task_id, exc_info=True
+                )
         # callback_owed stays set: if the child is woken through its record, its
         # finished result still goes to this parent once (vault-u3b.35).
         parent_state.hook_state.message_queue.put_nowait(self._build_fork_task_callback_payload(record))
@@ -2675,6 +2700,7 @@ class TelegramBot:
         state = self._get_state(route, create=False)
         if state is None:
             logger.warning("[maintenance_restart] skip route=%s reason=route_not_restored", route)
+            self._notify_skipped_resume(entry)
             return None
         if entry.session_id and state.session_id != entry.session_id:
             await self._activate_route_session(state, entry.session_id)
@@ -2692,6 +2718,7 @@ class TelegramBot:
         bot = self._bot_for_state(state)
         if bot is None:
             logger.warning("[maintenance_restart] skip route=%s reason=no_bot", route)
+            self._notify_skipped_resume(entry)
             return None
         state.last_bot = bot
         queued = [
@@ -2734,6 +2761,7 @@ class TelegramBot:
         except _TopicDeletedError:
             state.busy = False
             logger.warning("[maintenance_restart] skip route=%s reason=topic_deleted", route)
+            self._notify_skipped_resume(entry)
             return None
         marker_message_id = self._sent_message_id(marker_messages[0]) if marker_messages else None
         if queued:
