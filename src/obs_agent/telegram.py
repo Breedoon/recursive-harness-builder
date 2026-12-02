@@ -294,6 +294,20 @@ class _ObservabilityChunk:
     session_id: str | None
 
 
+def _cli_has_child_processes(state: "TelegramSessionState") -> bool:
+    """True when the route's CLI process has live children (background shell or tool)."""
+    client = getattr(state.session_manager, "_client", None)
+    process = getattr(getattr(client, "_transport", None), "_process", None)
+    pid = getattr(process, "pid", None)
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+    except OSError:
+        return False
+    return bool(children)
+
+
 @dataclass
 class TelegramSessionState:
     """Runtime state for one Telegram route (DM or forum topic)."""
@@ -3167,6 +3181,10 @@ class TelegramBot:
             if last_activity is None or now - last_activity < evict_after:
                 continue
             if not state.session_manager.has_connected_client():
+                continue
+            if _cli_has_child_processes(state):
+                # A live background shell or tool belongs to this CLI; killing it
+                # would kill or orphan that work (vault-s40i5).
                 continue
             task_id = self._fork_task_by_child_route.get(route)
             record = self._fork_tasks_by_id.get(task_id) if task_id else None
