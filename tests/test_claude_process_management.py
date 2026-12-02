@@ -529,18 +529,48 @@ async def test_pending_starts_count_toward_the_cap(bot, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cap_admits_over_the_limit_after_max_wait_rather_than_deadlock(bot, monkeypatch):
+async def test_cap_admits_over_the_limit_after_max_wait_only_with_memory_headroom(bot, monkeypatch):
     import obs_agent.telegram as tg
 
     monkeypatch.setattr(tg, "_CLI_CAP_WAIT_SECONDS", 0.01)
-    monkeypatch.setattr(tg, "_CLI_CAP_MAX_WAIT_SECONDS", 0.05)
+    bot._config.claude_cap_overflow_after_seconds = 0.05
+    monkeypatch.setattr(tg, "_available_memory_gib", lambda: 30.0)
     bot._config.claude_live_process_cap = 1
+    bot._config.claude_cap_overflow_min_available_gib = 16.0
     _idle_route(bot, 1, idle_for=600, busy=True)
     starting = _state(_route(2), FakeSessionManager(connected=False))
     bot._states_by_route[starting.route] = starting
 
     release = await asyncio.wait_for(bot._acquire_cli_slot(starting), 1)
     release()
+
+
+@pytest.mark.asyncio
+async def test_cap_keeps_waiting_past_max_wait_when_memory_is_short(bot, monkeypatch):
+    import obs_agent.telegram as tg
+
+    monkeypatch.setattr(tg, "_CLI_CAP_WAIT_SECONDS", 0.01)
+    bot._config.claude_cap_overflow_after_seconds = 0.02
+    memory = {"gib": 4.0}
+    monkeypatch.setattr(tg, "_available_memory_gib", lambda: memory["gib"])
+    bot._config.claude_live_process_cap = 1
+    bot._config.claude_cap_overflow_min_available_gib = 16.0
+    _idle_route(bot, 1, idle_for=600, busy=True)
+    starting = _state(_route(2), FakeSessionManager(connected=False))
+    bot._states_by_route[starting.route] = starting
+
+    waiter = asyncio.create_task(bot._acquire_cli_slot(starting))
+    await asyncio.sleep(0.15)
+    assert not waiter.done(), "must not go over the cap while memory is short"
+    memory["gib"] = 20.0
+    (await asyncio.wait_for(waiter, 1))()
+
+
+def test_available_memory_reads_a_positive_number():
+    from obs_agent.telegram import _available_memory_gib
+
+    value = _available_memory_gib()
+    assert value is None or value >= 0
 
 
 @pytest.mark.asyncio

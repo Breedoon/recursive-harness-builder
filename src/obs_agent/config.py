@@ -424,6 +424,10 @@ class OBSConfig:
     # full (Daniel 2026-12-02 13:00Z/13:12Z: "20 agents ... at once", "for active
     # agents"). Idle CLIs are closed by claude_kill_on_idle, not counted. 0 disables.
     claude_live_process_cap: int = 20
+    # A start that has waited 10 min at the full cap is let in over it only while
+    # at least this much memory is available (host and container); else it waits.
+    claude_cap_overflow_min_available_gib: float = 16.0
+    claude_cap_overflow_after_seconds: float = 600.0
     fork_cache_warmup_delay_seconds: float = 1.0
 
     # Cache proxy
@@ -519,6 +523,10 @@ class OBSConfig:
             kwargs["claude_idle_evict_seconds"] = float(idle_evict)
         if live_cap := os.environ.get("OBS_CLAUDE_LIVE_PROCESS_CAP"):
             kwargs["claude_live_process_cap"] = int(live_cap)
+        if overflow_floor := os.environ.get("OBS_CLAUDE_CAP_OVERFLOW_MIN_AVAILABLE_GIB"):
+            kwargs["claude_cap_overflow_min_available_gib"] = float(overflow_floor)
+        if overflow_after := os.environ.get("OBS_CLAUDE_CAP_OVERFLOW_AFTER_SECONDS"):
+            kwargs["claude_cap_overflow_after_seconds"] = float(overflow_after)
         if kill_on_idle := os.environ.get("OBS_CLAUDE_KILL_ON_IDLE"):
             kwargs["claude_kill_on_idle"] = kill_on_idle.strip().lower() in {"1", "true", "yes", "on"}
         if fork_cache_delay := os.environ.get("OBS_FORK_CACHE_WARMUP_DELAY_SECONDS"):
