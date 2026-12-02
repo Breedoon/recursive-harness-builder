@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import json
 import re
+import time
 import uuid
 
 import pytest
@@ -137,6 +138,10 @@ async def test_burst_of_children_all_routable_then_loud_teardown(lane):
     # A really deleted topic: complete teardown of that child only.
     victim = next(name for name, index in launched.items() if index == 1)
     victim_topic = int(rows[victim][1])
+    teardown_file = lane.run_dir / "tests" / lane.name / "expected-teardown.jsonl"
+    teardown_file.parent.mkdir(parents=True, exist_ok=True)
+    with teardown_file.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"team": team, "agent_name": victim, "deleted_at": time.time()}) + "\n")
     deleted = await lane.delete_topic(victim_topic)
     assert deleted["deleted"], deleted
     poke = await _message(lane, team, victim, f"PING-{nonce}-1 again")
