@@ -165,6 +165,9 @@ class SessionManager:
     def __init__(self, *, config: OBSConfig, hook_state: HookState | None = None) -> None:
         self.config = config
         self.hook_state = hook_state if hook_state is not None else HookState()
+        # vault-s40i5: set by the Telegram runtime; awaited before a new CLI starts and
+        # returns a release callable. Holds the start while the live-process cap is full.
+        self.client_slot_acquirer = None
         self._session_id: str | None = None
         self._turn_priority_key = secrets.token_hex(16)
         self.last_activity: float | None = None
@@ -730,6 +733,16 @@ class SessionManager:
                                 options.resume, receipt["overlay_count"], receipt.get("manifest_path"),
                                 LOADED_SOURCE_SHA256, receipt["loaded_sources"])
         scrub_auth_env = is_claude_model(options.model)
+        release_slot = await self.client_slot_acquirer() if self.client_slot_acquirer else None
+        try:
+            return await self._connect_client_attempts(options=options, scrub_auth_env=scrub_auth_env)
+        finally:
+            if release_slot is not None:
+                release_slot()
+
+    async def _connect_client_attempts(
+        self, *, options: ClaudeAgentOptions, scrub_auth_env: bool,
+    ) -> ClaudeSDKClient:
         last_error: Exception | None = None
         for attempt in range(1, _CLIENT_CONNECT_MAX_ATTEMPTS + 1):
             client = ClaudeSDKClient(options)
