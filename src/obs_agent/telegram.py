@@ -3137,6 +3137,56 @@ class TelegramBot:
         *,
         completing_task_id: str | None = None,
     ) -> int:
+        pruned = await self._prune_idle_task_processes(completing_task_id=completing_task_id)
+        return pruned + await self._prune_idle_route_processes(completing_task_id=completing_task_id)
+
+    async def _prune_idle_route_processes(self, *, completing_task_id: str | None = None) -> int:
+        """vault-s40i5: disconnect any route's CLI idle past ``claude_idle_evict_seconds``.
+
+        The task sweep only sees idle-ready AgentTask records, so trunks, direct chats,
+        the Registry, schedule-driven roots and tasks resumed after a restart (which never
+        get idle_ready back) kept their CLIs forever: 153-158 of them held 32-34 GiB RAM
+        plus 16 GiB swap before the 2026-12-02 host OOM storm. The next message resumes
+        the session from its JSONL, as after any task eviction.
+        """
+        evict_after = float(getattr(self._config, "claude_idle_evict_seconds", 0.0) or 0.0)
+        if evict_after <= 0:
+            return 0
+        now = time.time()
+        active_task_ids = self._active_fork_task_ids()
+        pruned = 0
+        selected: list[str] = []
+        for route, state in list(self._states_by_route.items()):
+            if state.busy or state.hook_state.execution_active:
+                continue
+            if state.pending_messages or state.inbox_wake_pending:
+                continue
+            last_activity = getattr(state.session_manager, "last_activity", None)
+            if last_activity is None or now - last_activity < evict_after:
+                continue
+            if not state.session_manager.has_connected_client():
+                continue
+            task_id = self._fork_task_by_child_route.get(route)
+            record = self._fork_tasks_by_id.get(task_id) if task_id else None
+            if record is not None and self._is_fork_task_running(
+                record, completing_task_id=completing_task_id, active_task_ids=active_task_ids,
+            ):
+                continue
+            if await state.session_manager.disconnect_idle_client(direct_kill=True):
+                pruned += 1
+                selected.append(f"{route.chat_id}:{route.thread_id}")
+        if pruned:
+            logger.info(
+                "Claude idle route pruning evict_after=%.0fs pruned=%d routes=%s",
+                evict_after, pruned, selected,
+            )
+        return pruned
+
+    async def _prune_idle_task_processes(
+        self,
+        *,
+        completing_task_id: str | None = None,
+    ) -> int:
         skip_reasons: dict[str, int] = {}
         candidates = self._idle_claude_process_candidates(
             completing_task_id=completing_task_id,
