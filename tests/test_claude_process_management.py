@@ -355,3 +355,70 @@ async def test_cap_zero_prunes_idle_without_being_required_for_direct_kill(bot):
 
     assert pruned == 1
     assert manager.disconnect_calls == [True]
+
+
+# vault-s40i5: routes with no idle-ready AgentTask record (trunks, direct chats, the
+# Registry, schedule-driven roots, and tasks resumed after a restart that never got
+# idle_ready back) were never pruned. On 2026-12-02 153-158 such CLIs held 32-34 GiB
+# RAM plus 16 GiB swap before the host OOM storm.
+
+
+def _idle_route(bot, index, *, idle_for, busy=False, connected=True):
+    route = _route(index)
+    manager = FakeSessionManager(connected=connected)
+    manager.last_activity = time.time() - idle_for
+    bot._states_by_route[route] = _state(route, manager, busy=busy)
+    return route, manager
+
+
+@pytest.mark.asyncio
+async def test_route_without_task_record_is_pruned_after_idle_threshold(bot):
+    bot._config.claude_idle_evict_seconds = 1800
+    bot._config.claude_kill_on_idle = True
+    _, trunk = _idle_route(bot, 1, idle_for=3600)
+    _, fresh = _idle_route(bot, 2, idle_for=60)
+    _, busy = _idle_route(bot, 3, idle_for=3600, busy=True)
+    _, gone = _idle_route(bot, 4, idle_for=3600, connected=False)
+
+    assert await bot._prune_idle_claude_processes() == 1
+    assert trunk.disconnect_calls == [True]
+    assert fresh.disconnect_calls == busy.disconnect_calls == gone.disconnect_calls == []
+
+
+@pytest.mark.asyncio
+async def test_task_route_not_idle_ready_is_pruned_once_route_idle(bot):
+    bot._config.claude_idle_evict_seconds = 1800
+    bot._config.claude_kill_on_idle = True
+    route, manager = _idle_route(bot, 1, idle_for=3600)
+    record = _record("resumed", route, completed_at=time.time() - 3600, idle_ready=False)
+    record.status = "launched"
+    bot._fork_tasks_by_id = {record.task_id: record}
+    bot._fork_task_by_child_route = {route: record.task_id}
+
+    assert await bot._prune_idle_claude_processes() == 1
+    assert manager.disconnect_calls == [True]
+
+
+@pytest.mark.asyncio
+async def test_route_with_running_task_or_queued_input_is_kept(bot):
+    bot._config.claude_idle_evict_seconds = 60
+    running_route, running = _idle_route(bot, 1, idle_for=3600)
+    record = _record("running", running_route, completed_at=time.time() - 3600, idle_ready=False)
+    bot._fork_tasks_by_id = {record.task_id: record}
+    bot._fork_task_by_child_route = {running_route: record.task_id}
+    bot._fork_task_tasks["running"] = FakeRunningTask()
+    queued_route, queued = _idle_route(bot, 2, idle_for=3600)
+    bot._states_by_route[queued_route].inbox_wake_pending = True
+
+    assert await bot._prune_idle_claude_processes() == 0
+    assert running.disconnect_calls == queued.disconnect_calls == []
+
+
+@pytest.mark.asyncio
+async def test_route_pruning_off_when_age_eviction_disabled(bot):
+    bot._config.claude_idle_evict_seconds = 0
+    bot._config.claude_kill_on_idle = True
+    _, trunk = _idle_route(bot, 1, idle_for=36000)
+
+    assert await bot._prune_idle_claude_processes() == 0
+    assert trunk.disconnect_calls == []
