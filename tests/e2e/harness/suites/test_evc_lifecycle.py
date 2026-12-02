@@ -337,9 +337,10 @@ async def _run(lane, config, shape, path, *, child_model="sol", record_restart=F
             checks = [p for p in after["identity_checks"] if p["pid"] in prior]
             assert len(checks) == len(prior) and all(p["outcome"] != "UNAVAILABLE" for p in checks), checks
             alive = [p for p in checks if p["outcome"] == "SAME_IDENTITY" and p["state"] not in {"Z", "X"}]
-            if any(row["pid"] == observed.get("pid") for row in alive):
+            other_survivors = [row for row in alive if row["pid"] != observed.get("pid")]
+            assert not other_survivors, other_survivors
+            if alive:
                 raise RestartToolSurvived(alive)
-            assert not alive, alive
         proof["raw_status"] = "RAN-PASS"
     except Exception as exc:
         proof.update(raw_status="RAN-FAIL", error=type(exc).__name__ + ": " + str(exc)[-2000:])
