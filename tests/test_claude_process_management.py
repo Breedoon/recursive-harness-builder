@@ -1,5 +1,6 @@
 """Targeted tests for Claude subprocess idle pruning."""
 
+import asyncio
 import logging
 import time
 from unittest.mock import AsyncMock
@@ -434,3 +435,77 @@ async def test_route_with_live_cli_children_is_kept(bot, monkeypatch):
 
     assert await bot._prune_idle_claude_processes() == 0
     assert manager.disconnect_calls == []
+
+
+# vault-s40i5: a hard cap on live CLIs (Daniel 2026-12-02: "a cap on how many active
+# processes we have"). The old claude_idle_process_cap is skipped under kill_on_idle
+# and only ever counted idle-ready task CLIs.
+
+
+def test_live_process_cap_default():
+    from obs_agent.config import OBSConfig
+
+    assert OBSConfig.__dataclass_fields__["claude_live_process_cap"].default == 40
+
+
+@pytest.mark.asyncio
+async def test_cap_closes_longest_idle_cli_before_a_new_start(bot):
+    bot._config.claude_live_process_cap = 2
+    _, older = _idle_route(bot, 1, idle_for=600)
+    _, newer = _idle_route(bot, 2, idle_for=60)
+    starting = _state(_route(3), FakeSessionManager(connected=False))
+    bot._states_by_route[starting.route] = starting
+
+    release = await bot._acquire_cli_slot(starting)
+
+    assert older.disconnect_calls == [True]
+    assert newer.disconnect_calls == []
+    release()
+    assert bot._cli_slots_pending == 0
+
+
+@pytest.mark.asyncio
+async def test_cap_full_of_working_clis_makes_new_start_wait_not_fail(bot, monkeypatch):
+    import obs_agent.telegram as tg
+
+    monkeypatch.setattr(tg, "_CLI_CAP_WAIT_SECONDS", 0.01)
+    bot._config.claude_live_process_cap = 1
+    _, busy = _idle_route(bot, 1, idle_for=600, busy=True)
+    starting = _state(_route(2), FakeSessionManager(connected=False))
+    bot._states_by_route[starting.route] = starting
+
+    waiter = asyncio.create_task(bot._acquire_cli_slot(starting))
+    await asyncio.sleep(0.05)
+    assert not waiter.done(), "start must wait while every CLI works"
+    assert busy.disconnect_calls == []
+
+    busy.connected = False  # the working CLI finishes and is reaped
+    release = await asyncio.wait_for(waiter, 1)
+    assert callable(release)
+    release()
+
+
+@pytest.mark.asyncio
+async def test_pending_starts_count_toward_the_cap(bot, monkeypatch):
+    import obs_agent.telegram as tg
+
+    monkeypatch.setattr(tg, "_CLI_CAP_WAIT_SECONDS", 0.01)
+    bot._config.claude_live_process_cap = 1
+    first = _state(_route(1), FakeSessionManager(connected=False))
+    second = _state(_route(2), FakeSessionManager(connected=False))
+    bot._states_by_route[first.route] = first
+    bot._states_by_route[second.route] = second
+
+    release_first = await bot._acquire_cli_slot(first)
+    waiter = asyncio.create_task(bot._acquire_cli_slot(second))
+    await asyncio.sleep(0.05)
+    assert not waiter.done()
+    release_first()
+    (await asyncio.wait_for(waiter, 1))()
+
+
+@pytest.mark.asyncio
+async def test_cap_zero_disables(bot):
+    bot._config.claude_live_process_cap = 0
+    starting = _state(_route(1), FakeSessionManager(connected=False))
+    assert await bot._acquire_cli_slot(starting) is None

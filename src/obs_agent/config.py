@@ -420,6 +420,10 @@ class OBSConfig:
     # vault-u3b.78: evict idle AgentTask child CLIs after this many seconds
     # (they reconnect lazily with --resume on the next wake); 0 disables.
     claude_idle_evict_seconds: float = 1800.0
+    # vault-s40i5: hard cap on live claude CLI processes across all routes. At the cap
+    # the longest-idle CLI is closed; if all are working, a new start waits. 0 disables.
+    # 40 x ~0.4 GB = ~16 GB of the 60 GB host (155 CLIs held ~34 GB on 2026-12-02).
+    claude_live_process_cap: int = 40
     fork_cache_warmup_delay_seconds: float = 1.0
 
     # Cache proxy
@@ -513,6 +517,8 @@ class OBSConfig:
             kwargs["claude_idle_process_cap"] = int(idle_cap)
         if idle_evict := os.environ.get("OBS_CLAUDE_IDLE_EVICT_SECONDS"):
             kwargs["claude_idle_evict_seconds"] = float(idle_evict)
+        if live_cap := os.environ.get("OBS_CLAUDE_LIVE_PROCESS_CAP"):
+            kwargs["claude_live_process_cap"] = int(live_cap)
         if kill_on_idle := os.environ.get("OBS_CLAUDE_KILL_ON_IDLE"):
             kwargs["claude_kill_on_idle"] = kill_on_idle.strip().lower() in {"1", "true", "yes", "on"}
         if fork_cache_delay := os.environ.get("OBS_FORK_CACHE_WARMUP_DELAY_SECONDS"):

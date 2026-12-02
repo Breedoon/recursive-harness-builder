@@ -571,6 +571,35 @@ class TestClientLifecycle:
         mock_client.connect.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_get_client_holds_a_cli_slot_and_releases_it(self, config):
+        """vault-s40i5: a new CLI waits for a live-process cap slot and frees it after connect."""
+        mgr = SessionManager(config=config)
+        events = []
+
+        async def acquire():
+            events.append("acquired")
+            return lambda: events.append("released")
+
+        mgr.client_slot_acquirer = acquire
+        mock_client = AsyncMock()
+        mock_client.connect.side_effect = lambda *a, **k: events.append("connect")
+        with patch("obs_agent.session.ClaudeSDKClient", return_value=mock_client):
+            await mgr.get_client()
+        assert events == ["acquired", "connect", "released"]
+
+        failing = SessionManager(config=config)
+        failing.client_slot_acquirer = acquire
+        events.clear()
+        bad = AsyncMock()
+        bad.connect.side_effect = RuntimeError("boom")
+        with patch("obs_agent.session.ClaudeSDKClient", return_value=bad), patch(
+            "obs_agent.session._CLIENT_CONNECT_RETRY_DELAY_SECONDS", 0
+        ):
+            with pytest.raises(Exception):
+                await failing.get_client()
+        assert events[0] == "acquired" and events[-1] == "released"
+
+    @pytest.mark.asyncio
     async def test_get_client_passes_root_gpt_900k_budget_to_sdk(self, config):
         config.model = "gpt-5.4-mini"
         mgr = SessionManager(config=config)

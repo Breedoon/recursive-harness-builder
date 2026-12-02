@@ -293,6 +293,9 @@ class _ObservabilityChunk:
     session_id: str | None
 
 
+_CLI_CAP_WAIT_SECONDS = 2.0
+
+
 def _cli_has_child_processes(state: "TelegramSessionState") -> bool:
     """True when the route's CLI process has live children (background shell or tool)."""
     client = getattr(state.session_manager, "_client", None)
@@ -899,6 +902,7 @@ class TelegramBot:
         self._background_task: asyncio.Task | None = None
         self._schedule_poller_task: asyncio.Task | None = None
         self._idle_evict_task: asyncio.Task | None = None
+        self._cli_slots_pending = 0
         self._cli_hang_task: asyncio.Task | None = None
         # Loop-stall fix (2026-10-21): last head uuid validated by a per-stream-event
         # refresh, per session. Turn/done/post_run refreshes always re-validate.
@@ -3154,6 +3158,71 @@ class TelegramBot:
         pruned = await self._prune_idle_task_processes(completing_task_id=completing_task_id)
         return pruned + await self._prune_idle_route_processes(completing_task_id=completing_task_id)
 
+    def _make_cli_slot_acquirer(self, state: TelegramSessionState):
+        async def _acquire():
+            return await self._acquire_cli_slot(state)
+
+        return _acquire
+
+    def _evictable_idle_state(self, state: TelegramSessionState, active_task_ids: set[str]) -> bool:
+        if state.busy or state.hook_state.execution_active:
+            return False
+        if state.pending_messages or state.inbox_wake_pending:
+            return False
+        if not state.session_manager.has_connected_client() or _cli_has_child_processes(state):
+            return False
+        task_id = self._fork_task_by_child_route.get(state.route)
+        record = self._fork_tasks_by_id.get(task_id) if task_id else None
+        return record is None or not self._is_fork_task_running(record, active_task_ids=active_task_ids)
+
+    async def _acquire_cli_slot(self, state: TelegramSessionState):
+        """vault-s40i5: hard cap on live claude CLIs. Returns the slot's release callable.
+
+        Live = connected clients of other routes plus starts already admitted but not yet
+        connected. At the cap the longest-idle CLI is closed; if every CLI is working the
+        start waits (it never fails), and is logged once.
+        """
+        cap = int(getattr(self._config, "claude_live_process_cap", 0) or 0)
+        if cap <= 0:
+            return None
+        waited_since: float | None = None
+        while True:
+            live = [
+                other for other in self._states_by_route.values()
+                if other is not state and other.session_manager.has_connected_client()
+            ]
+            if len(live) + self._cli_slots_pending < cap:
+                break
+            active_task_ids = self._active_fork_task_ids()
+            idle = [other for other in live if self._evictable_idle_state(other, active_task_ids)]
+            if idle:
+                oldest = min(idle, key=lambda other: getattr(other.session_manager, "last_activity", None) or 0.0)
+                if await oldest.session_manager.disconnect_idle_client(direct_kill=True):
+                    logger.info(
+                        "[cli_cap] cap=%d live=%d closed idle route=%s for start on route=%s",
+                        cap, len(live), oldest.route, state.route,
+                    )
+                continue
+            if waited_since is None:
+                waited_since = time.monotonic()
+                logger.warning(
+                    "[cli_cap] cap=%d reached with every CLI working; start on route=%s waits",
+                    cap, state.route,
+                )
+            await asyncio.sleep(_CLI_CAP_WAIT_SECONDS)
+        if waited_since is not None:
+            logger.info("[cli_cap] start on route=%s admitted after %.1fs", state.route, time.monotonic() - waited_since)
+        self._cli_slots_pending += 1
+        released = False
+
+        def _release() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                self._cli_slots_pending -= 1
+
+        return _release
+
     async def _prune_idle_route_processes(self, *, completing_task_id: str | None = None) -> int:
         """vault-s40i5: disconnect any route's CLI idle past ``claude_idle_evict_seconds``.
 
@@ -3316,6 +3385,7 @@ class TelegramBot:
             topic_icon_custom_emoji_id=self._topic_metadata_for_route(route).icon_custom_emoji_id,
         )
         hook_state.fork_task_launcher = self._make_fork_task_launcher(route)
+        state.session_manager.client_slot_acquirer = self._make_cli_slot_acquirer(state)
         hook_state.fork_task_outputter = self._make_fork_task_outputter(route)
         hook_state.fork_task_stopper = self._make_fork_task_stopper(route)
         hook_state.cron_creator = self._make_cron_creator(route)
@@ -7770,6 +7840,7 @@ class TelegramBot:
 
         old_manager = state.session_manager
         state.session_manager = SessionManager(config=self._config, hook_state=state.hook_state)
+        state.session_manager.client_slot_acquirer = self._make_cli_slot_acquirer(state)
         # The route's launch configuration belongs to the route, not to one
         # session id: carry it across session switches so a reply-to-older-
         # message switch does not silently drop model, hooks, or env.
