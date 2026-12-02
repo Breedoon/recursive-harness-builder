@@ -173,6 +173,9 @@ class Lane:
     async def close_topic(self, topic: Topic | int) -> dict:
         return await self._rpc.call("POST", "/topic/close", {"lane": self.name, "topic_id": _topic_id(topic)})
 
+    async def delete_topic(self, topic: Topic | int) -> dict:
+        return await self._rpc.call("POST", "/topic/delete", {"lane": self.name, "topic_id": _topic_id(topic)})
+
     async def send(self, topic: Topic | int | str, text: str, reply_to: int | None = None) -> SentMessage:
         topic_id = self._resolve_topic(topic)
         body = {"lane": self.name, "topic_id": topic_id, "text": text}

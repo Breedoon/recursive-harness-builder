@@ -251,6 +251,8 @@ class TelegramRPCServer:
             return result
         if path == "/topic/close":
             return await self._close_topic(chat_id, topic_id)
+        if path == "/topic/delete":
+            return await self._delete_topic(chat_id, topic_id)
         if path == "/send":
             message = await self.client.send_message(chat_id, body["text"], reply_to=int(body.get("reply_to") or topic_id))
             return {"message_id": message.id, "chat_id": chat_id, "date": _json_default(message.date)}
@@ -298,6 +300,14 @@ class TelegramRPCServer:
         if topic is None:
             raise RpcError(500, {"error": "closed topic missing from readback"})
         return {"chat_id": chat_id, "topic_id": topic_id, "closed": bool(topic.closed)}
+
+    async def _delete_topic(self, chat_id: int, topic_id: int) -> dict:
+        # ops-641.3: a really deleted topic, to prove OBS fails loudly rather than half-alive.
+        from telethon import functions
+        await self.client(functions.messages.DeleteTopicHistoryRequest(peer=chat_id, top_msg_id=topic_id))
+        readback = await self.client(functions.messages.GetForumTopicsByIDRequest(peer=chat_id, topics=[topic_id]))
+        present = [t for t in readback.topics if getattr(t, "id", None) == topic_id and type(t).__name__ == "ForumTopic"]
+        return {"chat_id": chat_id, "topic_id": topic_id, "deleted": not present}
 
     def _botapi_log(self, method: str, token: str, profile: str, *, refused: bool = False) -> None:
         from .secrets import bot_id_of
