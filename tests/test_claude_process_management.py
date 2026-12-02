@@ -509,3 +509,18 @@ async def test_cap_zero_disables(bot):
     bot._config.claude_live_process_cap = 0
     starting = _state(_route(1), FakeSessionManager(connected=False))
     assert await bot._acquire_cli_slot(starting) is None
+
+
+@pytest.mark.asyncio
+async def test_cap_admits_over_the_limit_after_max_wait_rather_than_deadlock(bot, monkeypatch):
+    import obs_agent.telegram as tg
+
+    monkeypatch.setattr(tg, "_CLI_CAP_WAIT_SECONDS", 0.01)
+    monkeypatch.setattr(tg, "_CLI_CAP_MAX_WAIT_SECONDS", 0.05)
+    bot._config.claude_live_process_cap = 1
+    _idle_route(bot, 1, idle_for=600, busy=True)
+    starting = _state(_route(2), FakeSessionManager(connected=False))
+    bot._states_by_route[starting.route] = starting
+
+    release = await asyncio.wait_for(bot._acquire_cli_slot(starting), 1)
+    release()
