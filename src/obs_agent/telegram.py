@@ -294,6 +294,7 @@ class _ObservabilityChunk:
 
 
 _CLI_CAP_WAIT_SECONDS = 2.0
+_CLI_CAP_MAX_WAIT_SECONDS = 600.0
 
 
 def _cli_has_child_processes(state: "TelegramSessionState") -> bool:
@@ -3209,6 +3210,14 @@ class TelegramBot:
                     "[cli_cap] cap=%d reached with every CLI working; start on route=%s waits",
                     cap, state.route,
                 )
+            elif time.monotonic() - waited_since >= _CLI_CAP_MAX_WAIT_SECONDS:
+                # A working parent can be blocked on this very child (AgentTaskOutput
+                # block=true); never deadlock the fleet: admit over the cap, loudly.
+                logger.error(
+                    "[cli_cap] cap=%d still full after %.0fs; admitting route=%s over the cap",
+                    cap, time.monotonic() - waited_since, state.route,
+                )
+                break
             await asyncio.sleep(_CLI_CAP_WAIT_SECONDS)
         if waited_since is not None:
             logger.info("[cli_cap] start on route=%s admitted after %.1fs", state.route, time.monotonic() - waited_since)
