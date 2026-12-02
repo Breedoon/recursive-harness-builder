@@ -1,4 +1,4 @@
-# cli-cap (vault-s40i5): dev with a live-CLI cap of 2 and no age eviction. Claude lane on the single existing Claude OAuth credential (lane copy without
+# cli-cap (vault-s40i5): dev with kill-on-idle and a cap of 1 working agent. Claude lane on the single existing Claude OAuth credential (lane copy without
 # the refresh token, tests/e2e/harness/creds.py), a test bot from the pool, Haiku.
 # Secret references only; values live in the secrets file (default /workspace/obs/.env).
 name = "cli-cap"
@@ -17,5 +17,5 @@ OBS_AGENT_MODEL = "haiku"
 OBS_DEFAULT_MODEL = "haiku"
 OBS_EFFORT_LEVEL = "low"
 OBS_NEW_SESSION_EFFORT_LEVEL = "low"
-OBS_CLAUDE_IDLE_EVICT_SECONDS = "0"
-OBS_CLAUDE_LIVE_PROCESS_CAP = "2"
+OBS_CLAUDE_KILL_ON_IDLE = "1"
+OBS_CLAUDE_LIVE_PROCESS_CAP = "1"
