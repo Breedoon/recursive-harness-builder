@@ -18,6 +18,10 @@ def lane_identity(lane_dir: Path, manifest: dict) -> dict:
     events = _records(lane_dir / "events.jsonl")
     processes = _records(lane_dir / "cli-processes.jsonl")
     builds = [e for e in events if e.get("kind") == "session_build"]
+    # A test that deliberately deletes an agent's topic records it here: a session started
+    # at or after that moment can never complete, so its missing completion is expected.
+    teardown = _records(lane_dir.parent.parent / "tests" / lane_dir.name / "expected-teardown.jsonl")
+    torn_down = {(t.get("team"), t.get("agent_name")): float(t["deleted_at"]) for t in teardown}
     ends = [e for e in events if e.get("kind") == "turn_end"]
     rows, errors = [], []
     used_processes, used_ends = set(), set()
@@ -37,9 +41,12 @@ def lane_identity(lane_dir: Path, manifest: dict) -> dict:
         expected_runtime = "cc-2.1.59" if requested == BUNDLED_PATH else "cli:" + Path(requested).name
         row = {"requested": requested, "session_build": build, "processes": native,
                "turn_ends": completions, "errors": []}
-        if not native:
+        expected_dead = agent in torn_down and build["ts"] >= torn_down[agent] - 5 and not completions
+        if expected_dead:
+            row["expected_teardown"] = True
+        if not native and not expected_dead:
             row["errors"].append("missing independent CLI argv0")
-        if not completions:
+        if not completions and not expected_dead:
             row["errors"].append("missing turn_end")
         actual_build = build.get("cli_path") or BUNDLED_PATH
         expected_build = "cc-2.1.59" if requested == BUNDLED_PATH else "cli-path"
