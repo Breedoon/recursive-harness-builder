@@ -101,3 +101,36 @@ async def test_route_lost_during_launch_fails_the_call(config):
     assert not bot._fork_tasks_by_id, "no task record may be left for a child that cannot run"
     assert not state.active_fork_task_ids
     await bot.shutdown()
+
+
+async def test_run_without_route_leaves_no_worker_binding(config):
+    """Live E2E 2026-12-02: a child whose topic was really deleted was woken by an inbox
+    message; the wake re-registered it as "launched", the run then found no route and
+    failed, and the stale binding kept it half-alive in team_worker_state / search_team."""
+    from obs_agent.telegram import _ForkTaskRecord
+
+    bot = TelegramBot(config, fragment_gap=_GAP, enable_background_poller=False)
+    parent_route, parent_state = _parent(bot)
+    child_route = TelegramRoute(chat_id=-10067890, thread_id=555)
+    record = _ForkTaskRecord(
+        task_id="task-dead", parent_route=parent_route, parent_session_id_at_launch="sid-root",
+        parent_source_uuid="", child_route=child_route, child_session_id="sid-dead", prompt="wake",
+        description="Dead", status="launched", is_fork=False, launch_tool_name="AgentTask",
+        team_name=_TEAM, agent_name="0123456789-dead",
+    )
+    bot._fork_tasks_by_id[record.task_id] = record
+    bot._fork_task_by_child_route[child_route] = record.task_id
+    bot._register_team_worker_record(record)  # what the wake path does before the run
+    assert bot._resolve_team_worker_record(team_name=_TEAM, agent_name="0123456789-dead") is record
+
+    await bot._execute_fork_task(record.task_id)  # no route state for child_route
+
+    assert record.status == "failed"
+    assert bot._resolve_team_worker_record(team_name=_TEAM, agent_name="0123456789-dead") is None
+    import sqlite3
+
+    with sqlite3.connect(bot._state_store._db_path) as conn:
+        rows = conn.execute("SELECT status FROM team_worker_state WHERE task_id='task-dead'").fetchall()
+    assert rows == []
+    assert child_route not in bot._fork_task_by_child_route
+    await bot.shutdown()

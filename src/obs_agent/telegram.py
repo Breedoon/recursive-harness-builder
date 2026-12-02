@@ -13479,6 +13479,13 @@ class TelegramBot:
             record.completed_at = time.time()
             if parent_state is not None:
                 parent_state.active_fork_task_ids.discard(task_id)
+            if child_state is None:
+                # ops-641.3: a wake re-registers the worker before this run; with the
+                # route gone that left a "launched" binding behind (half-alive in
+                # search_team). Route teardown is authoritative, so unbind here too.
+                if self._fork_task_by_child_route.get(record.child_route) == task_id:
+                    self._fork_task_by_child_route.pop(record.child_route, None)
+                self._remove_team_worker_mappings_for_task(task_id)
             self._persist_task_handle_record(record)
             return
         child_state.last_bot = bot
