@@ -11,6 +11,7 @@ release-ready until both are included and tested.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import importlib.util
 import json
 import os
@@ -630,11 +631,21 @@ async def _real_cli_oom(lane, state):
         return matches[0]
     target = await _until_changed(lane, active_target)
     assert not lane.find("turn_end", agent=topic, after=start), "target turn ended before the OOM request"
+    daemon = (await lane.ready())["obs_pid"]
+    zone_check = ("import os,pathlib,sys,time; "
+                  "items=pathlib.Path('/proc',sys.argv[1],'environ').read_bytes().split(b'\\0'); "
+                  "tz=next((x[3:].decode() for x in items if x.startswith(b'TZ=')),None); "
+                  "os.environ.pop('TZ',None) if tz is None else os.environ.__setitem__('TZ',tz); "
+                  "time.tzset(); print(time.strftime('%z'))")
+    zone = await lane.exec(PYTHON, "-c", zone_check, str(daemon))
+    assert zone["rc"] == 0 and zone["stdout"].strip() == "+0000", "OBS log timezone is not verified UTC"
     log = lane.lane_dir / "logs/telegram-prod.log"
-    saw_minus_nine = asyncio.get_running_loop().create_future()
+    minus_nine_lines = asyncio.Queue()
     def on_line(text, _seen):
-        if "exit code -9" in text and not saw_minus_nine.done():
-            saw_minus_nine.set_result(True)
+        match = re.match(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3}) claude_agent_sdk\..*? ERROR .*exit code -9\b", text)
+        if match:
+            logged_at = datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S,%f").replace(tzinfo=timezone.utc).timestamp()
+            minus_nine_lines.put_nowait(logged_at)
     tail = FileTail(log, on_line)
     tail.offset = log.stat().st_size
     tail.start()
@@ -656,6 +667,11 @@ async def _real_cli_oom(lane, state):
         assert expected_others <= surviving_others, "another process disappeared during the lane OOM"
         victim = helper["victims"][0]
         killed_at = time.time() - time.monotonic() + victim["kernel_monotonic_usec"] / 1_000_000
+        async with asyncio.timeout(max(0, killed_at + 60 - time.time())):
+            while True:
+                logged_at = await minus_nine_lines.get()
+                if helper["lowered_at"] <= logged_at <= killed_at + 60:
+                    break
         end = await lane.wait("turn_end", match={"trigger_message_id": sent.message_id}, after=start, timeout=180)
         assert end["ts"] >= killed_at, "target turn ended before the kernel kill"
         recovery = [event for event in lane.find("recovery", agent=topic, after=start)
