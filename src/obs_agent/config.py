@@ -420,10 +420,10 @@ class OBSConfig:
     # vault-u3b.78: evict idle AgentTask child CLIs after this many seconds
     # (they reconnect lazily with --resume on the next wake); 0 disables.
     claude_idle_evict_seconds: float = 1800.0
-    # vault-s40i5: hard cap on live claude CLI processes across all routes. At the cap
-    # the longest-idle CLI is closed; if all are working, a new start waits. 0 disables.
-    # 40 x ~0.4 GB = ~16 GB of the 60 GB host (155 CLIs held ~34 GB on 2026-12-02).
-    claude_live_process_cap: int = 40
+    # vault-s40i5: at most this many agents working at once; a new start waits when
+    # full (Daniel 2026-12-02 13:00Z/13:12Z: "20 agents ... at once", "for active
+    # agents"). Idle CLIs are closed by claude_kill_on_idle, not counted. 0 disables.
+    claude_live_process_cap: int = 20
     fork_cache_warmup_delay_seconds: float = 1.0
 
     # Cache proxy

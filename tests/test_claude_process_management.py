@@ -360,8 +360,9 @@ async def test_cap_zero_prunes_idle_without_being_required_for_direct_kill(bot):
 
 # vault-s40i5: routes with no idle-ready AgentTask record (trunks, direct chats, the
 # Registry, schedule-driven roots, and tasks resumed after a restart that never got
-# idle_ready back) were never pruned. On 2026-12-02 153-158 such CLIs held 32-34 GiB
-# RAM plus 16 GiB swap before the host OOM storm.
+# idle_ready back) were never pruned. On 2026-12-02 153-158 such CLIs held 32-34 GB
+# RAM plus 16 GB swap before the host OOM storm. Daniel 13:12Z: kill every agent's
+# CLI the moment it goes idle; a cap of 20 counts only working agents.
 
 
 def _idle_route(bot, index, *, idle_for, busy=False, connected=True):
@@ -373,24 +374,32 @@ def _idle_route(bot, index, *, idle_for, busy=False, connected=True):
 
 
 @pytest.mark.asyncio
-async def test_route_without_task_record_is_pruned_after_idle_threshold(bot):
-    bot._config.claude_idle_evict_seconds = 1800
+async def test_kill_on_idle_closes_every_idle_route_at_once(bot):
     bot._config.claude_kill_on_idle = True
-    _, trunk = _idle_route(bot, 1, idle_for=3600)
-    _, fresh = _idle_route(bot, 2, idle_for=60)
-    _, busy = _idle_route(bot, 3, idle_for=3600, busy=True)
-    _, gone = _idle_route(bot, 4, idle_for=3600, connected=False)
+    _, trunk = _idle_route(bot, 1, idle_for=1)
+    _, busy = _idle_route(bot, 2, idle_for=1, busy=True)
+    _, gone = _idle_route(bot, 3, idle_for=1, connected=False)
 
     assert await bot._prune_idle_claude_processes() == 1
     assert trunk.disconnect_calls == [True]
-    assert fresh.disconnect_calls == busy.disconnect_calls == gone.disconnect_calls == []
+    assert busy.disconnect_calls == gone.disconnect_calls == []
 
 
 @pytest.mark.asyncio
-async def test_task_route_not_idle_ready_is_pruned_once_route_idle(bot):
+async def test_without_kill_on_idle_routes_close_after_age(bot):
+    bot._config.claude_kill_on_idle = False
     bot._config.claude_idle_evict_seconds = 1800
+    _, old = _idle_route(bot, 1, idle_for=3600)
+    _, fresh = _idle_route(bot, 2, idle_for=60)
+
+    assert await bot._prune_idle_claude_processes() == 1
+    assert old.disconnect_calls == [True] and fresh.disconnect_calls == []
+
+
+@pytest.mark.asyncio
+async def test_task_route_not_idle_ready_is_closed_when_idle(bot):
     bot._config.claude_kill_on_idle = True
-    route, manager = _idle_route(bot, 1, idle_for=3600)
+    route, manager = _idle_route(bot, 1, idle_for=5)
     record = _record("resumed", route, completed_at=time.time() - 3600, idle_ready=False)
     record.status = "launched"
     bot._fork_tasks_by_id = {record.task_id: record}
@@ -401,87 +410,102 @@ async def test_task_route_not_idle_ready_is_pruned_once_route_idle(bot):
 
 
 @pytest.mark.asyncio
-async def test_route_with_running_task_or_queued_input_is_kept(bot):
-    bot._config.claude_idle_evict_seconds = 60
-    running_route, running = _idle_route(bot, 1, idle_for=3600)
-    record = _record("running", running_route, completed_at=time.time() - 3600, idle_ready=False)
+async def test_route_with_running_task_queued_input_lock_or_children_is_kept(bot, monkeypatch):
+    import obs_agent.telegram as tg
+
+    bot._config.claude_kill_on_idle = True
+    running_route, running = _idle_route(bot, 1, idle_for=5)
+    record = _record("running", running_route, completed_at=time.time(), idle_ready=False)
     bot._fork_tasks_by_id = {record.task_id: record}
     bot._fork_task_by_child_route = {running_route: record.task_id}
     bot._fork_task_tasks["running"] = FakeRunningTask()
-    queued_route, queued = _idle_route(bot, 2, idle_for=3600)
+    queued_route, queued = _idle_route(bot, 2, idle_for=5)
     bot._states_by_route[queued_route].inbox_wake_pending = True
+    locked_route, locked = _idle_route(bot, 3, idle_for=5)
+    lock = bot._get_route_lock(locked_route)
+    await lock.acquire()
+    child_route, with_child = _idle_route(bot, 4, idle_for=5)
+    monkeypatch.setattr(tg, "_cli_has_child_processes", lambda state: state.route == child_route)
 
     assert await bot._prune_idle_claude_processes() == 0
-    assert running.disconnect_calls == queued.disconnect_calls == []
+    assert running.disconnect_calls == queued.disconnect_calls == locked.disconnect_calls == []
+    assert with_child.disconnect_calls == []
+    lock.release()
 
 
 @pytest.mark.asyncio
-async def test_route_pruning_off_when_age_eviction_disabled(bot):
-    bot._config.claude_idle_evict_seconds = 0
-    bot._config.claude_kill_on_idle = True
-    _, trunk = _idle_route(bot, 1, idle_for=36000)
-
-    assert await bot._prune_idle_claude_processes() == 0
-    assert trunk.disconnect_calls == []
-
-
-@pytest.mark.asyncio
-async def test_route_with_live_cli_children_is_kept(bot, monkeypatch):
+async def test_turn_end_kills_the_idle_route_cli_right_away(bot, monkeypatch):
     import obs_agent.telegram as tg
 
-    bot._config.claude_idle_evict_seconds = 60
-    _, manager = _idle_route(bot, 1, idle_for=3600)
-    monkeypatch.setattr(tg, "_cli_has_child_processes", lambda state: True)
+    monkeypatch.setattr(tg, "_IDLE_KILL_SETTLE_SECONDS", 0.01)
+    bot._config.claude_kill_on_idle = True
+    route, manager = _idle_route(bot, 1, idle_for=0)
 
-    assert await bot._prune_idle_claude_processes() == 0
+    bot._schedule_idle_route_kill(bot._states_by_route[route])
+    await asyncio.gather(*bot._idle_kill_tasks)
+
+    assert manager.disconnect_calls == [True]
+
+
+@pytest.mark.asyncio
+async def test_turn_end_kill_skips_a_route_that_started_again(bot, monkeypatch):
+    import obs_agent.telegram as tg
+
+    monkeypatch.setattr(tg, "_IDLE_KILL_SETTLE_SECONDS", 0.01)
+    bot._config.claude_kill_on_idle = True
+    route, manager = _idle_route(bot, 1, idle_for=0)
+    state = bot._states_by_route[route]
+
+    bot._schedule_idle_route_kill(state)
+    state.busy = True  # the next queued turn started during the settle delay
+    await asyncio.gather(*bot._idle_kill_tasks)
+
     assert manager.disconnect_calls == []
 
 
-# vault-s40i5: a hard cap on live CLIs (Daniel 2026-12-02: "a cap on how many active
-# processes we have"). The old claude_idle_process_cap is skipped under kill_on_idle
-# and only ever counted idle-ready task CLIs.
+@pytest.mark.asyncio
+async def test_turn_end_kill_off_without_kill_on_idle(bot):
+    bot._config.claude_kill_on_idle = False
+    route, _ = _idle_route(bot, 1, idle_for=0)
+    bot._schedule_idle_route_kill(bot._states_by_route[route])
+    assert not bot._idle_kill_tasks
 
 
 def test_live_process_cap_default():
     from obs_agent.config import OBSConfig
 
-    assert OBSConfig.__dataclass_fields__["claude_live_process_cap"].default == 40
+    assert OBSConfig.__dataclass_fields__["claude_live_process_cap"].default == 20
 
 
 @pytest.mark.asyncio
-async def test_cap_closes_longest_idle_cli_before_a_new_start(bot):
-    bot._config.claude_live_process_cap = 2
-    _, older = _idle_route(bot, 1, idle_for=600)
-    _, newer = _idle_route(bot, 2, idle_for=60)
-    starting = _state(_route(3), FakeSessionManager(connected=False))
+async def test_cap_counts_only_working_agents(bot):
+    bot._config.claude_live_process_cap = 1
+    _idle_route(bot, 1, idle_for=600)  # connected but idle: not counted
+    starting = _state(_route(2), FakeSessionManager(connected=False))
     bot._states_by_route[starting.route] = starting
 
-    release = await bot._acquire_cli_slot(starting)
-
-    assert older.disconnect_calls == [True]
-    assert newer.disconnect_calls == []
+    release = await asyncio.wait_for(bot._acquire_cli_slot(starting), 1)
     release()
     assert bot._cli_slots_pending == 0
 
 
 @pytest.mark.asyncio
-async def test_cap_full_of_working_clis_makes_new_start_wait_not_fail(bot, monkeypatch):
+async def test_cap_full_of_working_agents_makes_new_start_wait_not_fail(bot, monkeypatch):
     import obs_agent.telegram as tg
 
     monkeypatch.setattr(tg, "_CLI_CAP_WAIT_SECONDS", 0.01)
     bot._config.claude_live_process_cap = 1
-    _, busy = _idle_route(bot, 1, idle_for=600, busy=True)
+    busy_route, busy = _idle_route(bot, 1, idle_for=600, busy=True)
     starting = _state(_route(2), FakeSessionManager(connected=False))
     bot._states_by_route[starting.route] = starting
 
     waiter = asyncio.create_task(bot._acquire_cli_slot(starting))
     await asyncio.sleep(0.05)
-    assert not waiter.done(), "start must wait while every CLI works"
+    assert not waiter.done(), "start must wait while the cap is full of working agents"
     assert busy.disconnect_calls == []
 
-    busy.connected = False  # the working CLI finishes and is reaped
+    bot._states_by_route[busy_route].busy = False  # its turn ends
     release = await asyncio.wait_for(waiter, 1)
-    assert callable(release)
     release()
 
 
@@ -505,13 +529,6 @@ async def test_pending_starts_count_toward_the_cap(bot, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cap_zero_disables(bot):
-    bot._config.claude_live_process_cap = 0
-    starting = _state(_route(1), FakeSessionManager(connected=False))
-    assert await bot._acquire_cli_slot(starting) is None
-
-
-@pytest.mark.asyncio
 async def test_cap_admits_over_the_limit_after_max_wait_rather_than_deadlock(bot, monkeypatch):
     import obs_agent.telegram as tg
 
@@ -524,3 +541,10 @@ async def test_cap_admits_over_the_limit_after_max_wait_rather_than_deadlock(bot
 
     release = await asyncio.wait_for(bot._acquire_cli_slot(starting), 1)
     release()
+
+
+@pytest.mark.asyncio
+async def test_cap_zero_disables(bot):
+    bot._config.claude_live_process_cap = 0
+    starting = _state(_route(1), FakeSessionManager(connected=False))
+    assert await bot._acquire_cli_slot(starting) is None
