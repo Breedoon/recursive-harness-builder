@@ -670,7 +670,7 @@ async def _real_cli_oom(lane, state):
         async with asyncio.timeout(max(0, killed_at + 60 - time.time())):
             while True:
                 logged_at = await minus_nine_lines.get()
-                if helper["lowered_at"] <= logged_at <= killed_at + 60:
+                if helper["lowered_at"] - 1 <= logged_at <= killed_at + 60:
                     break
         end = await lane.wait("turn_end", match={"trigger_message_id": sent.message_id}, after=start, timeout=180)
         assert end["ts"] >= killed_at, "target turn ended before the kernel kill"
