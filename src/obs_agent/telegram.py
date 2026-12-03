@@ -3352,6 +3352,19 @@ class TelegramBot:
         cap = int(getattr(self._config, "claude_live_process_cap", 0) or 0)
         if cap <= 0:
             return None
+        # P0 2026-12-03: Daniel's (or Pati's) own message is never queued behind background
+        # agents; the topic looked idle for minutes while his turn waited for a slot.
+        if getattr(state.session_manager, "turn_direct_human", False):
+            active = sum(
+                1 for other in self._states_by_route.values()
+                if other is not state and self._is_active_cli_state(other)
+            )
+            if active + self._cli_slots_pending >= cap:
+                logger.warning(
+                    "[cli_cap] cap=%d active=%d pending=%d; direct human message on route=%s bypasses the cap",
+                    cap, active, self._cli_slots_pending, state.route,
+                )
+            cap = 0
         waited_since: float | None = None
         overflow_refusal_logged = False
         while True:
@@ -3359,7 +3372,10 @@ class TelegramBot:
                 1 for other in self._states_by_route.values()
                 if other is not state and self._is_active_cli_state(other)
             )
-            if active + self._cli_slots_pending < cap:
+            if cap <= 0 or active + self._cli_slots_pending < cap:
+                break
+            if waited_since is not None and getattr(state.session_manager, "turn_direct_human", False):
+                logger.warning("[cli_cap] direct human message arrived for waiting route=%s; admitting now", state.route)
                 break
             if waited_since is None:
                 waited_since = time.monotonic()
@@ -11260,6 +11276,9 @@ class TelegramBot:
         )
         if lock.locked() or state.busy:
             state.hook_state.message_queue.put_nowait(incoming)
+            if incoming.direct_human:
+                # A turn of this route still waiting on the live-CLI cap starts now.
+                state.session_manager.turn_direct_human = True
             logger.info("[process_message] queued while busy route=%s", route)
             try:
                 await self._send_received_marker(

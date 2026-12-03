@@ -169,6 +169,8 @@ class SessionManager:
         self.client_slot_acquirer = None
         self._session_id: str | None = None
         self._turn_priority_key = secrets.token_hex(16)
+        # P0 2026-12-03: a turn for a direct human message never waits on the live-CLI cap.
+        self.turn_direct_human = False
         self.last_activity: float | None = None
         self._client: ClaudeSDKClient | None = None
         self._connected: bool = False
@@ -221,6 +223,7 @@ class SessionManager:
         self.last_activity = time.time()
 
     def set_turn_foreground(self, foreground: bool) -> None:
+        self.turn_direct_human = bool(foreground)
         from obs_agent.config import resolve_model_context
         from obs_agent.spark import is_spark_model
         from obs_agent.turn_priority import set_foreground
