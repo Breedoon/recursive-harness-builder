@@ -779,6 +779,37 @@ async def test_restart_reaps_owned_background_tool(lane):
         pytest.xfail("vault-swyta: observed background tool survives maintenance restart")
 
 
+async def _long_lived_lane_processes(lane):
+    """Identities (lane pid, start ticks) of the lane processes that must outlive the CLI OOM.
+
+    Roles: init (lane pid 1), supervisord, the lane-obs-wrapper.sh process supervisord started, and
+    the OBS daemon (lanectl /ready obs_pid), which must be that wrapper's child. Fails closed if any
+    role is missing or ambiguous. Short-lived processes are deliberately not included: the wrapper's
+    health-check curl and sleep, and its own bash forks (subshells, command substitutions), which
+    carry the wrapper's command line but come and go.
+    """
+    procs = await lane.procs()
+    obs_pid = (await lane.ready()).get("obs_pid")
+    live = [p for p in procs if p.get("state") not in {"Z", "X"}]
+    def named(p, suffix):
+        return any(str(arg).endswith(suffix) for arg in (p.get("args") or [])[:2])
+    roles = {}
+    init = [p for p in live if p["pid"] == 1]
+    supervisors = [p for p in live if named(p, "supervisord")]
+    wrappers = [p for p in live if named(p, "lane-obs-wrapper.sh")
+                and len(supervisors) == 1 and p["ppid"] == supervisors[0]["pid"]]
+    daemon = [p for p in live if p["pid"] == obs_pid]
+    assert len(init) == 1 and len(supervisors) == 1 and len(wrappers) == 1 and len(daemon) == 1, \
+        {"long_lived_roles_missing": {"init": len(init), "supervisord": len(supervisors),
+                                      "wrapper": len(wrappers), "obs": len(daemon), "obs_pid": obs_pid}}
+    assert daemon[0]["ppid"] == wrappers[0]["pid"], {"obs_not_under_wrapper": daemon[0]}
+    roles["init"] = (1, init[0]["start"])
+    roles["supervisord"] = (supervisors[0]["pid"], supervisors[0]["start"])
+    roles["wrapper"] = (wrappers[0]["pid"], wrappers[0]["start"])
+    roles["obs"] = (daemon[0]["pid"], daemon[0]["start"])
+    return roles
+
+
 async def _request_real_cli_oom(lane):
     nonce = os.environ.get("OBS_E2E_OOM_NONCE")
     assert nonce and len(nonce) >= 16, "reviewed host OOM broker is not provisioned"
@@ -1149,7 +1180,8 @@ async def _real_cli_oom(lane, state):
     tail.start()
     try:
         # The fixture's own shell and holder end with the killed CLI, and the trigger exits once it
-        # has released them; every other lane process must survive the OOM.
+        # has released them; no other process may be OOM-killed, and the long-lived lane processes
+        # must survive (see the survival check below).
         fixture_pids = {p["pid"] for p in await lane.procs() if any(inside in str(arg) for arg in p.get("args") or [])}
         assert fixture_pids, "the held Bash fixture is not running in the lane"
         trigger = await lane._ctl.call("POST", "/exec", {"argv": [PYTHON, "-c", _OOM_TRIGGER, inside], "background": True})
@@ -1162,6 +1194,7 @@ async def _real_cli_oom(lane, state):
         armed_proof = json.loads(armed_file.read_text())
         lane_limit = str(lane.manifest["flags"]["lane_memory_mib"] * 1024 * 1024)
         assert armed_proof.get("original_limit") == lane_limit, {"trigger_armed_with": armed_proof, "lane_limit": lane_limit}
+        long_lived = await _long_lived_lane_processes(lane)
         receipt = await _request_real_cli_oom(lane)
         evidence = lane.run_dir / "tests" / lane.name / "cli-oom-receipt.json"
         evidence.parent.mkdir(parents=True, exist_ok=True)
@@ -1180,10 +1213,23 @@ async def _real_cli_oom(lane, state):
         mapped = [p for p in before if p.get("lane_pid") == target["pid"] and p.get("start_ticks") == target["start"] and p.get("comm") == "claude"]
         assert len(mapped) == 1 and (helper.get("top_candidate") or {}).get("pid") == mapped[0]["pid"], "target CLI host identity was not the selected candidate"
         assert [p.get("pid") for p in helper.get("victims") or []] == [mapped[0]["pid"]], "kernel killed a different process"
-        expected_others = {(p.get("pid"), p.get("start_ticks")) for p in before
-                           if p.get("pid") != mapped[0]["pid"] and p.get("lane_pid") not in fixture_pids}
-        surviving_others = {(p.get("pid"), p.get("start_ticks")) for p in after}
-        assert expected_others <= surviving_others, "another process disappeared during the lane OOM"
+        # Kills: the victim list is complete (matched to the lane's oom_kill counter) and holds only the
+        # target, with no collateral, so no other process was OOM-killed. Survival: the long-lived lane
+        # processes, by identity, must still be there. Routine short-lived processes (the wrapper's
+        # health-check curl and sleep) turn over in any 30 s window and are not required to survive;
+        # requiring every pre-OOM process (as before) failed on that turnover, not on a kill.
+        surviving = {(p.get("pid"), p.get("start_ticks")) for p in after}
+        survival = {}
+        for role, (lane_pid, start_ticks) in long_lived.items():
+            host = [p for p in before if p.get("lane_pid") == lane_pid and p.get("start_ticks") == start_ticks]
+            assert len(host) == 1, {"long_lived_not_in_helper_snapshot": role, "lane_pid": lane_pid}
+            survival[role] = {"lane_pid": lane_pid, "start_ticks": start_ticks, "host_pid": host[0]["pid"],
+                              "survived": (host[0]["pid"], host[0]["start_ticks"]) in surviving}
+        departed = [p for p in before if (p.get("pid"), p.get("start_ticks")) not in surviving
+                    and p.get("pid") != mapped[0]["pid"] and p.get("lane_pid") not in fixture_pids]
+        (evidence.parent / "cli-oom-survival.json").write_text(json.dumps(
+            {"required": survival, "departed_not_killed": departed}, indent=2, sort_keys=True) + "\n")
+        assert all(item["survived"] for item in survival.values()), {"long_lived_lost": survival}
         victim = helper["victims"][0]
         killed_at = time.time() - time.monotonic() + victim["kernel_monotonic_usec"] / 1_000_000
         async with asyncio.timeout(max(0, killed_at + 60 - time.time())):
