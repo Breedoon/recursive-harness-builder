@@ -10677,6 +10677,9 @@ class TelegramBot:
                     agent_name=projection[1] if projection is not None else None,
                     session_id=state.session_id,
                 )
+            # The first connect happens here, before the runner marks the turn: a direct
+            # human message must not wait on the live-CLI cap (P0 2026-12-03).
+            state.session_manager.turn_direct_human = bool(direct_human)
             await state.session_manager.get_client()
             self._bind_state_session(state)
             latest_session_bootstrap = None
