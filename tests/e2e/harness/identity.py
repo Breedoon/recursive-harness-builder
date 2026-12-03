@@ -92,20 +92,37 @@ def _expected_restart(lane_dir: Path, build: dict, native: list[dict], events: l
     return False
 
 
+# Bounds for _resumed_system_wake, from the observed restart protocol:
+# - The restart witness (restart_identity.before_restart) is recorded while its own turn is held in
+#   a tool call; obs22 holds it in `sleep 25`, and _expected_restart requires that tool call to be
+#   cut off by the restart. So the witness window, from the witness's build to the restart, lasts
+#   at most the tool plus model start-up. Observed 3.9 s (run 20261203T161000Z-855abc); 60 s allows
+#   for slow model start-up without admitting a long-running or hung wake.
+# - OBS resumes turns cut off by a maintenance restart only within its 15-minute maintenance
+#   recovery window (Host Maintenance, "Restarting OBS without losing running agents"); a resume
+#   later than that is not this restart's resume. Observed 36.9 s.
+_WITNESS_WINDOW_MAX_S = 60.0
+_MAINTENANCE_RESUME_MAX_S = 900.0
+
+
 def _resumed_system_wake(lane_dir: Path, build: dict, native: list[dict], events: list[dict],
                          processes: list[dict], requested: str) -> bool:
-    """A turn OBS started by itself (trigger ``none``), cut off by a recorded maintenance restart,
-    then resumed and finished by the new daemon.
+    """A turn OBS started by itself (trigger ``none``) inside a recorded restart witness's window,
+    cut off by that restart, then resumed and finished by the new daemon.
 
     Run 20261203T161000Z-855abc: in the obs22 restart case the child's idle notice woke its parent
-    (trigger none) 3.8 s before the restart, so the parent's build under the old daemon had no
-    turn_end there; the new daemon resumed the same session and finished it. Test-driven turns
-    (message-triggered, the restart witness included) never qualify: they must pass
-    ``_expected_restart``. Required here, all from independent records: the wake's own turn_start
-    under the build's daemon, a successful recorded restart of exactly that daemon after the build,
-    this build's CLI recorded with the requested argv0 and gone in the post-restart snapshot, and a
-    resume of the same session (or its recorded fork) by the new daemon with its own CLI and an
-    unfailed turn_end.
+    (trigger none) 0.1 s after the witness's held turn began and 3.8 s before the restart, so the
+    parent's build under the old daemon had no turn_end there; the new daemon resumed the same
+    session and finished it. Test-driven turns (message-triggered, the witness included) never
+    qualify: they must pass ``_expected_restart``. Required here, all from independent records:
+    - the wake's own turn_start under the build's daemon, with trigger ``none``;
+    - a successful recorded restart of exactly that daemon whose witness is in the same team, with
+      the wake's build and every CLI of it started inside the witness window (witness build to
+      restart), and that window no longer than _WITNESS_WINDOW_MAX_S;
+    - this build's CLIs recorded with the requested argv0 and all gone in the post-restart snapshot;
+    - the agent's first build under the new daemon after the restart is a resume, within
+      _MAINTENANCE_RESUME_MAX_S, of the same session (or its recorded fork), with its own CLI and an
+      unfailed turn_end before the agent's next build.
     """
     team, agent = build.get("team"), build.get("agent_name")
     wake = [e for e in events if e.get("kind") == "turn_start" and e.get("team") == team
@@ -123,16 +140,23 @@ def _resumed_system_wake(lane_dir: Path, build: dict, native: list[dict], events
     finishes = _records(root / "restart-finish.jsonl")
     for start in _records(root / "restart-start.jsonl"):
         done = [r for r in finishes if r.get("id") == start.get("id")]
-        if len(done) != 1:
+        if len(done) != 1 or start.get("team") != team:
             continue
         finish = done[0]
         try:
             old_daemon = int(start["old_daemon_pid"])
+            witness_built = float(start["old_build_ts"])
             restarted_at = float(start["restart_at"])
             new_daemon = int(finish["new_daemon_pid"])
         except (KeyError, TypeError, ValueError):
             continue
-        if build.get("pid") != old_daemon or not build["ts"] <= restarted_at or new_daemon == old_daemon:
+        if build.get("pid") != old_daemon or new_daemon == old_daemon:
+            continue
+        if not 0 <= restarted_at - witness_built <= _WITNESS_WINDOW_MAX_S:
+            continue
+        if not witness_built <= build["ts"] <= restarted_at:
+            continue
+        if any(not build["ts"] <= p.get("ts", 0) <= restarted_at for p in native):
             continue
         if (finish.get("restart_rc") != 0 or
                 f"sent SIGUSR1 (maintenance restart) to telegram_main pid {old_daemon}" not in finish.get("restart_stdout", "")):
@@ -142,27 +166,31 @@ def _resumed_system_wake(lane_dir: Path, build: dict, native: list[dict], events
                 not isinstance(p, dict) or ((p.get("pid"), p.get("start")) in identities and p.get("state") not in {"Z", "X"})
                 for p in snapshot):
             continue
-        resumed = [e for e in events if e.get("kind") == "session_build" and e.get("team") == team
-                   and e.get("agent_name") == agent and e.get("pid") == new_daemon
-                   and e.get("source") == "resume" and e.get("ts", 0) >= restarted_at and e.get("session_id")]
-        for later in resumed:
-            new_session = later["session_id"]
-            linked = new_session == old_session or any(
-                e.get("kind") == "recovery" and e.get("team") == team and e.get("agent_name") == agent
-                and e.get("outcome") == "forked" and e.get("old_session_id") == old_session
-                and e.get("session_id") == new_session and restarted_at <= e.get("ts", 0) <= later["ts"]
-                for e in events)
-            next_builds = [e["ts"] for e in resumed if e["ts"] > later["ts"]]
-            until = min(next_builds) if next_builds else float("inf")
-            native_resume = any(p.get("team") == team and p.get("agent_name") == agent
-                                and p.get("argv0") == requested and later["ts"] <= p.get("ts", 0) < until
-                                for p in processes)
-            completed = any(e.get("kind") == "turn_end" and e.get("team") == team and e.get("agent_name") == agent
-                            and e.get("pid") == new_daemon and e.get("session_id") == new_session
-                            and e.get("failed") is False and later["ts"] <= e.get("ts", 0) < until
-                            for e in events)
-            if linked and native_resume and completed:
-                return True
+        after = sorted((e for e in events if e.get("kind") == "session_build" and e.get("team") == team
+                        and e.get("agent_name") == agent and e.get("ts", 0) >= restarted_at),
+                       key=lambda e: e.get("ts", 0))
+        if not after:
+            continue
+        later = after[0]
+        if (later.get("pid") != new_daemon or later.get("source") != "resume" or not later.get("session_id")
+                or later["ts"] - restarted_at > _MAINTENANCE_RESUME_MAX_S):
+            continue
+        new_session = later["session_id"]
+        linked = new_session == old_session or any(
+            e.get("kind") == "recovery" and e.get("team") == team and e.get("agent_name") == agent
+            and e.get("outcome") == "forked" and e.get("old_session_id") == old_session
+            and e.get("session_id") == new_session and restarted_at <= e.get("ts", 0) <= later["ts"]
+            for e in events)
+        until = after[1]["ts"] if len(after) > 1 else float("inf")
+        native_resume = any(p.get("team") == team and p.get("agent_name") == agent
+                            and p.get("argv0") == requested and later["ts"] <= p.get("ts", 0) < until
+                            for p in processes)
+        ends = [e for e in events if e.get("kind") == "turn_end" and e.get("team") == team
+                and e.get("agent_name") == agent and e.get("pid") == new_daemon
+                and later["ts"] <= e.get("ts", 0) < until]
+        completed = bool(ends) and all(e.get("failed") is False and e.get("session_id") == new_session for e in ends)
+        if linked and native_resume and completed:
+            return True
     return False
 
 
