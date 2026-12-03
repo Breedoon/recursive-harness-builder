@@ -92,6 +92,80 @@ def _expected_restart(lane_dir: Path, build: dict, native: list[dict], events: l
     return False
 
 
+def _resumed_system_wake(lane_dir: Path, build: dict, native: list[dict], events: list[dict],
+                         processes: list[dict], requested: str) -> bool:
+    """A turn OBS started by itself (trigger ``none``), cut off by a recorded maintenance restart,
+    then resumed and finished by the new daemon.
+
+    Run 20261203T161000Z-855abc: in the obs22 restart case the child's idle notice woke its parent
+    (trigger none) 3.8 s before the restart, so the parent's build under the old daemon had no
+    turn_end there; the new daemon resumed the same session and finished it. Test-driven turns
+    (message-triggered, the restart witness included) never qualify: they must pass
+    ``_expected_restart``. Required here, all from independent records: the wake's own turn_start
+    under the build's daemon, a successful recorded restart of exactly that daemon after the build,
+    this build's CLI recorded with the requested argv0 and gone in the post-restart snapshot, and a
+    resume of the same session (or its recorded fork) by the new daemon with its own CLI and an
+    unfailed turn_end.
+    """
+    team, agent = build.get("team"), build.get("agent_name")
+    wake = [e for e in events if e.get("kind") == "turn_start" and e.get("team") == team
+            and e.get("agent_name") == agent and e.get("pid") == build.get("pid")
+            and build["ts"] - 2 <= e.get("ts", 0) <= build["ts"]]
+    if len(wake) != 1 or wake[0].get("trigger") != "none":
+        return False
+    if not native or any(p.get("argv0") != requested for p in native):
+        return False
+    old_session = build.get("session_id")
+    if not old_session:
+        return False
+    identities = {(p.get("pid"), p.get("start")) for p in native}
+    root = lane_dir.parent.parent / "tests" / lane_dir.name
+    finishes = _records(root / "restart-finish.jsonl")
+    for start in _records(root / "restart-start.jsonl"):
+        done = [r for r in finishes if r.get("id") == start.get("id")]
+        if len(done) != 1:
+            continue
+        finish = done[0]
+        try:
+            old_daemon = int(start["old_daemon_pid"])
+            restarted_at = float(start["restart_at"])
+            new_daemon = int(finish["new_daemon_pid"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if build.get("pid") != old_daemon or not build["ts"] <= restarted_at or new_daemon == old_daemon:
+            continue
+        if (finish.get("restart_rc") != 0 or
+                f"sent SIGUSR1 (maintenance restart) to telegram_main pid {old_daemon}" not in finish.get("restart_stdout", "")):
+            continue
+        snapshot = finish.get("after_processes")
+        if not isinstance(snapshot, list) or any(
+                not isinstance(p, dict) or ((p.get("pid"), p.get("start")) in identities and p.get("state") not in {"Z", "X"})
+                for p in snapshot):
+            continue
+        resumed = [e for e in events if e.get("kind") == "session_build" and e.get("team") == team
+                   and e.get("agent_name") == agent and e.get("pid") == new_daemon
+                   and e.get("source") == "resume" and e.get("ts", 0) >= restarted_at and e.get("session_id")]
+        for later in resumed:
+            new_session = later["session_id"]
+            linked = new_session == old_session or any(
+                e.get("kind") == "recovery" and e.get("team") == team and e.get("agent_name") == agent
+                and e.get("outcome") == "forked" and e.get("old_session_id") == old_session
+                and e.get("session_id") == new_session and restarted_at <= e.get("ts", 0) <= later["ts"]
+                for e in events)
+            next_builds = [e["ts"] for e in resumed if e["ts"] > later["ts"]]
+            until = min(next_builds) if next_builds else float("inf")
+            native_resume = any(p.get("team") == team and p.get("agent_name") == agent
+                                and p.get("argv0") == requested and later["ts"] <= p.get("ts", 0) < until
+                                for p in processes)
+            completed = any(e.get("kind") == "turn_end" and e.get("team") == team and e.get("agent_name") == agent
+                            and e.get("pid") == new_daemon and e.get("session_id") == new_session
+                            and e.get("failed") is False and later["ts"] <= e.get("ts", 0) < until
+                            for e in events)
+            if linked and native_resume and completed:
+                return True
+    return False
+
+
 def lane_identity(lane_dir: Path, manifest: dict) -> dict:
     """Missing or incoherent execution proof is setup-invalid, never a binary test result."""
     events = _records(lane_dir / "events.jsonl")
@@ -128,6 +202,8 @@ def lane_identity(lane_dir: Path, manifest: dict) -> dict:
         if not completions and not expected_dead:
             if _expected_restart(lane_dir, build, native, events, processes, requested):
                 row["expected_restart"] = True
+            elif _resumed_system_wake(lane_dir, build, native, events, processes, requested):
+                row["resumed_after_restart"] = True
             else:
                 row["errors"].append("missing turn_end")
         actual_build = build.get("cli_path") or BUNDLED_PATH

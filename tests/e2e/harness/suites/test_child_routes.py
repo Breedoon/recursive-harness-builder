@@ -80,9 +80,10 @@ async def _message(lane, team: str, to: str, text: str) -> dict:
 
 
 def _teardown_diagnosis(lane, victim, topic_id, deleted, poke, deleted_mark, log, log_offset) -> dict:
-    """Say why a deleted topic's child is still bound. OBS learns of a deleted topic only from
-    Telegram refusing a send to it ("message thread not found"); runs 20261202T154000Z-855abc and
-    20261203T161000Z-855abc saw Telegram return 200 OK for every send to the deleted thread."""
+    """Record what was observed when a deleted topic's child stays bound, without judging cause.
+    OBS's teardown is triggered by Telegram refusing a send to the topic ("message thread not
+    found"); runs 20261202T154000Z-855abc and 20261203T161000Z-855abc recorded 200 OK for every
+    send to the thread after the delete RPC reported it gone."""
     accepted = [e.get("message_id") for e in lane.find("telegram_send", agent=victim, after=deleted_mark)
                 if e.get("topic_id") == topic_id and e.get("message_id")]
     reported = []
@@ -92,13 +93,13 @@ def _teardown_diagnosis(lane, victim, topic_id, deleted, poke, deleted_mark, log
             reported = [line for line in stream.read().decode("utf-8", errors="replace").splitlines()
                         if "Topic reported deleted" in line and f"thread_id={topic_id})" in line]
     if reported:
-        verdict = "PRODUCT: OBS saw Telegram report the topic deleted but kept the child bound"
+        observed = "DELETION-REPORTED: OBS logged Telegram reporting the thread deleted, and the child is still bound"
     elif accepted:
-        verdict = ("TELEGRAM-ACCEPTED: Telegram accepted OBS's sends to the deleted thread, so OBS never got the "
-                   "deletion signal its teardown depends on; not an OBS teardown failure")
+        observed = ("SENDS-ACCEPTED: Telegram returned message ids for OBS's sends to the thread after the delete "
+                    "RPC, and OBS logged no deletion report for it")
     else:
-        verdict = "NO-SEND: OBS sent nothing to the deleted thread, so its teardown was never triggered"
-    return {"victim_still_bound": victim, "verdict": verdict, "telegram_accepted_message_ids": accepted,
+        observed = "NO-SEND: OBS made no send to the thread after the delete RPC"
+    return {"victim_still_bound": victim, "observed": observed, "telegram_accepted_message_ids": accepted,
             "deletion_reports": reported[:3], "delete": deleted, "poke": poke}
 
 
