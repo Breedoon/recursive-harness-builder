@@ -92,37 +92,40 @@ def _expected_restart(lane_dir: Path, build: dict, native: list[dict], events: l
     return False
 
 
-# Bounds for _resumed_system_wake, from the observed restart protocol:
+# Bounds for _session_continued_after_restart_wake, from the observed restart protocol:
 # - The restart witness (restart_identity.before_restart) is recorded while its own turn is held in
 #   a tool call; obs22 holds it in `sleep 25`, and _expected_restart requires that tool call to be
 #   cut off by the restart. So the witness window, from the witness's build to the restart, lasts
 #   at most the tool plus model start-up. Observed 3.9 s (run 20261203T161000Z-855abc); 60 s allows
 #   for slow model start-up without admitting a long-running or hung wake.
-# - OBS resumes turns cut off by a maintenance restart only within its 15-minute maintenance
-#   recovery window (Host Maintenance, "Restarting OBS without losing running agents"); a resume
-#   later than that is not this restart's resume. Observed 36.9 s.
+# - The same session must be continued by the new daemon within 15 minutes of the restart, OBS's
+#   maintenance recovery window (Host Maintenance, "Restarting OBS without losing running agents");
+#   a later build is not counted as this restart's continuation. Observed 36.9 s.
 _WITNESS_WINDOW_MAX_S = 60.0
-_MAINTENANCE_RESUME_MAX_S = 900.0
+_SESSION_CONTINUATION_MAX_S = 900.0
 
 
-def _resumed_system_wake(lane_dir: Path, build: dict, native: list[dict], events: list[dict],
-                         processes: list[dict], requested: str) -> bool:
-    """A turn OBS started by itself (trigger ``none``) inside a recorded restart witness's window,
-    cut off by that restart, then resumed and finished by the new daemon.
+def _session_continued_after_restart_wake(lane_dir: Path, build: dict, native: list[dict],
+                                          events: list[dict], processes: list[dict], requested: str) -> bool:
+    """A turn OBS started by itself (trigger ``none``) inside a recorded restart witness's window and
+    cut off by that restart, whose session the new daemon then continued and completed a turn on.
 
-    Run 20261203T161000Z-855abc: in the obs22 restart case the child's idle notice woke its parent
-    (trigger none) 0.1 s after the witness's held turn began and 3.8 s before the restart, so the
-    parent's build under the old daemon had no turn_end there; the new daemon resumed the same
-    session and finished it. Test-driven turns (message-triggered, the witness included) never
-    qualify: they must pass ``_expected_restart``. Required here, all from independent records:
+    This proves session continuation after the restart, not that the interrupted wake itself was
+    recovered: in run 20261203T161000Z-855abc the child's idle notice woke its parent (trigger none)
+    0.1 s after the witness's held turn began and 3.8 s before the restart, so that build had no
+    turn_end under the old daemon; the parent's first build under the new daemon was a
+    message-triggered turn on the same session (OBS's own "maintenance restart: resuming the turn
+    that was cut off" notice), which completed. The rule does not check that the wake's work was
+    carried out. Test-driven turns (message-triggered, the witness included) never qualify: they
+    must pass ``_expected_restart``. Required here, all from independent records:
     - the wake's own turn_start under the build's daemon, with trigger ``none``;
     - a successful recorded restart of exactly that daemon whose witness is in the same team, with
       the wake's build and every CLI of it started inside the witness window (witness build to
       restart), and that window no longer than _WITNESS_WINDOW_MAX_S;
     - this build's CLIs recorded with the requested argv0 and all gone in the post-restart snapshot;
-    - the agent's first build under the new daemon after the restart is a resume, within
-      _MAINTENANCE_RESUME_MAX_S, of the same session (or its recorded fork), with its own CLI and an
-      unfailed turn_end before the agent's next build.
+    - the agent's first build under the new daemon after the restart is a ``resume`` build, within
+      _SESSION_CONTINUATION_MAX_S, of the same session (or its recorded fork), with its own CLI and
+      only unfailed turn_ends on that session before the agent's next build (at least one).
     """
     team, agent = build.get("team"), build.get("agent_name")
     wake = [e for e in events if e.get("kind") == "turn_start" and e.get("team") == team
@@ -173,7 +176,7 @@ def _resumed_system_wake(lane_dir: Path, build: dict, native: list[dict], events
             continue
         later = after[0]
         if (later.get("pid") != new_daemon or later.get("source") != "resume" or not later.get("session_id")
-                or later["ts"] - restarted_at > _MAINTENANCE_RESUME_MAX_S):
+                or later["ts"] - restarted_at > _SESSION_CONTINUATION_MAX_S):
             continue
         new_session = later["session_id"]
         linked = new_session == old_session or any(
@@ -230,8 +233,8 @@ def lane_identity(lane_dir: Path, manifest: dict) -> dict:
         if not completions and not expected_dead:
             if _expected_restart(lane_dir, build, native, events, processes, requested):
                 row["expected_restart"] = True
-            elif _resumed_system_wake(lane_dir, build, native, events, processes, requested):
-                row["resumed_after_restart"] = True
+            elif _session_continued_after_restart_wake(lane_dir, build, native, events, processes, requested):
+                row["session_continued_after_restart"] = True
             else:
                 row["errors"].append("missing turn_end")
         actual_build = build.get("cli_path") or BUNDLED_PATH

@@ -1,9 +1,11 @@
 """Offline checks of the E2E identity rule for an OBS-started wake cut off by a recorded restart.
 
 Shaped on run 20261203T161000Z-855abc (obs22 restart case): the child's idle notice woke its parent
-0.1 s after the restart witness's turn began; the restart came 3.9 s later; the new daemon resumed
-the parent's session 36.9 s after the restart and finished it. Each mutation must stay
-SETUP-INVALID ("missing turn_end"); no live lane is needed.
+0.1 s after the restart witness's turn began; the restart came 3.9 s later; 36.9 s after the restart
+the new daemon continued the parent's session with a message-triggered turn (OBS's own resume
+notice) that completed. The rule accepts this as session continuation, not as recovery of the
+interrupted wake itself. Each mutation must stay SETUP-INVALID ("missing turn_end"); no live lane
+is needed.
 """
 from __future__ import annotations
 
@@ -69,7 +71,7 @@ def _mutate(kind):
     case = copy.deepcopy(_case())
     events = case["events"]
     if kind == "long_gap":
-        # Restart and resume moved 900 s later: the wake is no longer inside the witness window.
+        # Restart and the continuation moved 900 s later: the wake is no longer inside the witness window.
         case["start"]["restart_at"] += 900
         case["finish"]["snapshot_at"] += 900
         for event in events:
@@ -106,7 +108,7 @@ def _mutate(kind):
 def test_captured_shape_matches(tmp_path):
     result = _identity(tmp_path, _case())
     assert result["status"] == "MATCH", result["errors"]
-    assert any(row.get("resumed_after_restart") for row in result["sessions"])
+    assert any(row.get("session_continued_after_restart") for row in result["sessions"])
 
 
 @pytest.mark.parametrize("kind", ["long_gap", "wake_before_witness", "message_trigger", "resumed_failed",
