@@ -304,10 +304,18 @@ class TelegramRPCServer:
     async def _delete_topic(self, chat_id: int, topic_id: int) -> dict:
         # ops-641.3: a really deleted topic, to prove OBS fails loudly rather than half-alive.
         from telethon import functions
-        await self.client(functions.messages.DeleteTopicHistoryRequest(peer=chat_id, top_msg_id=topic_id))
+        # messages.deleteTopicHistory returns AffectedHistory; a positive offset means the call must be
+        # repeated until the whole history is gone (Telegram API), which a single call did not do.
+        offsets = []
+        for _ in range(20):
+            affected = await self.client(functions.messages.DeleteTopicHistoryRequest(peer=chat_id, top_msg_id=topic_id))
+            offsets.append(int(getattr(affected, "offset", 0) or 0))
+            if offsets[-1] <= 0:
+                break
         readback = await self.client(functions.messages.GetForumTopicsByIDRequest(peer=chat_id, topics=[topic_id]))
-        present = [t for t in readback.topics if getattr(t, "id", None) == topic_id and type(t).__name__ == "ForumTopic"]
-        return {"chat_id": chat_id, "topic_id": topic_id, "deleted": not present}
+        kinds = [type(t).__name__ for t in readback.topics if getattr(t, "id", None) == topic_id]
+        return {"chat_id": chat_id, "topic_id": topic_id, "deleted": "ForumTopic" not in kinds and offsets[-1] <= 0,
+                "delete_offsets": offsets, "readback": kinds}
 
     def _botapi_log(self, method: str, token: str, profile: str, *, refused: bool = False) -> None:
         from .secrets import bot_id_of

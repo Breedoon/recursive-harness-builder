@@ -79,6 +79,29 @@ async def _message(lane, team: str, to: str, text: str) -> dict:
         return {"_rc": result.get("rc"), "_raw": result}
 
 
+def _teardown_diagnosis(lane, victim, topic_id, deleted, poke, deleted_mark, log, log_offset) -> dict:
+    """Say why a deleted topic's child is still bound. OBS learns of a deleted topic only from
+    Telegram refusing a send to it ("message thread not found"); runs 20261202T154000Z-855abc and
+    20261203T161000Z-855abc saw Telegram return 200 OK for every send to the deleted thread."""
+    accepted = [e.get("message_id") for e in lane.find("telegram_send", agent=victim, after=deleted_mark)
+                if e.get("topic_id") == topic_id and e.get("message_id")]
+    reported = []
+    if log.exists():
+        with log.open("rb") as stream:
+            stream.seek(log_offset)
+            reported = [line for line in stream.read().decode("utf-8", errors="replace").splitlines()
+                        if "Topic reported deleted" in line and f"thread_id={topic_id})" in line]
+    if reported:
+        verdict = "PRODUCT: OBS saw Telegram report the topic deleted but kept the child bound"
+    elif accepted:
+        verdict = ("TELEGRAM-ACCEPTED: Telegram accepted OBS's sends to the deleted thread, so OBS never got the "
+                   "deletion signal its teardown depends on; not an OBS teardown failure")
+    else:
+        verdict = "NO-SEND: OBS sent nothing to the deleted thread, so its teardown was never triggered"
+    return {"victim_still_bound": victim, "verdict": verdict, "telegram_accepted_message_ids": accepted,
+            "deletion_reports": reported[:3], "delete": deleted, "poke": poke}
+
+
 async def test_burst_of_children_all_routable_then_loud_teardown(lane):
     nonce = _nonce()
     topic = await lane.new_topic()
@@ -142,13 +165,17 @@ async def test_burst_of_children_all_routable_then_loud_teardown(lane):
     teardown_file.parent.mkdir(parents=True, exist_ok=True)
     with teardown_file.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps({"team": team, "agent_name": victim, "deleted_at": time.time()}) + "\n")
+    log = lane.lane_dir / "logs" / "telegram-prod.log"
+    log_offset = log.stat().st_size if log.exists() else 0
+    deleted_mark = lane.events.mark()
     deleted = await lane.delete_topic(victim_topic)
     assert deleted["deleted"], deleted
     poke = await _message(lane, team, victim, f"PING-{nonce}-1 again")
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 120
     while victim in _worker_rows(lane, team):  # obs-e2e-lint: allow (state-db poll; teardown emits no tap event)
-        assert loop.time() < deadline, ("victim still bound", poke)
+        if loop.time() >= deadline:
+            raise AssertionError(_teardown_diagnosis(lane, victim, victim_topic, deleted, poke, deleted_mark, log, log_offset))
         await asyncio.sleep(2)  # obs-e2e-lint: allow (bounded teardown poll)
     connection = lane.state_db()
     try:

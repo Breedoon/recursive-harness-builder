@@ -7,10 +7,15 @@ One lane, after host-memory clearance:
 The 20-active-agent queue test and actual CLI OOM mechanism must use the current
 bundle candidate and host-approved run-owned isolation; the test vehicle is not
 release-ready until both are included and tested.
+
+Bash fixtures (cap holders, the OOM holder) run in executor children started through the
+lane's control socket, never in root topics: the lane's default root guard is reasoning-only
+and denies Bash, and it is left as it is.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import datetime, timezone
 import importlib.util
 import json
@@ -26,7 +31,8 @@ import pytest
 from tests.e2e.harness.events import FileTail
 from tests.e2e.harness.identity import lane_identity
 from tests.e2e.harness.inotify import Inotify
-from tests.e2e.harness.suites import test_child_routes, test_evc_lifecycle, test_obs22_agent_shapes
+from tests.e2e.harness.suites import (test_child_routes, test_cli_cap_human, test_evc_lifecycle,
+                                      test_obs22_agent_shapes)
 from tests.e2e.harness.suites.test_tap_fail_open import _messages, _until_changed
 
 pytestmark = [pytest.mark.suite("release-combined"), pytest.mark.needs(credential=("dev", "sub"))]
@@ -243,6 +249,60 @@ while not os.path.exists(root + '.monitor-stop'):
 '''
 
 
+_EXECUTOR_HOOKS = {"PreToolUse": "Projects/Personal Projects/Agentic/Agentic Fractals/hooks/executor_guard.py::check"}
+
+
+async def _parent(lane, label, nonce):
+    topic = await lane.new_topic(f"{label} {nonce}")
+    ready = await lane.turn(topic, f"Reply exactly READY-{nonce}; use no tools.")
+    assert f"READY-{nonce}" in ready.text and ready.end.get("team") and ready.end.get("agent_name"), ready.end
+    return ready.end
+
+
+async def _launch_executor(lane, parent_end, name, prompt):
+    """Start a child with the executor guard through the lane's control socket; return its turn_start.
+
+    Root topics run the lane's default reasoning-only PreToolUse guard (new_chat_guard), which denies
+    Bash, so a Bash fixture sent to a root topic never runs (run 20261203T161000Z-855abc). The guard
+    stays as it is; the fixture runs in an executor child instead, the launch test_evc_lifecycle
+    already uses. A control launch needs no parent model turn, and the parent is not woken when the
+    child goes idle, so no other CLI joins the case.
+    """
+    mark = lane.events.mark()
+    result = await lane.control("--json", "--as", "release-smoke", "launch", "--parent-team", parent_end["team"],
+                                "--parent", parent_end["agent_name"], "--name", name, "--fresh", "--effort", "low",
+                                "--hooks", json.dumps(_EXECUTOR_HOOKS), "--prompt", prompt)
+    assert result["rc"] == 0, result
+    response = json.loads(result["stdout"])
+    assert response["ok"], response
+    child = {key.strip(): value.strip() for line in response["text"].splitlines()
+             for key, separator, value in [line.partition(":")] if separator}
+    assert child.get("agent_name"), child
+    return await lane.wait("turn_start", agent=child["agent_name"], after=mark, timeout=120)
+
+
+def _fixture_prompt(task):
+    return "Role: executor. Isolated E2E fixture only; no exploration, registration or helpers. " + task
+
+
+def _hold_prompt(command, reply):
+    return _fixture_prompt(f"Call Bash exactly once in the foreground with command `{command}` and timeout 600000. "
+                           f"When it returns, reply exactly {reply}. Use no other tool.")
+
+
+async def _stop_unfinished(lane, starts, timeout=30):
+    """Let fixture turns end after release; /stop the ones that do not. Returns stop error names."""
+    await asyncio.gather(*(lane.wait("turn_end", agent=s["agent_name"], after=s, timeout=timeout) for s in starts),
+                         return_exceptions=True)
+    pending = [int(s["topic_id"]) for s in starts if not lane.find("turn_end", agent=s["agent_name"], after=s)]
+    results = await asyncio.gather(*(lane.command(topic, "/stop") for topic in pending), return_exceptions=True)
+    return [type(result).__name__ for result in results if isinstance(result, Exception)]
+
+
+_RELEASE_ONE = ("import os,sys\ntry:\n f=os.open(sys.argv[1],os.O_WRONLY|os.O_NONBLOCK); os.write(f,b'x'); os.close(f)\n"
+                "except OSError: pass")
+
+
 async def test_twenty_active_agents_queue_and_idle_cleanup(lane):
     assert lane.profile.name == "release-smoke" and lane.profile.lane_env.get("OBS_CLAUDE_LIVE_PROCESS_CAP") == "20"
     assert lane.manifest["requested_lanes"] == 1 and lane.manifest["flags"]["lane_memory_mib"] == 12288
@@ -258,7 +318,7 @@ async def test_twenty_active_agents_queue_and_idle_cleanup(lane):
     assert prepared["rc"] == 0, prepared
     guard = await lane._ctl.call("POST", "/exec", {"argv": [PYTHON, "-c", _CAP_MONITOR, inside], "background": True})
     assert guard.get("pid"), guard
-    samples, topics, sent = [], [], []
+    samples, holders = [], []
     waiter_topic = None
     waiter = None
     completed = False
@@ -284,14 +344,13 @@ async def test_twenty_active_agents_queue_and_idle_cleanup(lane):
         assert any(p["pid"] == guard["pid"] and p["state"] not in {"Z", "X"} for p in await lane.procs()), "lane memory monitor stopped"
         return values
     try:
+        parent = await _parent(lane, "release cap parent", nonce)
         baseline = await memory_sample(0)
         for upper in (5, 10, 20):
-            for i in range(len(topics), upper):
-                topic = await lane.new_topic(f"release cap {nonce} {i}")
-                topics.append(topic)
+            for i in range(len(holders), upper):
                 command = f"python3 {inside}.py {inside} {i}"
-                sent.append(await lane.send(topic, f"Call Bash exactly once in the foreground with command `{command}` "
-                                            f"and timeout 600000. When it finishes reply exactly CAP-{nonce}-{i}."))
+                holders.append(await _launch_executor(lane, parent, f"Release cap {i} {nonce}",
+                                                      _hold_prompt(command, f"CAP-{nonce}-{i}")))
             async def stage_ready():
                 if Path(str(local) + ".abort").exists():
                     raise AssertionError("lane memory guard aborted the ramp")
@@ -302,8 +361,7 @@ async def test_twenty_active_agents_queue_and_idle_cleanup(lane):
             projected = peak + max(0, peak - baseline["memory.peak"]) * (20 - upper) / upper
             samples[-1]["projected_peak_at_20"] = projected
             assert projected < 10 * 1024**3 + 512 * 1024**2, {"stage": upper, "projected": projected}
-        starts = [await lane.wait("turn_start", match={"trigger_message_id": msg.message_id}, timeout=120) for msg in sent]
-        agents = {event["agent_name"] for event in starts}
+        agents = {start["agent_name"] for start in holders}
         assert len(agents) == 20, agents
         captured = [json.loads(line) for line in (lane.lane_dir / "cli-processes.jsonl").read_text().splitlines() if line.strip()]
         identities = {(r["pid"], r["start"]) for r in captured if r.get("agent_name") in agents}
@@ -336,8 +394,8 @@ async def test_twenty_active_agents_queue_and_idle_cleanup(lane):
         assert any(f"CAP-WAITER-{nonce}" in (m.get("text") or "") for m in replies), replies
         all_released = await lane.exec(PYTHON, "-c", release_all, inside)
         assert all_released["rc"] == 0, all_released
-        for topic, message in zip(topics, sent):
-            end = await lane.wait("turn_end", match={"trigger_message_id": message.message_id}, timeout=180)
+        for start in holders:
+            end = await lane.wait("turn_end", agent=start["agent_name"], after=start, timeout=180)
             assert not end.get("failed"), end
         deadline = asyncio.get_running_loop().time() + 30
         while True:  # obs-e2e-lint: allow (kernel process exits have no tap event)
@@ -355,29 +413,33 @@ async def test_twenty_active_agents_queue_and_idle_cleanup(lane):
         release_result = await lane.exec(PYTHON, "-c", release_all, inside)
         stop_errors = []
         if not completed:
-            pairs = list(zip(topics, sent))
-            if waiter_topic is not None and waiter is not None:
-                pairs.append((waiter_topic, waiter))
-            await asyncio.gather(*(lane.wait("turn_end", match={"trigger_message_id": message.message_id}, timeout=30)
-                                   for _, message in pairs), return_exceptions=True)
-            pending = [topic for topic, message in pairs if not lane.find("turn_end", match={"trigger_message_id": message.message_id})]
-            stop_results = await asyncio.gather(*(lane.command(topic, "/stop") for topic in pending), return_exceptions=True)
-            stop_errors = [type(result).__name__ for result in stop_results if isinstance(result, Exception)]
+            stop_errors = await _stop_unfinished(lane, holders)
+            if waiter is not None:
+                try:
+                    await lane.wait("turn_end", match={"trigger_message_id": waiter.message_id}, timeout=30)
+                except Exception:
+                    try:
+                        await lane.command(waiter_topic, "/stop")
+                    except Exception as exc:
+                        stop_errors.append(type(exc).__name__)
         monitor_stop = await lane.exec(PYTHON, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()", inside + ".monitor-stop")
         proof = lane.run_dir / "tests" / lane.name / "active-cap-memory.json"
         proof.parent.mkdir(parents=True, exist_ok=True)
         proof.write_text(json.dumps({"samples": samples, "guard_abort": Path(str(local) + ".abort").exists(),
+                                     "holders": [s.get("agent_name") for s in holders],
                                      "cleanup_errors": stop_errors}, indent=2))
         assert release_result["rc"] == 0 and monitor_stop["rc"] == 0 and not stop_errors, "cap fixture cleanup failed"
 
 
+_ENV_KEYS = ("OBS_CLAUDE_LIVE_PROCESS_CAP", "OBS_CLAUDE_KILL_ON_IDLE", "OBS_CLAUDE_CAP_OVERFLOW_AFTER_SECONDS",
+             "OBS_CLAUDE_CAP_OVERFLOW_MIN_AVAILABLE_GIB", "OBS_DIRECT_HUMAN_USER_IDS")
+
+
 async def _daemon_env(lane, pid):
-    keys = ["OBS_CLAUDE_LIVE_PROCESS_CAP", "OBS_CLAUDE_KILL_ON_IDLE",
-            "OBS_CLAUDE_CAP_OVERFLOW_AFTER_SECONDS", "OBS_CLAUDE_CAP_OVERFLOW_MIN_AVAILABLE_GIB"]
     code = ("import json,pathlib,sys; p=pathlib.Path('/proc')/sys.argv[1]/'environ'; "
             "pairs=[x.partition(b'=') for x in p.read_bytes().split(b'\\0') if b'=' in x]; "
             "d={k.decode():v.decode() for k,_,v in pairs}; print(json.dumps({k:d.get(k) for k in sys.argv[2:]}))")
-    result = await lane.exec(PYTHON, "-c", code, str(pid), *keys)
+    result = await lane.exec(PYTHON, "-c", code, str(pid), *_ENV_KEYS)
     assert result["rc"] == 0, result
     return json.loads(result["stdout"])
 
@@ -395,13 +457,37 @@ async def _reload_lane_supervisor(lane, old_pid):
             await lane._ctl_wait_change()
 
 
-async def test_overflow_valve_open_and_shut_in_one_lane(lane):
+@contextlib.asynccontextmanager
+async def _lane_obs_env(lane, baseline, overrides):
+    """Run this lane's OBS with extra environment, then restore and verify the original."""
     config = lane.lane_dir / "supervisor/supervisord.conf"
     original = config.read_bytes()
+    prefix, section = original.decode().split("[program:obs-telegram-prod]\n", 1)
+    extra = "".join(f',{key}="{value}"' for key, value in overrides.items())
+    replaced, count = re.subn(r"(?m)^environment=[^\n]*", lambda m: m.group(0) + extra, section, count=1)
+    assert count == 1, "missing lane OBS supervisor environment"
+    written = False
+    try:
+        before_pid = (await lane.ready())["obs_pid"]
+        config.write_text(prefix + "[program:obs-telegram-prod]\n" + replaced)
+        written = True
+        pid = await _reload_lane_supervisor(lane, before_pid)
+        actual = await _daemon_env(lane, pid)
+        assert {key: actual.get(key) for key in overrides} == overrides, actual
+        yield pid
+    finally:
+        if written:
+            current_pid = (await lane.ready()).get("obs_pid")
+            config.write_bytes(original)
+            restored_pid = await _reload_lane_supervisor(lane, current_pid)
+            assert config.read_bytes() == original and await _daemon_env(lane, restored_pid) == baseline, \
+                "lane configuration was not restored"
+
+
+async def test_overflow_valve_open_and_shut_in_one_lane(lane):
     initial = await lane.ready()
     baseline = await _daemon_env(lane, initial["obs_pid"])
     assert baseline["OBS_CLAUDE_LIVE_PROCESS_CAP"] == "20" and baseline["OBS_CLAUDE_KILL_ON_IDLE"] == "1", baseline
-    prefix, section = original.decode().split("[program:obs-telegram-prod]\n", 1)
     for floor, outcome in (("0", "admitting route="), ("99999", "keeps waiting")):
         nonce = uuid.uuid4().hex[:8].upper()
         name = "release-valve-" + nonce
@@ -410,62 +496,90 @@ async def test_overflow_valve_open_and_shut_in_one_lane(lane):
         (lane.lane_dir / "state" / (name + ".py")).write_text(_CAP_HOLDER)
         fifo = await lane.exec(PYTHON, "-c", "import os,sys; os.mkfifo(sys.argv[1],0o600)", inside + "-0.fifo")
         assert fifo["rc"] == 0, fifo
-        extra = (',OBS_CLAUDE_LIVE_PROCESS_CAP="1",OBS_CLAUDE_KILL_ON_IDLE="1"'
-                 ',OBS_CLAUDE_CAP_OVERFLOW_AFTER_SECONDS="5",OBS_CLAUDE_CAP_OVERFLOW_MIN_AVAILABLE_GIB="' + floor + '"')
-        replaced, count = re.subn(r"(?m)^environment=[^\n]*", lambda m: m.group(0) + extra, section, count=1)
-        assert count == 1, "missing lane OBS supervisor environment"
-        tail = None
-        topic_a = None
-        sent_a = None
+        overrides = {"OBS_CLAUDE_LIVE_PROCESS_CAP": "1", "OBS_CLAUDE_KILL_ON_IDLE": "1",
+                     "OBS_CLAUDE_CAP_OVERFLOW_AFTER_SECONDS": "5", "OBS_CLAUDE_CAP_OVERFLOW_MIN_AVAILABLE_GIB": floor}
+        async with _lane_obs_env(lane, baseline, overrides):
+            tail = None
+            start_a = None
+            try:
+                parent = await _parent(lane, "valve parent", nonce)
+                start_a = await _launch_executor(lane, parent, f"Valve A {nonce}",
+                                                 _hold_prompt(f"python3 {inside}.py {inside} 0", f"A-{nonce}"))
+                async def ready():
+                    return Path(str(local) + "-0.ready").exists()
+                await _until_changed(lane, ready)
+                topic_b = await lane.new_topic("valve B " + nonce)
+                log = lane.lane_dir / "logs/telegram-prod.log"
+                event = asyncio.get_running_loop().create_future()
+                def on_line(text, _seen):
+                    if "[cli_cap] cap=1 " in text and f"thread_id={topic_b.topic_id}" in text and outcome in text and not event.done():
+                        event.set_result(text)
+                tail = FileTail(log, on_line)
+                tail.offset = log.stat().st_size
+                tail.start()
+                mark = lane.events.mark()
+                sent_b = await lane.send(topic_b, f"Reply exactly B-{nonce}; use no tools.")
+                start_b = await lane.wait("turn_start", match={"trigger_message_id": sent_b.message_id}, after=mark)
+                await asyncio.wait_for(event, 90)
+                if floor == "0":
+                    end_b = await lane.wait("turn_end", match={"trigger_message_id": sent_b.message_id}, after=start_b, timeout=120)
+                    assert not end_b.get("failed") and not lane.find("turn_end", agent=start_a["agent_name"], after=start_a), end_b
+                else:
+                    assert not lane.find("turn_end", agent=topic_b, after=start_b), "closed valve admitted the waiting turn"
+                release = await lane.exec(PYTHON, "-c", "import os,sys; f=os.open(sys.argv[1],os.O_WRONLY|os.O_NONBLOCK); os.write(f,b'x'); os.close(f)", inside + "-0.fifo")
+                assert release["rc"] == 0, release
+                end_a = await lane.wait("turn_end", agent=start_a["agent_name"], after=start_a, timeout=120)
+                assert not end_a.get("failed"), end_a
+                if floor != "0":
+                    end_b = await lane.wait("turn_end", match={"trigger_message_id": sent_b.message_id}, after=start_b, timeout=120)
+                    assert not end_b.get("failed") and end_b["ts"] > end_a["ts"], (end_a, end_b)
+                replies = await lane.telegram.messages(topic_b, since=sent_b, from_bot=True)
+                assert any(f"B-{nonce}" in (m.get("text") or "") for m in replies), replies
+            finally:
+                if tail is not None:
+                    tail.close()
+                await lane.exec(PYTHON, "-c", _RELEASE_ONE, inside + "-0.fifo")
+                if start_a is not None:
+                    await _stop_unfinished(lane, [start_a])
+
+
+async def test_direct_human_message_bypasses_full_active_cap(lane):
+    """P0 2026-12-03: Daniel's own message never waits on a cap full of background agents.
+
+    Cap 1 is held by a background executor child blocked in a Bash call; the lane's test user is
+    listed in OBS_DIRECT_HUMAN_USER_IDS, as Daniel is in production. The check itself is the
+    standalone cli-cap-human one (test_cli_cap_human.assert_human_message_bypasses_full_cap).
+    """
+    initial = await lane.ready()
+    baseline = await _daemon_env(lane, initial["obs_pid"])
+    assert baseline["OBS_DIRECT_HUMAN_USER_IDS"] is None, baseline
+    human = str(int(lane.manifest["userbot_id"]))
+    nonce = uuid.uuid4().hex[:8].upper()
+    name = "release-human-" + nonce
+    local = lane.lane_dir / "state" / name
+    inside = "/workspace/runtime/state/" + name
+    (lane.lane_dir / "state" / (name + ".py")).write_text(_CAP_HOLDER)
+    fifo = await lane.exec(PYTHON, "-c", "import os,sys; os.mkfifo(sys.argv[1],0o600)", inside + "-0.fifo")
+    assert fifo["rc"] == 0, fifo
+    overrides = {"OBS_CLAUDE_LIVE_PROCESS_CAP": "1", "OBS_CLAUDE_KILL_ON_IDLE": "1", "OBS_DIRECT_HUMAN_USER_IDS": human}
+    async with _lane_obs_env(lane, baseline, overrides):
+        start_a = None
         try:
-            before_pid = (await lane.ready())["obs_pid"]
-            config.write_text(prefix + "[program:obs-telegram-prod]\n" + replaced)
-            pid = await _reload_lane_supervisor(lane, before_pid)
-            actual = await _daemon_env(lane, pid)
-            expected = {"OBS_CLAUDE_LIVE_PROCESS_CAP": "1", "OBS_CLAUDE_KILL_ON_IDLE": "1",
-                        "OBS_CLAUDE_CAP_OVERFLOW_AFTER_SECONDS": "5", "OBS_CLAUDE_CAP_OVERFLOW_MIN_AVAILABLE_GIB": floor}
-            assert actual == expected, actual
-            topic_a, topic_b = await lane.new_topic("valve A " + nonce), await lane.new_topic("valve B " + nonce)
-            command = f"python3 {inside}.py {inside} 0"
-            sent_a = await lane.send(topic_a, f"Call Bash once in the foreground with command `{command}` and timeout 600000; then reply A-{nonce}.")
-            start_a = await lane.wait("turn_start", match={"trigger_message_id": sent_a.message_id})
-            async def ready():
+            parent = await _parent(lane, "human cap parent", nonce)
+            start_a = await _launch_executor(lane, parent, f"Human cap holder {nonce}",
+                                             _hold_prompt(f"python3 {inside}.py {inside} 0", f"A-{nonce}"))
+            async def holding():
                 return Path(str(local) + "-0.ready").exists()
-            await _until_changed(lane, ready)
-            log = lane.lane_dir / "logs/telegram-prod.log"
-            event = asyncio.get_running_loop().create_future()
-            def on_line(text, _seen):
-                if "[cli_cap] cap=1 " in text and f"thread_id={topic_b.topic_id}" in text and outcome in text and not event.done():
-                    event.set_result(text)
-            tail = FileTail(log, on_line)
-            tail.offset = log.stat().st_size
-            tail.start()
-            mark = lane.events.mark()
-            sent_b = await lane.send(topic_b, f"Reply exactly B-{nonce}; use no tools.")
-            start_b = await lane.wait("turn_start", match={"trigger_message_id": sent_b.message_id}, after=mark)
-            await asyncio.wait_for(event, 90)
-            if floor == "0":
-                end_b = await lane.wait("turn_end", match={"trigger_message_id": sent_b.message_id}, after=start_b, timeout=120)
-                assert not end_b.get("failed") and not lane.find("turn_end", agent=topic_a, after=start_a), end_b
-            else:
-                assert not lane.find("turn_end", agent=topic_b, after=start_b), "closed valve admitted the waiting turn"
-            release = await lane.exec(PYTHON, "-c", "import os,sys; f=os.open(sys.argv[1],os.O_WRONLY|os.O_NONBLOCK); os.write(f,b'x'); os.close(f)", inside + "-0.fifo")
+            await _until_changed(lane, holding)
+            await test_cli_cap_human.assert_human_message_bypasses_full_cap(lane, start_a["agent_name"], start_a)
+            release = await lane.exec(PYTHON, "-c", _RELEASE_ONE, inside + "-0.fifo")
             assert release["rc"] == 0, release
-            end_a = await lane.wait("turn_end", match={"trigger_message_id": sent_a.message_id}, after=start_a, timeout=120)
+            end_a = await lane.wait("turn_end", agent=start_a["agent_name"], after=start_a, timeout=120)
             assert not end_a.get("failed"), end_a
-            if floor != "0":
-                end_b = await lane.wait("turn_end", match={"trigger_message_id": sent_b.message_id}, after=start_b, timeout=120)
-                assert not end_b.get("failed") and end_b["ts"] > end_a["ts"], (end_a, end_b)
-            replies = await lane.telegram.messages(topic_b, since=sent_b, from_bot=True)
-            assert any(f"B-{nonce}" in (m.get("text") or "") for m in replies), replies
         finally:
-            if tail is not None:
-                tail.close()
-            await lane.exec(PYTHON, "-c", "import os,sys\ntry:\n f=os.open(sys.argv[1],os.O_WRONLY|os.O_NONBLOCK); os.write(f,b'x'); os.close(f)\nexcept OSError: pass", inside + "-0.fifo")
-            current_pid = (await lane.ready()).get("obs_pid")
-            config.write_bytes(original)
-            restored_pid = await _reload_lane_supervisor(lane, current_pid)
-            assert config.read_bytes() == original and await _daemon_env(lane, restored_pid) == baseline, "lane configuration was not restored"
+            await lane.exec(PYTHON, "-c", _RELEASE_ONE, inside + "-0.fifo")
+            if start_a is not None:
+                await _stop_unfinished(lane, [start_a])
 
 
 async def test_restart_mid_turn_resumes(lane):
@@ -594,47 +708,123 @@ async def _request_real_cli_oom(lane):
         notifier.close()
 
 
+_OOM_HOLDER = r'''
+import os, select, sys, time
+root = sys.argv[1]
+if os.path.exists(root + '.released'):
+    print('fixture already released; not holding again')
+    raise SystemExit(0)
+fd = os.open(root + '.fifo', os.O_RDWR | os.O_NONBLOCK)
+with open(root + '.ready', 'w') as f: f.write('ready')
+ready, _, _ = select.select([fd], [], [], 600)
+os.close(fd)
+open(root + '.released', 'w').close()
+if not ready: raise SystemExit('OOM fixture was not released')
+def oom_kills():
+    with open('/sys/fs/cgroup/memory.events') as f:
+        return int(next(l.split()[1] for l in f if l.startswith('oom_kill ')))
+# Released only after the host helper lowered this lane's limit to 16 MiB above use. Stream output
+# for the CLI to take in, keeping each chunk, so the lane crosses that limit while the CLI is
+# allocating its tool result. The kernel then picks the lane's highest OOM score (OBS gives the CLI
+# oom_score_adj 300). Bounded at 48 MiB, inside the lane only; stops at the first lane OOM kill.
+kills = oom_kills()
+kept = []
+chunk = b'0123456789abcdef' * 4095 + b'012345678901234\n'
+for _ in range(768):
+    if oom_kills() != kills:
+        break
+    kept.append(bytearray(chunk))
+    try:
+        os.write(1, chunk)
+    except OSError:
+        break
+    time.sleep(0.005)
+'''
+
+_OOM_TRIGGER = r'''
+import json, os, sys, time
+root = sys.argv[1]
+def limit():
+    with open('/sys/fs/cgroup/memory.max') as f: return f.read().strip()
+original = limit()
+lowered = released = None
+deadline = time.monotonic() + 120
+while time.monotonic() < deadline and not os.path.exists(root + '.trigger-stop'):
+    value = limit()
+    if value != original:
+        lowered = value
+        break
+    time.sleep(0.05)
+if lowered is not None:
+    fd = os.open(root + '.fifo', os.O_WRONLY | os.O_NONBLOCK)
+    os.write(fd, b'x')
+    os.close(fd)
+    released = time.time()
+with open(root + '.trigger.json.tmp', 'w') as f:
+    json.dump({'original_limit': original, 'lowered_limit': lowered, 'released_at': released}, f)
+os.replace(root + '.trigger.json.tmp', root + '.trigger.json')
+'''
+
+
+async def _no_live_cli(lane, reason):
+    deadline = asyncio.get_running_loop().time() + 30
+    while True:  # obs-e2e-lint: allow (idle CLI exit is observed via /proc)
+        alive = [p for p in await lane.procs() if p.get("args") and p["args"][0].endswith("/claude") and p["state"] not in {"Z", "X"}]
+        if not alive:
+            return
+        assert asyncio.get_running_loop().time() < deadline, reason
+        await asyncio.sleep(1)  # obs-e2e-lint: allow (bounded process-identity poll)
+
+
 async def _real_cli_oom(lane, state):
+    """Have the kernel OOM-kill the CLI of a route mid-turn, then check the route reports and recovers.
+
+    Run 20261203T161000Z-855abc showed two faults in the earlier fixture: the model declined the long
+    output and its turn ended 1.7 s into the helper's window, and nothing allocated in that window.
+    Here an executor child's turn is held in a Bash call; a lane-side trigger waits until the host
+    helper has lowered the lane's memory.max, then releases the call, whose output the CLI takes in
+    while it runs (Host Maintenance, standing E2E rule 4: "Trigger it during a turn, while the CLI is
+    allocating").
+    """
     assert lane.manifest.get("oom_broker", {}).get("enabled"), "real CLI OOM broker is not provisioned"
     assert lane.manifest["requested_lanes"] == 1, "CLI OOM case requires one isolated lane"
     nonce = uuid.uuid4().hex[:8].upper()
-    deadline = asyncio.get_running_loop().time() + 30
-    while True:  # obs-e2e-lint: allow (prior idle CLI exit is observed via /proc)
-        old = [p for p in await lane.procs() if p.get("args") and p["args"][0].endswith("/claude") and p["state"] not in {"Z", "X"}]
-        if not old:
-            break
-        assert asyncio.get_running_loop().time() < deadline, "unrelated CLI still active in OOM lane"
-        await asyncio.sleep(1)  # obs-e2e-lint: allow (bounded process-identity poll)
-    topic = await lane.new_topic("release CLI OOM " + nonce)
-    state["topic"] = topic
-    primed = await lane.turn(topic, f"Reply exactly READY-{nonce}; use no tools.")
-    assert not primed.end.get("failed") and primed.end.get("session_id") and f"READY-{nonce}" in primed.text, primed.end
-    # Let kill-on-idle close the priming CLI, so only the target is eligible for the injection.
-    deadline = asyncio.get_running_loop().time() + 30
-    while True:  # obs-e2e-lint: allow (prior idle CLI exit is observed via /proc)
-        alive = [p for p in await lane.procs() if p.get("args") and p["args"][0].endswith("/claude") and p["state"] not in {"Z", "X"}]
-        if not alive:
-            break
-        assert asyncio.get_running_loop().time() < deadline, "priming CLI did not become idle"
-        await asyncio.sleep(1)  # obs-e2e-lint: allow (bounded process-identity poll)
+    name = "release-oom-" + nonce
+    local = lane.lane_dir / "state" / name
+    inside = "/workspace/runtime/state/" + name
+    (lane.lane_dir / "state" / (name + ".py")).write_text(_OOM_HOLDER)
+    fifo = await lane.exec(PYTHON, "-c", "import os,sys; os.mkfifo(sys.argv[1],0o600)", inside + ".fifo")
+    assert fifo["rc"] == 0, fifo
+    state["inside"] = inside
+    await _no_live_cli(lane, "unrelated CLI still active in OOM lane")
+    parent = await _parent(lane, "release CLI OOM parent", nonce)
+    child_start = await _launch_executor(lane, parent, f"Release CLI OOM {nonce}",
+                                         _fixture_prompt(f"Reply exactly CHILD-READY-{nonce}; do not call any tools."))
+    state["child"] = child_start
+    primed = await lane.wait("turn_end", agent=child_start["agent_name"], after=child_start, timeout=180)
+    assert not primed.get("failed") and primed.get("session_id"), primed
+    agent, session, topic = child_start["agent_name"], primed["session_id"], int(child_start["topic_id"])
+    # Let kill-on-idle close the parent's and the child's CLIs, so only the target is eligible.
+    await _no_live_cli(lane, "priming CLIs did not become idle")
     mark = lane.events.mark()
-    sent = await lane.send(topic, "Write every integer from 1 through 100000, one per line; do not use tools, summarize or skip.")
+    sent = await lane.send(topic, _hold_prompt(f"python3 {inside}.py {inside}", f"DONE-{nonce}"))
     start = await lane.wait("turn_start", match={"trigger_message_id": sent.message_id}, after=mark)
-    await lane.wait("session_build", agent=primed.end["agent_name"], after=start, timeout=120)
-    await lane.wait("telegram_send", agent=topic, match=lambda event: event.get("text_len", 0) >= 100,
-                    after=start, timeout=120)
+    state["start"] = start
+    await lane.wait("session_build", agent=agent, after=start, timeout=120)
+    async def holding():
+        return Path(str(local) + ".ready").exists()
+    await _until_changed(lane, holding)
     async def active_target():
         records = [json.loads(line) for line in (lane.lane_dir / "cli-processes.jsonl").read_text().splitlines() if line.strip()]
         procs = [p for p in await lane.procs() if p.get("args") and p["args"][0].endswith("/claude") and p["state"] not in {"Z", "X"}]
         if len(procs) != 1:
             return None
-        matches = [r for r in records if r.get("agent_name") == primed.end["agent_name"]
+        matches = [r for r in records if r.get("agent_name") == agent
                    and (r["pid"], r["start"]) == (procs[0]["pid"], procs[0]["start"])
                    and r.get("ts", 0) >= start["ts"]]
         if len(matches) != 1:
             return None
         args = procs[0]["args"]
-        session = primed.end["session_id"]
         assert any(args[i] == "--resume" and args[i + 1] == session for i in range(len(args) - 1)), "target CLI does not independently identify the primed session"
         return matches[0]
     target = await _until_changed(lane, active_target)
@@ -658,11 +848,24 @@ async def _real_cli_oom(lane, state):
     tail.offset = log.stat().st_size
     tail.start()
     try:
+        # The fixture's own shell and holder end with the killed CLI, and the trigger exits once it
+        # has released them; every other lane process must survive the OOM.
+        fixture_pids = {p["pid"] for p in await lane.procs() if any(inside in str(arg) for arg in p.get("args") or [])}
+        assert fixture_pids, "the held Bash fixture is not running in the lane"
+        trigger = await lane._ctl.call("POST", "/exec", {"argv": [PYTHON, "-c", _OOM_TRIGGER, inside], "background": True})
+        assert trigger.get("pid"), trigger
+        fixture_pids.add(trigger["pid"])
         receipt = await _request_real_cli_oom(lane)
         evidence = lane.run_dir / "tests" / lane.name / "cli-oom-receipt.json"
         evidence.parent.mkdir(parents=True, exist_ok=True)
         evidence.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        trigger_file = Path(str(local) + ".trigger.json")
+        trigger_proof = json.loads(trigger_file.read_text()) if trigger_file.exists() else None
+        (evidence.parent / "cli-oom-trigger.json").write_text(json.dumps(trigger_proof, indent=2) + "\n")
         broker, helper = receipt.get("broker") or {}, receipt.get("helper") or {}
+        assert trigger_proof and trigger_proof.get("released_at"), {"allocation_not_triggered_in_helper_window": trigger_proof}
+        # lowered_at is stamped just after the write returns; the trigger can see the new limit first.
+        assert trigger_proof["released_at"] >= float(helper.get("lowered_at") or 0) - 1, "fixture released before the limit was lowered"
         assert broker.get("helper_exit") == 0 and helper.get("ok") and helper.get("oom_killed"), "host helper did not prove a CLI OOM kill"
         assert helper.get("victims_complete") is True and not helper.get("collateral"), "OOM victim evidence is incomplete or has collateral"
         assert helper.get("restore") == "restored", "lane memory limit was not restored"
@@ -670,7 +873,8 @@ async def _real_cli_oom(lane, state):
         mapped = [p for p in before if p.get("lane_pid") == target["pid"] and p.get("start_ticks") == target["start"] and p.get("comm") == "claude"]
         assert len(mapped) == 1 and (helper.get("top_candidate") or {}).get("pid") == mapped[0]["pid"], "target CLI host identity was not the selected candidate"
         assert [p.get("pid") for p in helper.get("victims") or []] == [mapped[0]["pid"]], "kernel killed a different process"
-        expected_others = {(p.get("pid"), p.get("start_ticks")) for p in before if p.get("pid") != mapped[0]["pid"]}
+        expected_others = {(p.get("pid"), p.get("start_ticks")) for p in before
+                           if p.get("pid") != mapped[0]["pid"] and p.get("lane_pid") not in fixture_pids}
         surviving_others = {(p.get("pid"), p.get("start_ticks")) for p in after}
         assert expected_others <= surviving_others, "another process disappeared during the lane OOM"
         victim = helper["victims"][0]
@@ -700,5 +904,9 @@ async def test_real_cli_oom_is_reported_and_route_recovers(lane):
         await _real_cli_oom(lane, state)
         complete = True
     finally:
-        if not complete and state.get("topic") is not None:
-            await lane.command(state["topic"], "/stop")
+        inside = state.get("inside")
+        if inside:
+            await lane.exec(PYTHON, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()", inside + ".trigger-stop")
+            await lane.exec(PYTHON, "-c", _RELEASE_ONE, inside + ".fifo")
+        if not complete and state.get("child") is not None:
+            await _stop_unfinished(lane, [state.get("start") or state["child"]])
