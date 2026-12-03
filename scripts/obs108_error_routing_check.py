@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""obs-108 check: runner errors on user-facing routes show a plain notice and go to an owner.
+
+Exercises TelegramBot._route_is_user_facing and _report_runner_error_to_owner on a
+stub (no Telegram, no real inbox): which routes count as user-facing, that the raw
+error is logged and dispatched once to the owner, and that a second error within
+30 minutes is logged but not dispatched again.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from obs_agent import telegram as tg  # noqa: E402
+
+Bot = next(v for v in vars(tg).values() if isinstance(v, type) and hasattr(v, "_report_runner_error_to_owner"))
+trunk = tg.TelegramRoute(chat_id=-100, thread_id=1)
+child = tg.TelegramRoute(chat_id=-100, thread_id=2)
+
+
+async def main() -> int:
+    tmp = Path(tempfile.mkdtemp(prefix="obs108-"))
+    tg._RUNNER_ERROR_LOG = tmp / "runner-errors.jsonl"
+    sent = []
+
+    async def dispatch(op, caller, args):
+        sent.append((op, caller, args))
+        return {"ok": True}
+
+    bot = types.SimpleNamespace(_fork_task_by_child_route={child: "t1"}, _detached_wake_tasks=set(),
+                                _control_dispatch=dispatch, _on_detached_wake_done=lambda t: None)
+    bot._report_runner_error_to_owner = types.MethodType(Bot._report_runner_error_to_owner, bot)
+    is_uf = lambda st: Bot._route_is_user_facing(bot, st)  # noqa: E731
+
+    def state(route, human=False):
+        return types.SimpleNamespace(route=route, human_spoke_here=human, session_id="s1")
+
+    checks = {
+        "top-level topic is user-facing": is_uf(state(trunk)),
+        "agent child topic is not": not is_uf(state(child)),
+        "child topic where Daniel wrote is": is_uf(state(child, human=True)),
+    }
+    os.environ.pop("OBS_RUNNER_ERROR_OWNER", None)
+    bot._report_runner_error_to_owner(state(trunk), "HookValidationError: boom")
+    bot._report_runner_error_to_owner(state(trunk), "HookValidationError: boom again")
+    await asyncio.sleep(0.05)
+    rows = [json.loads(line) for line in tg._RUNNER_ERROR_LOG.read_text().splitlines()]
+    checks["both errors logged"] = len(rows) == 2 and rows[1]["error"].endswith("again")
+    checks["owner told once"] = len(sent) == 1
+    checks["owner is the Registry root, cold wake allowed"] = bool(sent) and sent[0][2]["team_name"] == \
+        "2026-10-11-21-12-work-registry" and sent[0][2]["allow_cold_wake"] is True
+    checks["raw error in owner message"] = bool(sent) and "HookValidationError: boom" in sent[0][2]["content"]
+    checks["plain notice text"] = tg._USER_FACING_ERROR_NOTICE == \
+        "A system error interrupted this reply; agents are fixing it."
+    for name, ok in checks.items():
+        print(("PASS " if ok else "FAIL ") + name)
+    return 0 if all(checks.values()) else 1
+
+
+raise SystemExit(asyncio.run(main()))

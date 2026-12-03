@@ -372,6 +372,9 @@ class TelegramSessionState:
     # keeps the turn's input for this whole turn and the resume decides from
     # the transcript.
     inflight_first_turn: bool = False
+    # obs-108: Daniel or Pati has written in this route since OBS started; its
+    # runner errors then show a plain notice and the raw error goes to an owner.
+    human_spoke_here: bool = False
 
     @property
     def session_id(self) -> str | None:
@@ -10999,6 +11002,11 @@ class TelegramBot:
             failed = True
             error_text = error_detail
 
+            user_facing = self._route_is_user_facing(state)
+            if user_facing:
+                # obs-108 (proc-work trunk, 2026-12-03 11:37Z): Daniel's and Pati's
+                # chats get one plain line; the raw error goes to an owner.
+                self._report_runner_error_to_owner(state, error_detail)
             if quiet_error:
                 logger.warning("[run_and_send] repeat failure, error message suppressed route=%s", state.route)
             else:
@@ -11006,7 +11014,7 @@ class TelegramBot:
                     await self._send_system_message(
                         route=state.route,
                         bot=bot,
-                        text=f"error: {error_detail}",
+                        text=_USER_FACING_ERROR_NOTICE if user_facing else f"error: {error_detail}",
                         disable_notification=False,
                         reply_to_message_id=reply_to_message_id,
                     )
@@ -11258,6 +11266,8 @@ class TelegramBot:
             direct_human=(update.effective_user.id in (227177188, 1350518665)
                           and getattr(update.effective_user, "is_bot", None) is False),
         )
+        if incoming.direct_human:
+            state.human_spoke_here = True
         if lock.locked() or state.busy:
             state.hook_state.message_queue.put_nowait(incoming)
             logger.info("[process_message] queued while busy route=%s", route)
@@ -11418,6 +11428,66 @@ class TelegramBot:
         if self._background_delivery_tasks.get(route) is task:
             self._background_delivery_tasks.pop(route, None)
         self._on_detached_wake_done(task)
+
+    def _route_is_user_facing(self, state: TelegramSessionState) -> bool:
+        """A route Daniel or Pati reads as a conversation (obs-108).
+
+        Top-level topics (no AgentTask record owns them as a child), plus any
+        child topic where Daniel or Pati has written since OBS started.
+        """
+        return state.human_spoke_here or state.route not in self._fork_task_by_child_route
+
+    def _report_runner_error_to_owner(self, state: TelegramSessionState, error_detail: str) -> None:
+        """Record a user-facing route's raw runner error and tell its owner (obs-108).
+
+        Every error is appended to the runner-error log. The owner (default: the
+        Work Registry root; ``OBS_RUNNER_ERROR_OWNER=team:agent`` overrides) gets
+        at most one message per route per 30 minutes, so a failure burst cannot
+        flood it. Delivery runs in the background and never fails the turn.
+        """
+        now = time.time()
+        record = {"at": now, "route": f"{state.route.chat_id}:{state.route.thread_id}",
+                  "session_id": state.session_id, "error": error_detail}
+        try:
+            _RUNNER_ERROR_LOG.parent.mkdir(parents=True, exist_ok=True)
+            with _RUNNER_ERROR_LOG.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record) + "\n")
+        except OSError:
+            logger.warning("[runner_error] could not append to %s", _RUNNER_ERROR_LOG, exc_info=True)
+        reported = self.__dict__.setdefault("_runner_error_reported_at", {})
+        last = reported.get(state.route)
+        if last is not None and now - last < _RUNNER_ERROR_REPORT_INTERVAL_SECONDS:
+            logger.warning("[runner_error] owner already told within 30 min route=%s", state.route)
+            return
+        reported[state.route] = now
+        owner = (os.environ.get("OBS_RUNNER_ERROR_OWNER") or _RUNNER_ERROR_OWNER_DEFAULT).strip()
+        team, _, agent = owner.partition(":")
+        if not team or not agent:
+            logger.error("[runner_error] OBS_RUNNER_ERROR_OWNER must be team:agent, got %r", owner)
+            return
+        content = (
+            "OBS runner error on a user-facing route (Daniel or Pati saw only a plain notice). "
+            f"route={record['route']} session={state.session_id} "
+            f"time={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))}\n"
+            f"error: {error_detail}\n"
+            f"Further errors on this route in the next 30 min go only to {_RUNNER_ERROR_LOG}. "
+            "Triage per Agent Operations procedures/task/breakage.md."
+        )
+
+        async def _deliver() -> None:
+            try:
+                result = await self._control_dispatch("message", "obs-runner-errors", {
+                    "team_name": team, "recipient": agent, "content": content,
+                    "summary": "OBS runner error on a user-facing route", "allow_cold_wake": True,
+                })
+                if not result.get("ok", True) or result.get("error"):
+                    logger.error("[runner_error] owner delivery failed owner=%s result=%s", owner, result)
+            except Exception:
+                logger.exception("[runner_error] owner delivery raised owner=%s", owner)
+
+        task = asyncio.create_task(_deliver())
+        self._detached_wake_tasks.add(task)
+        task.add_done_callback(self._on_detached_wake_done)
 
     async def _deliver_background_queue(self, state: TelegramSessionState) -> None:
         lock = self._get_route_lock(state.route)
@@ -14891,6 +14961,13 @@ def _cli_hang_watchdog_seconds() -> float:
         return max(0.0, float(raw)) if raw else 900.0
     except ValueError:
         return 900.0
+
+
+_USER_FACING_ERROR_NOTICE = "A system error interrupted this reply; agents are fixing it."
+_RUNNER_ERROR_LOG = Path(os.environ.get("OBS_RUNNER_ERROR_LOG", "/workspace/runtime/state/runner-errors.jsonl"))
+# team:agent that receives raw runner errors from user-facing routes (obs-108).
+_RUNNER_ERROR_OWNER_DEFAULT = "2026-10-11-21-12-work-registry:2026-10-11-21-12-work-registry"
+_RUNNER_ERROR_REPORT_INTERVAL_SECONDS = 1800.0
 
 
 _RESTART_INTERRUPTED_ERROR = (
