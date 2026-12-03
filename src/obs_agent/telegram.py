@@ -12,6 +12,7 @@ and sends chronological per-turn updates. Key behavior:
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import html
 import json
@@ -216,6 +217,25 @@ _NEW_BOT_ALIAS_PATTERN = r"^/new-bot(?:@[A-Za-z0-9_]+)?(?:\s|$)"
 # ---------------------------------------------------------------------------
 # Queue helpers
 # ---------------------------------------------------------------------------
+
+_HOST_RESOURCE_ERRNOS = frozenset({errno.EAGAIN, errno.ENOMEM, errno.EMFILE, errno.ENFILE})
+
+
+def _is_host_resource_exhaustion(exc: BaseException) -> bool:
+    """True when a turn failed because the host ran out of processes, threads, memory or files.
+
+    ops-875 (2026-12-03): uid 1000 crossed obs-test's nproc limit and every fork
+    failed with EAGAIN. Walks the exception's cause/context chain.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, OSError) and current.errno in _HOST_RESOURCE_ERRNOS:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
 
 def _drain_queue(queue: asyncio.Queue) -> list[QueuedMessage]:
     """Drain all messages from an asyncio.Queue, returning them as a list."""
@@ -10616,6 +10636,7 @@ class TelegramBot:
         turn_count = 0
         latest_turn_uuid: str | None = None
         interrupt_discarded_count: int | None = None
+        requeue_on_resource_error: QueuedMessage | None = None
         captured_text_parts: list[str] = []
         failed = False
         error_text: str | None = None
@@ -11003,11 +11024,29 @@ class TelegramBot:
             error_text = error_detail
 
             user_facing = self._route_is_user_facing(state)
-            if user_facing:
+            resource_exhaustion = _is_host_resource_exhaustion(exc)
+            if user_facing and not resource_exhaustion:
                 # obs-108 (proc-work trunk, 2026-12-03 11:37Z): Daniel's and Pati's
                 # chats get one plain line; the raw error goes to an owner.
                 self._report_runner_error_to_owner(state, error_detail)
-            if quiet_error:
+            if resource_exhaustion:
+                # ops-875 (sketch 3b3d304, folded into obs-108): the host ran out of
+                # processes, threads, memory or files. That is host-wide and owned by
+                # the host-health headroom alert; post nothing in any topic and keep
+                # the input so the background poller retries it once there is room.
+                if event_count == 0 and triggered_schedule_id is None and user_text != _AUTO_DELIVERY_PROMPT:
+                    requeue_on_resource_error = QueuedMessage(
+                        text=user_text,
+                        telegram_message_id=trigger_message.telegram_message_id if trigger_message else None,
+                        reply_to_message_id=reply_to_message_id,
+                        direct_human=direct_human,
+                    )
+                logger.warning(
+                    "[run_and_send] host resource exhaustion, not posted to the topic; input requeued=%s "
+                    "route=%s error=%s",
+                    requeue_on_resource_error is not None, state.route, error_detail,
+                )
+            elif quiet_error:
                 logger.warning("[run_and_send] repeat failure, error message suppressed route=%s", state.route)
             else:
                 try:
@@ -11033,6 +11072,8 @@ class TelegramBot:
             if runner_events is not None:
                 await runner_events.aclose()
             _store_remaining_pending()
+            if requeue_on_resource_error is not None:
+                state.pending_messages = [requeue_on_resource_error, *state.pending_messages]
             if state.hook_state.post_stop_messages:
                 state.pending_messages = list(state.pending_messages) + state.hook_state.post_stop_messages
                 state.hook_state.post_stop_messages = []

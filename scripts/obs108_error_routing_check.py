@@ -59,6 +59,16 @@ async def main() -> int:
     checks["raw error in owner message"] = bool(sent) and "HookValidationError: boom" in sent[0][2]["content"]
     checks["plain notice text"] = tg._USER_FACING_ERROR_NOTICE == \
         "A system error interrupted this reply; agents are fixing it."
+    # ops-875 fold-in: fork EAGAIN behind a HookValidationError counts as host resource exhaustion.
+    from obs_agent.hooks import HookValidationError
+    try:
+        try:
+            raise BlockingIOError(11, "Resource temporarily unavailable")
+        except BlockingIOError as inner:
+            raise HookValidationError("Rejected user hook 'x': could not start git") from inner
+    except HookValidationError as wrapped:
+        checks["EAGAIN behind hook error is resource exhaustion"] = tg._is_host_resource_exhaustion(wrapped)
+    checks["ordinary error is not"] = not tg._is_host_resource_exhaustion(RuntimeError("boom"))
     for name, ok in checks.items():
         print(("PASS " if ok else "FAIL ") + name)
     return 0 if all(checks.values()) else 1
