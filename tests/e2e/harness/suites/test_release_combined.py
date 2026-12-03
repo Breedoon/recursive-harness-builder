@@ -823,8 +823,8 @@ os.close(fd)
 open(root + '.released', 'w').close()
 if not ready: raise SystemExit('OOM fixture was not released')
 # Hard deadline (Host Maintenance, 2026-12-03): 40 s from release, enforced by the kernel, not by a
-# loop check. SIGALRM with the default action is fatal, so the kernel turns it into a group kill
-# that also ends a write blocked on the CLI's stdout pipe or in memory-cgroup reclaim/OOM waits; the
+# loop check. SIGALRM with the default action is fatal, so the kernel kills this holder's thread
+# group (the holder process only, not its process group); that also ends a write blocked on the CLI's stdout pipe or in memory-cgroup reclaim/OOM waits; the
 # process exit then closes the memfd, whose pages are freed with its last reference (MFD_CLOEXEC, no
 # fork, never mapped).
 signal.signal(signal.SIGALRM, signal.SIG_DFL)
@@ -855,8 +855,8 @@ def limit():
 #   (Host Maintenance ceiling; a cache-heavy lane above it is refused, not allocated against);
 # - the target CLI recorded by the test (.target.json: pid, start ticks, resumed session) is not
 #   this holder's ancestor with exactly that start time and --resume session;
-# - any lane process's state cannot be read, or the target's OOM badness does not lead every other
-#   eligible process by at least 64 MiB (below).
+# - any lane process's state cannot be read, or the target's conservative OOM badness (no RssFile)
+#   does not lead every other eligible process's full badness by at least 64 MiB (below).
 # While allocating: at most the lowered limit in total; stop at the first oom_kill rise, at
 # .trigger-stop, at a memory.max change (the helper restored it) or at a write error.
 stop = root + '.trigger-stop'
@@ -900,7 +900,7 @@ except (OSError, ValueError, IndexError) as exc:
 # plus oom_score_adj * totalpages / 1000, where totalpages is the memcg limit (memory.max; swap.max
 # is 0). Processes with oom_score_adj -1000 and those without an mm (kernel threads, zombies) are
 # not candidates. In bytes: (VmRSS + VmSwap + VmPTE) KiB * 1024 + adj * lowered / 1000.
-def badness(pid):
+def badness(pid, conservative=False):
     status = {}
     with open(f'/proc/{pid}/status') as f:
         for line in f:
@@ -911,7 +911,12 @@ def badness(pid):
     with open(f'/proc/{pid}/oom_score_adj') as f: adj = int(f.read())
     if adj == -1000:
         return None
-    kib = sum(int(status.get(key, '0 kB').split()[0]) for key in ('VmRSS', 'VmSwap', 'VmPTE'))
+    # conservative (the target only, Host Maintenance): RssFile is reclaimable and may shrink under
+    # pressure, so count only RssAnon + RssShmem; every other process keeps its full VmRSS (upper bound)
+    rss = ('RssAnon', 'RssShmem') if conservative else ('VmRSS',)
+    if conservative and not all(key in status for key in rss):
+        raise ValueError('RssAnon/RssShmem missing from status')  # fail closed
+    kib = sum(int(status.get(key, '0 kB').split()[0]) for key in (*rss, 'VmSwap', 'VmPTE'))
     return kib * 1024 + adj * budget // 1000
 scores = {}
 for entry in os.listdir('/proc'):
@@ -927,9 +932,16 @@ for entry in os.listdir('/proc'):
         scores[int(entry)] = score
 if target_pid not in scores:
     refuse('target CLI is not an OOM candidate')
+try:
+    target_conservative = badness(target_pid, conservative=True)
+except (OSError, ValueError) as exc:
+    refuse(f'cannot score target conservatively: {exc!r}')
+if target_conservative is None:
+    refuse('target CLI is not an OOM candidate')
 others = {pid: score for pid, score in scores.items() if pid != target_pid}
-lead = scores[target_pid] - max(others.values(), default=0)
+lead = target_conservative - max(others.values(), default=0)
 print('oom_badness_bytes=' + json.dumps({str(pid): score for pid, score in sorted(scores.items())}))
+print(f'target_badness_full={scores[target_pid]} target_badness_conservative={target_conservative} lead_vs_others_full={lead}')
 if lead < 64 * 1024**2:
     refuse(f'target CLI leads the next OOM candidate by {lead} bytes, under 64 MiB')
 kills = oom_kills()
