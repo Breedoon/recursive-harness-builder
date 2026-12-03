@@ -811,7 +811,7 @@ async def _request_real_cli_oom(lane):
 
 
 _OOM_HOLDER = r'''
-import os, select, sys, time
+import json, os, select, signal, sys
 root = sys.argv[1]
 if os.path.exists(root + '.released'):
     print('fixture already released; not holding again')
@@ -822,6 +822,17 @@ ready, _, _ = select.select([fd], [], [], 600)
 os.close(fd)
 open(root + '.released', 'w').close()
 if not ready: raise SystemExit('OOM fixture was not released')
+# Hard deadline (Host Maintenance, 2026-12-03): 40 s from release, enforced by the kernel, not by a
+# loop check. SIGALRM with the default action is fatal, so the kernel turns it into a group kill
+# that also ends a write blocked on the CLI's stdout pipe or in memory-cgroup reclaim/OOM waits; the
+# process exit then closes the memfd, whose pages are freed with its last reference (MFD_CLOEXEC, no
+# fork, never mapped).
+signal.signal(signal.SIGALRM, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})  # an inherited block would defeat it
+signal.alarm(40)
+def refuse(why):
+    print('OOM fixture refused: ' + why)
+    raise SystemExit(3)
 def oom_kills():
     with open('/sys/fs/cgroup/memory.events') as f:
         return int(next(l.split()[1] for l in f if l.startswith('oom_kill ')))
@@ -836,45 +847,109 @@ def limit():
 # So the pressure here is memory the kernel cannot reclaim and that does not count against this
 # process: pages written into an unmapped memfd (shmem). With no swap, shmem cannot be evicted, so the
 # lane runs out of cache to drop and the kernel OOM-kills; shmem a process has not mapped is not in its
-# RSS, so this holder's OOM badness stays tiny and the lane's top candidate stays the CLI (OBS gives
-# it oom_score_adj 300; this holder inherits the same adj and is not changed).
+# RSS, so this holder's OOM badness stays small. oom_score_adj is not changed anywhere.
 #
-# Bounds, all inside the lane's own memory cgroup:
-# - nothing is allocated once the test's cleanup has written .trigger-stop (a late release must not
-#   start pressure after the case gave up), checked before the first block and before every block;
-# - nothing is allocated unless memory.max is a number strictly below the original the trigger read
-#   (the helper really lowered it). There is no fixed ceiling: the lowered limit is memory.current +
-#   16 MiB, so it grows with the lane's reclaimable cache (a 2 GiB cap would refuse a cache-heavy
-#   lane); the lane's original limit, host-approved, stays the outer bound;
-# - at most the lowered limit is written in total (the cgroup cannot hold more anyway);
-# - stops at the first rise of the lane's oom_kill counter, at a write error, or as soon as
-#   memory.max changes again (the helper restored it); the memfd is freed when this process exits.
-import json
+# Refusals (exit 3, nothing allocated), each checked before the first block:
+# - the test's cleanup already wrote .trigger-stop;
+# - memory.max is not a number strictly below the original the trigger recorded, or above 2 GiB
+#   (Host Maintenance ceiling; a cache-heavy lane above it is refused, not allocated against);
+# - the target CLI recorded by the test (.target.json: pid, start ticks, resumed session) is not
+#   this holder's ancestor with exactly that start time and --resume session;
+# - any lane process's state cannot be read, or the target's OOM badness does not lead every other
+#   eligible process by at least 64 MiB (below).
+# While allocating: at most the lowered limit in total; stop at the first oom_kill rise, at
+# .trigger-stop, at a memory.max change (the helper restored it) or at a write error.
 stop = root + '.trigger-stop'
+if os.path.exists(stop):
+    refuse('cleanup already stopped the trigger')
 original = json.load(open(root + '.trigger-armed'))['original_limit']
 lowered = limit()
-if os.path.exists(stop):
-    print('OOM fixture refused: cleanup already stopped the trigger')
-    raise SystemExit(3)
 if not (lowered.isdigit() and original.isdigit() and int(lowered) < int(original)):
-    print(f'OOM fixture refused: memory.max={lowered} original={original}')
-    raise SystemExit(3)
+    refuse(f'memory.max={lowered} is not a lowered limit (original {original})')
 budget = int(lowered)
+if budget > 2 * 1024**3:
+    refuse(f'lowered limit {budget} exceeds the 2 GiB ceiling')
+try:
+    target = json.load(open(root + '.target.json'))
+    target_pid, target_start, target_session = int(target['pid']), int(target['start']), str(target['session'])
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    refuse(f'no target identity: {exc!r}')
+def stat_fields(pid):
+    with open(f'/proc/{pid}/stat') as f: text = f.read()
+    return text[text.rindex(')') + 2:].split()  # fields from 3 (state) on
+def start_ticks(pid):
+    return int(stat_fields(pid)[19])  # field 22
+def parent_of(pid):
+    return int(stat_fields(pid)[1])  # field 4
+try:
+    if start_ticks(target_pid) != target_start:
+        refuse('target pid does not have the recorded start time')
+    with open(f'/proc/{target_pid}/cmdline', 'rb') as f:
+        argv = f.read().split(b'\0')
+    if not any(argv[i] == b'--resume' and argv[i + 1] == target_session.encode() for i in range(len(argv) - 1)):
+        refuse('target CLI is not resuming the recorded session')
+    ancestor, seen = os.getpid(), set()
+    while ancestor not in (0, 1, target_pid) and ancestor not in seen:
+        seen.add(ancestor)
+        ancestor = parent_of(ancestor)
+    if ancestor != target_pid:
+        refuse('target CLI is not an ancestor of this holder')
+except (OSError, ValueError, IndexError) as exc:
+    refuse(f'target identity unreadable: {exc!r}')
+# Memory-cgroup OOM badness as the kernel computes it (oom_badness): rss + swap entries + page tables,
+# plus oom_score_adj * totalpages / 1000, where totalpages is the memcg limit (memory.max; swap.max
+# is 0). Processes with oom_score_adj -1000 and those without an mm (kernel threads, zombies) are
+# not candidates. In bytes: (VmRSS + VmSwap + VmPTE) KiB * 1024 + adj * lowered / 1000.
+def badness(pid):
+    status = {}
+    with open(f'/proc/{pid}/status') as f:
+        for line in f:
+            key, _, value = line.partition(':')
+            status[key] = value.strip()
+    if status.get('State', '').startswith(('Z', 'X')) or 'VmRSS' not in status:
+        return None  # no mm: not an OOM candidate
+    with open(f'/proc/{pid}/oom_score_adj') as f: adj = int(f.read())
+    if adj == -1000:
+        return None
+    kib = sum(int(status.get(key, '0 kB').split()[0]) for key in ('VmRSS', 'VmSwap', 'VmPTE'))
+    return kib * 1024 + adj * budget // 1000
+scores = {}
+for entry in os.listdir('/proc'):
+    if not entry.isdigit():
+        continue
+    try:
+        score = badness(int(entry))
+    except FileNotFoundError:
+        continue  # exited while listed
+    except (OSError, ValueError) as exc:
+        refuse(f'cannot score lane pid {entry}: {exc!r}')
+    if score is not None:
+        scores[int(entry)] = score
+if target_pid not in scores:
+    refuse('target CLI is not an OOM candidate')
+others = {pid: score for pid, score in scores.items() if pid != target_pid}
+lead = scores[target_pid] - max(others.values(), default=0)
+print('oom_badness_bytes=' + json.dumps({str(pid): score for pid, score in sorted(scores.items())}))
+if lead < 64 * 1024**2:
+    refuse(f'target CLI leads the next OOM candidate by {lead} bytes, under 64 MiB')
 kills = oom_kills()
-pressure = os.memfd_create('obs-e2e-oom-pressure')
+pressure = os.memfd_create('obs-e2e-oom-pressure', os.MFD_CLOEXEC)
 block = b'\0' * (1024 * 1024)
 chunk = b'0123456789abcdef' * 4095 + b'012345678901234\n'
 written = 0
-while written < budget:
-    if oom_kills() != kills or limit() != lowered or os.path.exists(stop):
-        break
-    try:
-        written += os.write(pressure, block)
-        os.write(1, chunk)
-    except OSError:
-        break
-print(f'pressure_written={written} oom_kills_before={kills} oom_kills_now={oom_kills()} memory.max={limit()}')
-os.close(pressure)
+try:
+    while written < budget:
+        if oom_kills() != kills or limit() != lowered or os.path.exists(stop):
+            break
+        try:
+            written += os.write(pressure, block)
+            os.write(1, chunk)
+        except OSError:
+            break
+finally:
+    os.close(pressure)
+signal.alarm(0)
+print(f'pressure_written={written} target_lead={lead} oom_kills_before={kills} oom_kills_now={oom_kills()} memory.max={limit()}')
 '''
 
 _OOM_TRIGGER = r'''
@@ -1035,6 +1110,12 @@ async def _real_cli_oom(lane, state):
         assert any(args[i] == "--resume" and args[i + 1] == session for i in range(len(args) - 1)), "target CLI does not independently identify the primed session"
         return matches[0]
     target = await _until_changed(lane, active_target)
+    # Bind the holder to this exact CLI (lane pid, kernel start ticks, resumed session): it refuses to
+    # allocate unless the target is its ancestor and leads every other OOM candidate by 64 MiB.
+    target_file = Path(str(local) + ".target.json")
+    target_file.with_suffix(".tmp").write_text(json.dumps({"pid": target["pid"], "start": target["start"],
+                                                           "session": session, "agent_name": agent}))
+    os.replace(target_file.with_suffix(".tmp"), target_file)
     assert not lane.find("turn_end", agent=topic, after=start), "target turn ended before the OOM request"
     daemon = (await lane.ready())["obs_pid"]
     zone_check = ("import os,pathlib,sys,time; "
