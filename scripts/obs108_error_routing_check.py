@@ -61,6 +61,23 @@ async def main() -> int:
     checks["raw error in owner message"] = bool(sent) and "HookValidationError: boom" in sent[0][2]["content"]
     checks["plain notice text"] = tg._USER_FACING_ERROR_NOTICE == \
         "A system error interrupted this reply; agents are fixing it."
+    # Cold owner: refused twice, then warm. The notice must still arrive, marked late.
+    cold_sent = []
+
+    async def cold_then_warm(op, caller, args):
+        cold_sent.append(args)
+        if len(cold_sent) < 3:
+            return {"ok": False, "error": "recipient is cold", "cold": True}
+        return {"ok": True}
+
+    bot2 = types.SimpleNamespace(_fork_task_by_child_route={}, _detached_wake_tasks=set(),
+                                 _control_dispatch=cold_then_warm, _on_detached_wake_done=lambda t: None)
+    bot2._report_runner_error_to_owner = types.MethodType(Bot._report_runner_error_to_owner, bot2)
+    tg._RUNNER_ERROR_RETRY_SECONDS = 0.01
+    bot2._report_runner_error_to_owner(state(trunk), "RuntimeError: cold owner case")
+    await asyncio.sleep(0.3)
+    checks["cold owner: retried until warm, never a cold wake"] = len(cold_sent) == 3 and all(
+        a["allow_cold_wake"] is False for a in cold_sent) and cold_sent[-1]["content"].startswith("(Delivered late")
     # ops-875 fold-in: fork EAGAIN behind a HookValidationError counts as host resource exhaustion.
     from obs_agent.hooks import HookValidationError
     try:

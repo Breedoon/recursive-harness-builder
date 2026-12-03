@@ -11485,7 +11485,8 @@ class TelegramBot:
         Work Registry root; ``OBS_RUNNER_ERROR_OWNER=team:agent`` overrides) gets
         at most one message per 30 minutes across all routes, never as a cold
         wake: a large cold owner is not re-read for an error notice (cold-context
-        rule, CLAUDE.md). A refused cold delivery leaves the error in the log.
+        rule, CLAUDE.md). A refused cold delivery is retried every 10 minutes for
+        up to 24 hours, so the owner gets it on its next warm stretch.
         Delivery runs in the background and never fails the turn.
         """
         now = time.time()
@@ -11517,16 +11518,35 @@ class TelegramBot:
         )
 
         async def _deliver() -> None:
-            try:
-                result = await self._control_dispatch("message", "obs-runner-errors", {
-                    "team_name": team, "recipient": agent, "content": content,
-                    "summary": "OBS runner error on a user-facing route", "allow_cold_wake": False,
-                })
-                if not result.get("ok", True) or result.get("error"):
-                    logger.error("[runner_error] owner not told (cold or unreachable); error kept in %s "
-                                 "owner=%s result=%s", _RUNNER_ERROR_LOG, owner, result)
-            except Exception:
-                logger.exception("[runner_error] owner delivery raised owner=%s", owner)
+            # A cold owner refuses the notice; never cold-wake it, but keep trying
+            # until it is warm again (anything else that wakes it makes it warm),
+            # so the notice the user saw ("agents are fixing it") stays true.
+            deadline = time.monotonic() + _RUNNER_ERROR_RETRY_HORIZON_SECONDS
+            attempt = 0
+            while True:
+                attempt += 1
+                text = content if attempt == 1 else (
+                    f"(Delivered late: the owner was cold for {attempt - 1} earlier attempt(s).)\n{content}"
+                )
+                try:
+                    result = await self._control_dispatch("message", "obs-runner-errors", {
+                        "team_name": team, "recipient": agent, "content": text,
+                        "summary": "OBS runner error on a user-facing route", "allow_cold_wake": False,
+                    })
+                except Exception:
+                    logger.exception("[runner_error] owner delivery raised owner=%s", owner)
+                    result = {"ok": False}
+                if result.get("ok", True) and not result.get("error"):
+                    if attempt > 1:
+                        logger.warning("[runner_error] owner told on attempt %d owner=%s", attempt, owner)
+                    return
+                if time.monotonic() >= deadline:
+                    logger.error("[runner_error] owner never warm within %.0fs; error kept in %s owner=%s result=%s",
+                                 _RUNNER_ERROR_RETRY_HORIZON_SECONDS, _RUNNER_ERROR_LOG, owner, result)
+                    return
+                logger.warning("[runner_error] owner not told (cold or unreachable), retrying in %.0fs owner=%s",
+                               _RUNNER_ERROR_RETRY_SECONDS, owner)
+                await asyncio.sleep(_RUNNER_ERROR_RETRY_SECONDS)
 
         task = asyncio.create_task(_deliver())
         self._detached_wake_tasks.add(task)
@@ -15011,6 +15031,8 @@ _RUNNER_ERROR_LOG = Path(os.environ.get("OBS_RUNNER_ERROR_LOG", "/workspace/runt
 # team:agent that receives raw runner errors from user-facing routes (obs-108).
 _RUNNER_ERROR_OWNER_DEFAULT = "2026-10-11-21-12-work-registry:2026-10-11-21-12-work-registry"
 _RUNNER_ERROR_REPORT_INTERVAL_SECONDS = 1800.0
+_RUNNER_ERROR_RETRY_SECONDS = float(os.environ.get("OBS_RUNNER_ERROR_RETRY_SECONDS") or 600.0)
+_RUNNER_ERROR_RETRY_HORIZON_SECONDS = 86400.0
 
 
 _RESTART_INTERRUPTED_ERROR = (
