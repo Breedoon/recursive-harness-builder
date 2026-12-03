@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.e2e.harness.events import FileTail
+from tests.e2e.harness.events import FileTail, WaitTimeout
 from tests.e2e.harness.identity import lane_identity
 from tests.e2e.harness.inotify import Inotify
 from tests.e2e.harness.suites import (test_child_routes, test_cli_cap_human, test_evc_lifecycle,
@@ -265,8 +265,11 @@ async def _launch_executor(lane, parent_end, name, prompt, launched):
     Root topics run the lane's default reasoning-only PreToolUse guard (new_chat_guard), which denies
     Bash, so a Bash fixture sent to a root topic never runs (run 20261203T161000Z-855abc). The guard
     stays as it is; the fixture runs in an executor child instead, the launch test_evc_lifecycle
-    already uses. A control launch needs no parent model turn, and the parent is not woken when the
-    child goes idle, so no other CLI joins the case. The child is recorded in ``launched`` as soon
+    already uses. A control launch needs no parent model turn, but the parent IS woken (trigger
+    ``none``) once the child goes idle: run 20261203T180649Z-c6c22c shows it for the valve parent
+    (15.2 s after the child's turn_end) and the OOM parent (4.9 s after). A case that restarts or
+    measures the lane after a child finishes must allow for that wake (_settle_parent_wake,
+    _no_live_cli). The child is recorded in ``launched`` as soon
     as the launch returns, before its turn_start is awaited, so cleanup also reaches a child that
     starts late or never reports a start.
     """
@@ -327,6 +330,28 @@ async def _stop_unfinished(lane, launched, timeout=30):
     return errors + [type(result).__name__ for result in results if isinstance(result, Exception)]
 
 
+async def _settle_parent_wake(lane, parent_end, after, *, start_timeout=90, end_timeout=180):
+    """Let the parent's wake for a finished child run to its turn_end before the lane's OBS restarts.
+
+    A child that goes idle wakes its parent (trigger ``none``, "queued updates arrived while idle").
+    In run 20261203T180649Z-c6c22c the valve parent woke 15.2 s after valve A's turn_end, waited for
+    the single cap slot behind valve B's still-live CLI, and was cut 2.6 s later by _lane_obs_env's
+    supervisor restart: a session_build with no CLI and no turn_end, which the identity gate rightly
+    reports. In the same run the first valve iteration's restart came before any wake started (no
+    parent turn_start in that iteration at all). So: wait for the wake to start (bounded), then for
+    its own turn_end, and require that turn to succeed. Returns that turn_end, or None when no wake
+    started within ``start_timeout`` (then there is no build for the restart to cut).
+    """
+    agent = parent_end["agent_name"]
+    try:
+        wake = await lane.wait("turn_start", agent=agent, match={"trigger": "none"}, after=after, timeout=start_timeout)
+    except WaitTimeout:
+        return None
+    end = await lane.wait("turn_end", agent=agent, after=wake, timeout=end_timeout)
+    assert end.get("failed") is False, {"parent_wake_failed": end}
+    return end
+
+
 _RELEASE_ONE = ("import os,sys\ntry:\n f=os.open(sys.argv[1],os.O_WRONLY|os.O_NONBLOCK); os.write(f,b'x'); os.close(f)\n"
                 "except OSError: pass")
 
@@ -334,6 +359,7 @@ _RELEASE_ONE = ("import os,sys\ntry:\n f=os.open(sys.argv[1],os.O_WRONLY|os.O_NO
 async def test_twenty_active_agents_queue_and_idle_cleanup(lane):
     assert lane.profile.name == "release-smoke" and lane.profile.lane_env.get("OBS_CLAUDE_LIVE_PROCESS_CAP") == "20"
     assert lane.manifest["requested_lanes"] == 1 and lane.manifest["flags"]["lane_memory_mib"] == 12288
+    test_started = time.time()
     nonce = uuid.uuid4().hex[:8].upper()
     name = "release-cap-" + nonce
     local = lane.lane_dir / "state" / name
@@ -374,7 +400,7 @@ async def test_twenty_active_agents_queue_and_idle_cleanup(lane):
     try:
         parent = await _parent(lane, "release cap parent", nonce)
         # Baseline with no CLI alive, so per-holder growth is not understated by the parent's CLI.
-        await _no_live_cli(lane, "parent CLI did not close before the cap ramp baseline")
+        await _no_live_cli(lane, "a CLI was still live at the cap ramp baseline", since=test_started)
         baseline = await memory_sample(0)
         for upper in (5, 10, 20):
             for i in range(len(holders), upper):
@@ -536,6 +562,8 @@ async def test_overflow_valve_open_and_shut_in_one_lane(lane):
         async with _lane_obs_env(lane, baseline, overrides):
             tail = None
             launched = []
+            parent = end_a = None
+            settled = False
             try:
                 parent = await _parent(lane, "valve parent", nonce)
                 start_a = await _launch_executor(lane, parent, f"Valve A {nonce}",
@@ -570,11 +598,18 @@ async def test_overflow_valve_open_and_shut_in_one_lane(lane):
                     assert not end_b.get("failed") and end_b["ts"] > end_a["ts"], (end_a, end_b)
                 replies = await lane.telegram.messages(topic_b, since=sent_b, from_bot=True)
                 assert any(f"B-{nonce}" in (m.get("text") or "") for m in replies), replies
+                # A's completion wakes the parent; under cap 1 that wake waits for B's CLI to idle out.
+                # Leaving _lane_obs_env restarts OBS, so let the wake finish first.
+                await _settle_parent_wake(lane, parent, end_a)
+                settled = True
             finally:
                 if tail is not None:
                     tail.close()
                 await lane.exec(PYTHON, "-c", _RELEASE_ONE, inside + "-0.fifo")
                 await _stop_unfinished(lane, launched)
+                if parent is not None and not settled:
+                    with contextlib.suppress(AssertionError):  # the body's own failure is the one reported
+                        await _settle_parent_wake(lane, parent, end_a or parent)
 
 
 async def test_direct_human_message_bypasses_full_active_cap(lane):
@@ -598,6 +633,8 @@ async def test_direct_human_message_bypasses_full_active_cap(lane):
     overrides = {"OBS_CLAUDE_LIVE_PROCESS_CAP": "1", "OBS_CLAUDE_KILL_ON_IDLE": "1", "OBS_DIRECT_HUMAN_USER_IDS": human}
     async with _lane_obs_env(lane, baseline, overrides):
         launched = []
+        parent = end_a = None
+        settled = False
         try:
             parent = await _parent(lane, "human cap parent", nonce)
             start_a = await _launch_executor(lane, parent, f"Human cap holder {nonce}",
@@ -610,9 +647,15 @@ async def test_direct_human_message_bypasses_full_active_cap(lane):
             assert release["rc"] == 0, release
             end_a = await lane.wait("turn_end", agent=start_a["agent_name"], after=start_a, timeout=120)
             assert not end_a.get("failed"), end_a
+            # Same as the valve case: the holder's completion wakes the parent before OBS is restarted.
+            await _settle_parent_wake(lane, parent, end_a)
+            settled = True
         finally:
             await lane.exec(PYTHON, "-c", _RELEASE_ONE, inside + "-0.fifo")
             await _stop_unfinished(lane, launched)
+            if parent is not None and not settled:
+                with contextlib.suppress(AssertionError):  # the body's own failure is the one reported
+                    await _settle_parent_wake(lane, parent, end_a or parent)
 
 
 async def test_restart_mid_turn_resumes(lane):
@@ -756,24 +799,48 @@ if not ready: raise SystemExit('OOM fixture was not released')
 def oom_kills():
     with open('/sys/fs/cgroup/memory.events') as f:
         return int(next(l.split()[1] for l in f if l.startswith('oom_kill ')))
-# Released only after the host helper lowered this lane's limit to 16 MiB above use. The CLI is then
-# mid tool call, reading this call's output: stream output for it to ingest, and keep each chunk, so
-# the lane crosses the lowered limit during that ingestion. The kernel picks the lane's highest OOM
-# score (OBS gives the CLI oom_score_adj 300). Bounded at 48 MiB, inside the lane only; stops at the
-# first lane OOM kill. Whether the CLI buffers the output in memory or spills it to a file is not
-# assumed: the kept chunks alone cross the limit.
+def limit():
+    with open('/sys/fs/cgroup/memory.max') as f: return f.read().strip()
+# Released only after the host helper lowered this lane's memory.max to memory.current + 16 MiB. The
+# CLI is then mid tool call, reading this call's output, which keeps streaming below.
+#
+# Run 20261203T180649Z-c6c22c: 48 MiB of chunks kept in this process's heap did NOT cross that limit.
+# memory.current counts reclaimable page cache, swap.max is 0, so the kernel evicted cache instead of
+# killing anything (oom_kill delta 0; the 48 MB of output the CLI spilled to a file is cache too).
+# So the pressure here is memory the kernel cannot reclaim and that does not count against this
+# process: pages written into an unmapped memfd (shmem). With no swap, shmem cannot be evicted, so the
+# lane runs out of cache to drop and the kernel OOM-kills; shmem a process has not mapped is not in its
+# RSS, so this holder's OOM badness stays tiny and the lane's top candidate stays the CLI (OBS gives
+# it oom_score_adj 300; this holder inherits the same adj and is not changed).
+#
+# Bounds, all inside the lane's own memory cgroup:
+# - nothing is allocated unless memory.max is a number, differs from the original the trigger read
+#   (the helper really lowered it) and is at most 2 GiB;
+# - at most the lowered limit is written in total (the cgroup cannot hold more anyway);
+# - stops at the first rise of the lane's oom_kill counter, at a write error, or as soon as
+#   memory.max changes again (the helper restored it); the memfd is freed when this process exits.
+import json
+original = json.load(open(root + '.trigger-armed'))['original_limit']
+lowered = limit()
+if lowered == 'max' or lowered == original or int(lowered) > 2 * 1024**3:
+    print(f'OOM fixture refused: memory.max={lowered} original={original}')
+    raise SystemExit(3)
+budget = int(lowered)
 kills = oom_kills()
-kept = []
+pressure = os.memfd_create('obs-e2e-oom-pressure')
+block = b'\0' * (1024 * 1024)
 chunk = b'0123456789abcdef' * 4095 + b'012345678901234\n'
-for _ in range(768):
-    if oom_kills() != kills:
+written = 0
+while written < budget:
+    if oom_kills() != kills or limit() != lowered:
         break
-    kept.append(bytearray(chunk))
     try:
+        written += os.write(pressure, block)
         os.write(1, chunk)
     except OSError:
         break
-    time.sleep(0.005)
+print(f'pressure_written={written} oom_kills_before={kills} oom_kills_now={oom_kills()} memory.max={limit()}')
+os.close(pressure)
 '''
 
 _OOM_TRIGGER = r'''
@@ -804,13 +871,50 @@ os.replace(root + '.trigger.json.tmp', root + '.trigger.json')
 '''
 
 
-async def _no_live_cli(lane, reason):
+def _live_cli_owners(lane, alive, since):
+    """Name each live CLI from the lane's spawn records, and separate those left by earlier tests.
+
+    In run 20261203T180649Z-c6c22c the cap ramp's baseline failed as "parent CLI did not close", but
+    the parent's CLI had been idle-killed 28 s before the deadline; the one live CLI was spawned by the
+    previous test's deleted-topic child (an orphaned turn OBS no longer tracked). Spawn records are
+    matched by (pid, start ticks), so a reused pid is not misattributed.
+    """
+    path = lane.lane_dir / "cli-processes.jsonl"
+    records = {}
+    if path.exists():
+        for line in path.read_text().splitlines():
+            if line.strip():
+                record = json.loads(line)
+                records[(record.get("pid"), record.get("start"))] = record
+    owners = []
+    for process in alive:
+        record = records.get((process.get("pid"), process.get("start"))) or {}
+        spawned = record.get("ts")
+        owners.append({"pid": process.get("pid"), "agent_name": record.get("agent_name"), "team": record.get("team"),
+                       "resume": record.get("resume"), "spawned_at": spawned,
+                       "origin": ("unrecorded spawn" if spawned is None
+                                  else "earlier test" if since is not None and float(spawned) < since
+                                  else "this test")})
+    return owners
+
+
+async def _no_live_cli(lane, reason, since=None):
+    """Wait up to 30 s for no live Claude CLI in the lane; on failure, say whose CLIs they are.
+
+    ``since`` is this test's start (epoch seconds): a CLI spawned before it is reported as left over
+    from an earlier test rather than as this test's failure to close its own.
+    """
     deadline = asyncio.get_running_loop().time() + 30
     while True:  # obs-e2e-lint: allow (idle CLI exit is observed via /proc)
         alive = [p for p in await lane.procs() if p.get("args") and p["args"][0].endswith("/claude") and p["state"] not in {"Z", "X"}]
         if not alive:
             return
-        assert asyncio.get_running_loop().time() < deadline, reason
+        if asyncio.get_running_loop().time() >= deadline:
+            owners = _live_cli_owners(lane, alive, since)
+            leftovers = [o for o in owners if o["origin"] == "earlier test"]
+            headline = ("CLI left running by an earlier test (lane contamination), not this test's: " + reason
+                        if leftovers and len(leftovers) == len(owners) else reason)
+            raise AssertionError({"reason": headline, "live_clis": owners})
         await asyncio.sleep(1)  # obs-e2e-lint: allow (bounded process-identity poll)
 
 
@@ -825,9 +929,15 @@ async def _real_cli_oom(lane, state):
     call ingesting the call's streamed output (Host Maintenance, standing E2E rule 4: "Trigger it
     during a turn, while the CLI is allocating"). The kill is therefore of a CLI ingesting a tool
     result, not of a CLI generating model output.
+
+    Run 20261203T180649Z-c6c22c: the call's output alone produced no OOM (the lowered limit counted
+    reclaimable cache, which the kernel dropped instead). The holder now adds unreclaimable pressure
+    in an unmapped memfd, bounded by the lowered limit, until the lane's oom_kill counter moves; see
+    _OOM_HOLDER for why that pressure does not make the holder itself the kernel's candidate.
     """
     assert lane.manifest.get("oom_broker", {}).get("enabled"), "real CLI OOM broker is not provisioned"
     assert lane.manifest["requested_lanes"] == 1, "CLI OOM case requires one isolated lane"
+    test_started = time.time()
     nonce = uuid.uuid4().hex[:8].upper()
     name = "release-oom-" + nonce
     local = lane.lane_dir / "state" / name
@@ -836,7 +946,7 @@ async def _real_cli_oom(lane, state):
     fifo = await lane.exec(PYTHON, "-c", "import os,sys; os.mkfifo(sys.argv[1],0o600)", inside + ".fifo")
     assert fifo["rc"] == 0, fifo
     state["inside"] = inside
-    await _no_live_cli(lane, "unrelated CLI still active in OOM lane")
+    await _no_live_cli(lane, "unrelated CLI still active in OOM lane", since=test_started)
     parent = await _parent(lane, "release CLI OOM parent", nonce)
     state["launched"] = []
     child_start = await _launch_executor(lane, parent, f"Release CLI OOM {nonce}",
@@ -845,8 +955,11 @@ async def _real_cli_oom(lane, state):
     primed = await lane.wait("turn_end", agent=child_start["agent_name"], after=child_start, timeout=180)
     assert not primed.get("failed") and primed.get("session_id"), primed
     agent, session, topic = child_start["agent_name"], primed["session_id"], int(child_start["topic_id"])
+    # The child going idle wakes the parent (run 20261203T180649Z-c6c22c: 4.9 s later); let that wake
+    # finish now, or its CLI can start during the held turn and break the single-target check below.
+    await _settle_parent_wake(lane, parent, primed)
     # Let kill-on-idle close the parent's and the child's CLIs, so only the target is eligible.
-    await _no_live_cli(lane, "priming CLIs did not become idle")
+    await _no_live_cli(lane, "priming CLIs did not become idle", since=test_started)
     mark = lane.events.mark()
     sent = await lane.send(topic, _hold_prompt(f"python3 {inside}.py {inside}", f"DONE-{nonce}"))
     start = await lane.wait("turn_start", match={"trigger_message_id": sent.message_id}, after=mark)
