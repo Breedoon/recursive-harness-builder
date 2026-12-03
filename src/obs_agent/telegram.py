@@ -11481,8 +11481,9 @@ class TelegramBot:
     def _report_runner_error_to_owner(self, state: TelegramSessionState, error_detail: str) -> None:
         """Record a user-facing route's raw runner error and tell its owner (obs-108).
 
-        Every error is appended to the runner-error log. The owner (default: the
-        Work Registry root; ``OBS_RUNNER_ERROR_OWNER=team:agent`` overrides) gets
+        Every error is appended to the runner-error log. The owner (the Registry
+        HA leader with a live lease, else the Work Registry root;
+        ``OBS_RUNNER_ERROR_OWNER=team:agent`` overrides) gets
         at most one message per 30 minutes across all routes, never as a cold
         wake: a large cold owner is not re-read for an error notice (cold-context
         rule, CLAUDE.md). A refused cold delivery is retried every 10 minutes for
@@ -11503,11 +11504,24 @@ class TelegramBot:
             logger.warning("[runner_error] owner already told within 30 min; logged only route=%s", state.route)
             return
         self.__dict__["_runner_error_reported_at"] = now
-        owner = (os.environ.get("OBS_RUNNER_ERROR_OWNER") or _RUNNER_ERROR_OWNER_DEFAULT).strip()
-        team, _, agent = owner.partition(":")
-        if not team or not agent:
-            logger.error("[runner_error] OBS_RUNNER_ERROR_OWNER must be team:agent, got %r", owner)
+        override = (os.environ.get("OBS_RUNNER_ERROR_OWNER") or "").strip()
+        if override and not all(override.partition(":")[::2]):
+            logger.error("[runner_error] OBS_RUNNER_ERROR_OWNER must be team:agent, got %r", override)
             return
+
+        def _owner() -> tuple[str, str]:
+            # Re-resolved on every attempt: an explicit override, else the Registry
+            # HA leader holding a live lease (active, so warm; the same custody the
+            # host-health alerts use), else the canonical Registry root.
+            if override:
+                team_name, _, agent_name = override.partition(":")
+                return team_name, agent_name
+            leader = _registry_ha_leader()
+            if leader is not None:
+                return leader
+            team_name, _, agent_name = _RUNNER_ERROR_OWNER_DEFAULT.partition(":")
+            return team_name, agent_name
+
         content = (
             "OBS runner error on a user-facing route (Daniel or Pati saw only a plain notice). "
             f"route={record['route']} session={state.session_id} "
@@ -11525,6 +11539,8 @@ class TelegramBot:
             attempt = 0
             while True:
                 attempt += 1
+                team, agent = _owner()
+                owner = f"{team}:{agent}"
                 text = content if attempt == 1 else (
                     f"(Delivered late: the owner was cold for {attempt - 1} earlier attempt(s).)\n{content}"
                 )
@@ -15033,6 +15049,26 @@ _RUNNER_ERROR_OWNER_DEFAULT = "2026-10-11-21-12-work-registry:2026-10-11-21-12-w
 _RUNNER_ERROR_REPORT_INTERVAL_SECONDS = 1800.0
 _RUNNER_ERROR_RETRY_SECONDS = float(os.environ.get("OBS_RUNNER_ERROR_RETRY_SECONDS") or 600.0)
 _RUNNER_ERROR_RETRY_HORIZON_SECONDS = 86400.0
+_REGISTRY_HA_STATE = Path(os.environ.get("OBS_REGISTRY_HA_STATE", "/workspace/runtime/state/registry-ha/state.json"))
+
+
+def _registry_ha_leader() -> tuple[str, str] | None:
+    """The Registry HA leader holding a live lease, as host-health alerts read it; None otherwise."""
+    try:
+        state = json.loads(_REGISTRY_HA_STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(state, dict) or state.get("enabled") is not True or state.get("fencing_active") is not True:
+        return None
+    leader = state.get("leader")
+    if not isinstance(leader, dict):
+        return None
+    team, agent, lease_until = leader.get("team"), leader.get("agent"), leader.get("lease_until")
+    if not (isinstance(team, str) and team and isinstance(agent, str) and agent):
+        return None
+    if not isinstance(lease_until, (int, float)) or lease_until <= time.time():
+        return None
+    return team, agent
 
 
 _RESTART_INTERRUPTED_ERROR = (

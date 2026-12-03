@@ -28,6 +28,7 @@ child = tg.TelegramRoute(chat_id=-100, thread_id=2)
 async def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="obs108-"))
     tg._RUNNER_ERROR_LOG = tmp / "runner-errors.jsonl"
+    tg._REGISTRY_HA_STATE = tmp / "no-ha-state.json"  # no HA leader: falls back to the canonical root
     sent = []
 
     async def dispatch(op, caller, args):
@@ -61,6 +62,25 @@ async def main() -> int:
     checks["raw error in owner message"] = bool(sent) and "HookValidationError: boom" in sent[0][2]["content"]
     checks["plain notice text"] = tg._USER_FACING_ERROR_NOTICE == \
         "A system error interrupted this reply; agents are fixing it."
+    # HA leader with a live lease is preferred over the canonical root.
+    import time as _time
+    ha = tmp / "ha.json"
+    ha.write_text(json.dumps({"enabled": True, "fencing_active": True,
+                              "leader": {"team": "ha-team", "agent": "ha-agent", "lease_until": _time.time() + 600}}))
+    tg._REGISTRY_HA_STATE = ha
+    leader_sent = []
+
+    async def capture(op, caller, args):
+        leader_sent.append(args)
+        return {"ok": True}
+
+    bot3 = types.SimpleNamespace(_fork_task_by_child_route={}, _detached_wake_tasks=set(),
+                                 _control_dispatch=capture, _on_detached_wake_done=lambda t: None)
+    bot3._report_runner_error_to_owner = types.MethodType(Bot._report_runner_error_to_owner, bot3)
+    bot3._report_runner_error_to_owner(state(trunk), "RuntimeError: leader case")
+    await asyncio.sleep(0.05)
+    checks["live HA leader gets the notice"] = len(leader_sent) == 1 and leader_sent[0]["team_name"] == "ha-team"
+    tg._REGISTRY_HA_STATE = tmp / "no-ha-state.json"
     # Cold owner: refused twice, then warm. The notice must still arrive, marked late.
     cold_sent = []
 
