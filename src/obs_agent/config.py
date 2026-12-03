@@ -428,6 +428,9 @@ class OBSConfig:
     # at least this much memory is available (host and container); else it waits.
     claude_cap_overflow_min_available_gib: float = 16.0
     claude_cap_overflow_after_seconds: float = 600.0
+    # Telegram users whose own messages run foreground and never wait on the cap
+    # (Daniel, Pati). P0 2026-12-03; the E2E lane sets its test user here.
+    direct_human_user_ids: tuple[int, ...] = (227177188, 1350518665)
     fork_cache_warmup_delay_seconds: float = 1.0
 
     # Cache proxy
@@ -525,6 +528,10 @@ class OBSConfig:
             kwargs["claude_live_process_cap"] = int(live_cap)
         if overflow_floor := os.environ.get("OBS_CLAUDE_CAP_OVERFLOW_MIN_AVAILABLE_GIB"):
             kwargs["claude_cap_overflow_min_available_gib"] = float(overflow_floor)
+        if human_ids := os.environ.get("OBS_DIRECT_HUMAN_USER_IDS"):
+            kwargs["direct_human_user_ids"] = tuple(
+                int(uid.strip()) for uid in human_ids.split(",") if uid.strip()
+            )
         if overflow_after := os.environ.get("OBS_CLAUDE_CAP_OVERFLOW_AFTER_SECONDS"):
             kwargs["claude_cap_overflow_after_seconds"] = float(overflow_after)
         if kill_on_idle := os.environ.get("OBS_CLAUDE_KILL_ON_IDLE"):
