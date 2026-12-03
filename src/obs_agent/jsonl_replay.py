@@ -1,7 +1,11 @@
 """Complete active replay selection and append-only CLI ancestry repair.
 
 Call preparation only after disconnect, under the session owner's lock. Original
-rows remain untouched; CLI last-UUID-wins overlays change only parentUuid.
+rows remain untouched; CLI last-UUID-wins overlays change only parentUuid, with
+one exception: when the CLI would resume at a different row than the replay
+target because of a same-millisecond timestamp tie, the target's overlay also
+moves its timestamp 1 ms past the newest row (obs-106). Timestamps never reach
+the API, so the replayed request bytes, and the cache, are unchanged.
 
 CACHE-PREFIX WARNING: this decides which JSONL rows a resumed process replays.
 The replayed messages must be byte-identical (after proxy normalization) to
@@ -17,6 +21,7 @@ import json
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -134,6 +139,63 @@ LEGACY_REPLAY_ERRORS = (
 )
 
 
+_REPLAY_ROW_TYPES = ("user", "assistant", "system", "progress", "attachment")
+
+
+def _default_replay_target(effective: dict[str, dict[str, Any]]) -> str | None:
+    """OBS's resume target: the newest row, a timestamp tie going to the later row.
+
+    ``effective`` maps uuid -> row in first-occurrence order (last row wins), as
+    the CLI's own reader builds it.
+    """
+    order = {uid: index for index, uid in enumerate(effective)}
+    rows = [e for e in effective.values() if not e.get("isSidechain") and e.get("type") in _REPLAY_ROW_TYPES]
+    if not rows:
+        return None
+    return max(rows, key=lambda e: (e.get("timestamp", ""), order[e["uuid"]]))["uuid"]
+
+
+def _timestamp_ms(value: Any) -> int | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(round(parsed.timestamp() * 1000))
+
+
+def _ms_timestamp(ms: int) -> str:
+    moment = datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{ms % 1000:03d}Z"
+
+
+def _cli_resume_pick(effective: dict[str, dict[str, Any]]) -> str | None:
+    """The row the bundled CLI (2.1.59) resumes from on ``--resume <session>``.
+
+    Its loader sorts every non-sidechain row by ``new Date(timestamp)`` newest
+    first and takes the first; JS sort is stable, so on a millisecond tie the
+    row met FIRST in the file wins (Map insertion order, last row's value). OBS
+    picks the later row on a tie. They disagree when a turn's final message is
+    written as a thinking row and a text row with the same millisecond: the CLI
+    then resumes at the thinking row, drops it as orphaned thinking, finds the
+    turn ending on a tool_result, appends "Continue from where you left off."
+    and records the synthetic "No response requested." (obs-106, 2026-12-03).
+    """
+    best_uuid, best_ms = None, None
+    for uid, entry in effective.items():
+        if entry.get("isSidechain") or entry.get("type") not in _REPLAY_ROW_TYPES:
+            continue
+        ms = _timestamp_ms(entry.get("timestamp"))
+        if ms is None:
+            continue
+        if best_ms is None or ms > best_ms:
+            best_uuid, best_ms = uid, ms
+    return best_uuid
+
+
 def select_replay_entries(
     entries: list[tuple[dict[str, Any], str]], target_uuid: str | None = None,
     *, require_complete: bool = True,
@@ -145,11 +207,9 @@ def select_replay_entries(
         return []
     order = {uid: index for index, uid in enumerate(effective)}
     if target_uuid is None:
-        leaves = [e for e, _raw in effective.values() if not e.get("isSidechain")
-                  and e.get("type") in ("user", "assistant", "system", "progress", "attachment")]
-        if not leaves:
+        target_uuid = _default_replay_target({uid: e for uid, (e, _raw) in effective.items()})
+        if target_uuid is None:
             return []
-        target_uuid = max(leaves, key=lambda e: (e.get("timestamp", ""), order[e["uuid"]]))["uuid"]
     if target_uuid not in effective:
         raise KeyError(f"Replay target missing: {target_uuid}")
     chosen: set[str] = set()
@@ -309,6 +369,48 @@ def prepare_session_replay(
                                  "old_parent": entry.get("parentUuid"), "new_parent": parent,
                                  "payload_sha256": hashlib.sha256(json.dumps(entry.get("message"), sort_keys=True, ensure_ascii=False).encode()).hexdigest()})
             parent = entry["uuid"]
+        # obs-106: make the CLI resume at the same row OBS selected. Simulate the
+        # CLI's pick over the rows as they will read after the overlays above.
+        effective_after: dict[str, dict[str, Any]] = {}
+        for entry, _raw in entries:
+            if entry.get("uuid"):
+                effective_after[entry["uuid"]] = entry
+        overlay_index: dict[str, int] = {}
+        for index, line in enumerate(overlays):
+            patched_entry = json.loads(line)
+            effective_after[patched_entry["uuid"]] = patched_entry
+            overlay_index[patched_entry["uuid"]] = index
+        terminal_uuid = target_uuid or _default_replay_target(effective_after)
+        cli_pick = _cli_resume_pick(effective_after)
+        if terminal_uuid is not None and cli_pick is not None and cli_pick != terminal_uuid \
+                and terminal_uuid in effective_after:
+            newest_ms = max(ms for ms in (_timestamp_ms(e.get("timestamp")) for e in effective_after.values()
+                                          if not e.get("isSidechain") and e.get("type") in _REPLAY_ROW_TYPES)
+                            if ms is not None)
+            nudged = dict(effective_after[terminal_uuid])
+            old_timestamp = nudged.get("timestamp")
+            nudged["timestamp"] = _ms_timestamp(newest_ms + 1)
+            line = json.dumps(nudged, ensure_ascii=False, separators=(",", ":"))
+            if terminal_uuid in overlay_index:
+                overlays[overlay_index[terminal_uuid]] = line
+                for item in manifest:
+                    if item["uuid"] == terminal_uuid:
+                        item.update({"timestamp_nudge": {"old": old_timestamp, "new": nudged["timestamp"],
+                                                         "cli_pick_before": cli_pick}})
+            else:
+                first_line, first_raw = first_originals[terminal_uuid]
+                prior_raw = next(raw for entry, raw in reversed(entries) if entry.get("uuid") == terminal_uuid)
+                overlays.append(line)
+                manifest.append({"uuid": terminal_uuid, "original_event_line": first_line,
+                                 "original_event_sha256": hashlib.sha256(first_raw.encode()).hexdigest(),
+                                 "effective_prior_line": effective_lines[terminal_uuid],
+                                 "effective_prior_sha256": hashlib.sha256(prior_raw.encode()).hexdigest(),
+                                 "old_parent": nudged.get("parentUuid"), "new_parent": nudged.get("parentUuid"),
+                                 "payload_sha256": hashlib.sha256(json.dumps(nudged.get("message"), sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
+                                 "timestamp_nudge": {"old": old_timestamp, "new": nudged["timestamp"],
+                                                     "cli_pick_before": cli_pick}})
+            logger.info("[jsonl_replay] resume tie session=%s cli_pick=%s target=%s timestamp %s -> %s",
+                        session_id, cli_pick, terminal_uuid, old_timestamp, nudged["timestamp"])
         prefix_sha = hashlib.sha256(original).hexdigest()
         loaded_sources = {"jsonl_replay": LOADED_SOURCE_SHA256}
         for name in ("jsonl_health", "jsonl_fork"):
