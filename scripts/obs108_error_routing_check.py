@@ -48,14 +48,16 @@ async def main() -> int:
         "child topic where Daniel wrote is": is_uf(state(child, human=True)),
     }
     os.environ.pop("OBS_RUNNER_ERROR_OWNER", None)
+    other = tg.TelegramRoute(chat_id=-100, thread_id=3)
     bot._report_runner_error_to_owner(state(trunk), "HookValidationError: boom")
     bot._report_runner_error_to_owner(state(trunk), "HookValidationError: boom again")
+    bot._report_runner_error_to_owner(state(other), "HookValidationError: boom elsewhere")
     await asyncio.sleep(0.05)
     rows = [json.loads(line) for line in tg._RUNNER_ERROR_LOG.read_text().splitlines()]
-    checks["both errors logged"] = len(rows) == 2 and rows[1]["error"].endswith("again")
-    checks["owner told once"] = len(sent) == 1
-    checks["owner is the Registry root, cold wake allowed"] = bool(sent) and sent[0][2]["team_name"] == \
-        "2026-10-11-21-12-work-registry" and sent[0][2]["allow_cold_wake"] is True
+    checks["all errors logged"] = len(rows) == 3 and rows[2]["error"].endswith("elsewhere")
+    checks["owner told once across routes"] = len(sent) == 1
+    checks["owner is the Registry root, never a cold wake"] = bool(sent) and sent[0][2]["team_name"] == \
+        "2026-10-11-21-12-work-registry" and sent[0][2]["allow_cold_wake"] is False
     checks["raw error in owner message"] = bool(sent) and "HookValidationError: boom" in sent[0][2]["content"]
     checks["plain notice text"] = tg._USER_FACING_ERROR_NOTICE == \
         "A system error interrupted this reply; agents are fixing it."

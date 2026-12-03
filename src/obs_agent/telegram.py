@@ -11483,8 +11483,10 @@ class TelegramBot:
 
         Every error is appended to the runner-error log. The owner (default: the
         Work Registry root; ``OBS_RUNNER_ERROR_OWNER=team:agent`` overrides) gets
-        at most one message per route per 30 minutes, so a failure burst cannot
-        flood it. Delivery runs in the background and never fails the turn.
+        at most one message per 30 minutes across all routes, never as a cold
+        wake: a large cold owner is not re-read for an error notice (cold-context
+        rule, CLAUDE.md). A refused cold delivery leaves the error in the log.
+        Delivery runs in the background and never fails the turn.
         """
         now = time.time()
         record = {"at": now, "route": f"{state.route.chat_id}:{state.route.thread_id}",
@@ -11495,12 +11497,11 @@ class TelegramBot:
                 handle.write(json.dumps(record) + "\n")
         except OSError:
             logger.warning("[runner_error] could not append to %s", _RUNNER_ERROR_LOG, exc_info=True)
-        reported = self.__dict__.setdefault("_runner_error_reported_at", {})
-        last = reported.get(state.route)
+        last = self.__dict__.get("_runner_error_reported_at")
         if last is not None and now - last < _RUNNER_ERROR_REPORT_INTERVAL_SECONDS:
-            logger.warning("[runner_error] owner already told within 30 min route=%s", state.route)
+            logger.warning("[runner_error] owner already told within 30 min; logged only route=%s", state.route)
             return
-        reported[state.route] = now
+        self.__dict__["_runner_error_reported_at"] = now
         owner = (os.environ.get("OBS_RUNNER_ERROR_OWNER") or _RUNNER_ERROR_OWNER_DEFAULT).strip()
         team, _, agent = owner.partition(":")
         if not team or not agent:
@@ -11511,7 +11512,7 @@ class TelegramBot:
             f"route={record['route']} session={state.session_id} "
             f"time={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))}\n"
             f"error: {error_detail}\n"
-            f"Further errors on this route in the next 30 min go only to {_RUNNER_ERROR_LOG}. "
+            f"Further errors on any route in the next 30 min go only to {_RUNNER_ERROR_LOG}. "
             "Triage per Agent Operations procedures/task/breakage.md."
         )
 
@@ -11519,10 +11520,11 @@ class TelegramBot:
             try:
                 result = await self._control_dispatch("message", "obs-runner-errors", {
                     "team_name": team, "recipient": agent, "content": content,
-                    "summary": "OBS runner error on a user-facing route", "allow_cold_wake": True,
+                    "summary": "OBS runner error on a user-facing route", "allow_cold_wake": False,
                 })
                 if not result.get("ok", True) or result.get("error"):
-                    logger.error("[runner_error] owner delivery failed owner=%s result=%s", owner, result)
+                    logger.error("[runner_error] owner not told (cold or unreachable); error kept in %s "
+                                 "owner=%s result=%s", _RUNNER_ERROR_LOG, owner, result)
             except Exception:
                 logger.exception("[runner_error] owner delivery raised owner=%s", owner)
 
