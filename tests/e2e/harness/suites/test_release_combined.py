@@ -330,26 +330,41 @@ async def _stop_unfinished(lane, launched, timeout=30):
     return errors + [type(result).__name__ for result in results if isinstance(result, Exception)]
 
 
-async def _settle_parent_wake(lane, parent_end, after, *, start_timeout=90, end_timeout=180):
-    """Let the parent's wake for a finished child run to its turn_end before the lane's OBS restarts.
+async def _settle_parent_wake(lane, parent_end, after, *, required, start_timeout=90, quiet=45, end_timeout=180):
+    """Let the parent's wakes for finished children run to their turn_end before OBS restarts or the
+    lane is measured or torn down.
 
-    A child that goes idle wakes its parent (trigger ``none``, "queued updates arrived while idle").
-    In run 20261203T180649Z-c6c22c the valve parent woke 15.2 s after valve A's turn_end, waited for
-    the single cap slot behind valve B's still-live CLI, and was cut 2.6 s later by _lane_obs_env's
-    supervisor restart: a session_build with no CLI and no turn_end, which the identity gate rightly
-    reports. In the same run the first valve iteration's restart came before any wake started (no
-    parent turn_start in that iteration at all). So: wait for the wake to start (bounded), then for
-    its own turn_end, and require that turn to succeed. Returns that turn_end, or None when no wake
-    started within ``start_timeout`` (then there is no build for the restart to cut).
+    A child whose launched turn ends wakes its parent (trigger ``none``, "queued updates arrived while
+    idle"). Run 20261203T180649Z-c6c22c, every case where time allowed it:
+    - valve iteration 2: the wake came 15.2 s after valve A's turn_end, waited for the cap-1 slot and
+      was cut 2.6 s later by _lane_obs_env's restart, a session_build with no CLI or turn_end;
+    - OOM priming: 4.9 s after the child's turn_end;
+    - valve iteration 1 and the direct-human case: the restart came 0.5 s after the child's turn_end,
+      before any wake could start, so those runs show nothing either way.
+    The OOM child's later, message-triggered turn (18:27:05-14) was followed by no parent wake in the
+    24 s before the test ended, so a wake is evidenced only for a launched child's turn ending.
+
+    ``required=True`` (a launched child's turn just ended): no wake within ``start_timeout`` fails as
+    a lost notification rather than passing. ``required=False`` (later child turns): absence is
+    allowed, but a wake that does start is still settled and must succeed. After each wake's
+    turn_end, a further wake starting within ``quiet`` seconds (several children's notices can
+    arrive one after another) is settled too. Returns the last wake's turn_end, or None.
     """
     agent = parent_end["agent_name"]
     try:
         wake = await lane.wait("turn_start", agent=agent, match={"trigger": "none"}, after=after, timeout=start_timeout)
     except WaitTimeout:
+        if required:
+            raise AssertionError({"parent_not_woken": agent, "after_child_turn_end": after.get("ts"),
+                                  "waited_s": start_timeout}) from None
         return None
-    end = await lane.wait("turn_end", agent=agent, after=wake, timeout=end_timeout)
-    assert end.get("failed") is False, {"parent_wake_failed": end}
-    return end
+    while True:
+        end = await lane.wait("turn_end", agent=agent, after=wake, timeout=end_timeout)
+        assert end.get("failed") is False, {"parent_wake_failed": end}
+        try:
+            wake = await lane.wait("turn_start", agent=agent, after=end, timeout=quiet)
+        except WaitTimeout:
+            return end
 
 
 _RELEASE_ONE = ("import os,sys\ntry:\n f=os.open(sys.argv[1],os.O_WRONLY|os.O_NONBLOCK); os.write(f,b'x'); os.close(f)\n"
@@ -359,7 +374,7 @@ _RELEASE_ONE = ("import os,sys\ntry:\n f=os.open(sys.argv[1],os.O_WRONLY|os.O_NO
 async def test_twenty_active_agents_queue_and_idle_cleanup(lane):
     assert lane.profile.name == "release-smoke" and lane.profile.lane_env.get("OBS_CLAUDE_LIVE_PROCESS_CAP") == "20"
     assert lane.manifest["requested_lanes"] == 1 and lane.manifest["flags"]["lane_memory_mib"] == 12288
-    test_started = time.time()
+    preexisting = await _live_cli_identities(lane)
     nonce = uuid.uuid4().hex[:8].upper()
     name = "release-cap-" + nonce
     local = lane.lane_dir / "state" / name
@@ -373,6 +388,7 @@ async def test_twenty_active_agents_queue_and_idle_cleanup(lane):
     guard = await lane._ctl.call("POST", "/exec", {"argv": [PYTHON, "-c", _CAP_MONITOR, inside], "background": True})
     assert guard.get("pid"), guard
     samples, holders, launched = [], [], []
+    parent = None
     waiter_topic = None
     waiter = None
     completed = False
@@ -400,7 +416,7 @@ async def test_twenty_active_agents_queue_and_idle_cleanup(lane):
     try:
         parent = await _parent(lane, "release cap parent", nonce)
         # Baseline with no CLI alive, so per-holder growth is not understated by the parent's CLI.
-        await _no_live_cli(lane, "a CLI was still live at the cap ramp baseline", since=test_started)
+        await _no_live_cli(lane, "a CLI was still live at the cap ramp baseline", preexisting=preexisting)
         baseline = await memory_sample(0)
         for upper in (5, 10, 20):
             for i in range(len(holders), upper):
@@ -455,9 +471,16 @@ async def test_twenty_active_agents_queue_and_idle_cleanup(lane):
         assert any(f"CAP-WAITER-{nonce}" in (m.get("text") or "") for m in replies), replies
         all_released = await lane.exec(PYTHON, "-c", release_all, inside)
         assert all_released["rc"] == 0, all_released
+        holder_ends = []
         for start in holders:
             end = await lane.wait("turn_end", agent=start["agent_name"], after=start, timeout=180)
             assert not end.get("failed"), end
+            holder_ends.append(end)
+        # Each holder's launched turn ending wakes the parent; settle those wakes before the idle
+        # check and before the next case's _lane_obs_env restart can cut one. Holder 0 was released
+        # alone, earlier, so the batch starts at the first of holders 1-19 to end; notices arriving
+        # while a wake runs can join it, hence no per-holder wake count, but some wake must follow.
+        await _settle_parent_wake(lane, parent, min(holder_ends[1:], key=lambda e: e["_index"]), required=True)
         deadline = asyncio.get_running_loop().time() + 30
         while True:  # obs-e2e-lint: allow (kernel process exits have no tap event)
             survivors = [p for p in await lane.procs() if (p["pid"], p["start"]) in identities and p["state"] not in {"Z", "X"}]
@@ -475,6 +498,9 @@ async def test_twenty_active_agents_queue_and_idle_cleanup(lane):
         stop_errors = []
         if not completed:
             stop_errors = await _stop_unfinished(lane, launched)
+            if parent is not None:
+                with contextlib.suppress(AssertionError):  # the body's own failure is the one reported
+                    await _settle_parent_wake(lane, parent, parent, required=False)
             if waiter is not None:
                 try:
                     await lane.wait("turn_end", match={"trigger_message_id": waiter.message_id}, timeout=30)
@@ -600,7 +626,7 @@ async def test_overflow_valve_open_and_shut_in_one_lane(lane):
                 assert any(f"B-{nonce}" in (m.get("text") or "") for m in replies), replies
                 # A's completion wakes the parent; under cap 1 that wake waits for B's CLI to idle out.
                 # Leaving _lane_obs_env restarts OBS, so let the wake finish first.
-                await _settle_parent_wake(lane, parent, end_a)
+                await _settle_parent_wake(lane, parent, end_a, required=True)
                 settled = True
             finally:
                 if tail is not None:
@@ -609,7 +635,7 @@ async def test_overflow_valve_open_and_shut_in_one_lane(lane):
                 await _stop_unfinished(lane, launched)
                 if parent is not None and not settled:
                     with contextlib.suppress(AssertionError):  # the body's own failure is the one reported
-                        await _settle_parent_wake(lane, parent, end_a or parent)
+                        await _settle_parent_wake(lane, parent, end_a or parent, required=False)
 
 
 async def test_direct_human_message_bypasses_full_active_cap(lane):
@@ -648,14 +674,14 @@ async def test_direct_human_message_bypasses_full_active_cap(lane):
             end_a = await lane.wait("turn_end", agent=start_a["agent_name"], after=start_a, timeout=120)
             assert not end_a.get("failed"), end_a
             # Same as the valve case: the holder's completion wakes the parent before OBS is restarted.
-            await _settle_parent_wake(lane, parent, end_a)
+            await _settle_parent_wake(lane, parent, end_a, required=True)
             settled = True
         finally:
             await lane.exec(PYTHON, "-c", _RELEASE_ONE, inside + "-0.fifo")
             await _stop_unfinished(lane, launched)
             if parent is not None and not settled:
                 with contextlib.suppress(AssertionError):  # the body's own failure is the one reported
-                    await _settle_parent_wake(lane, parent, end_a or parent)
+                    await _settle_parent_wake(lane, parent, end_a or parent, required=False)
 
 
 async def test_restart_mid_turn_resumes(lane):
@@ -814,15 +840,23 @@ def limit():
 # it oom_score_adj 300; this holder inherits the same adj and is not changed).
 #
 # Bounds, all inside the lane's own memory cgroup:
-# - nothing is allocated unless memory.max is a number, differs from the original the trigger read
-#   (the helper really lowered it) and is at most 2 GiB;
+# - nothing is allocated once the test's cleanup has written .trigger-stop (a late release must not
+#   start pressure after the case gave up), checked before the first block and before every block;
+# - nothing is allocated unless memory.max is a number strictly below the original the trigger read
+#   (the helper really lowered it). There is no fixed ceiling: the lowered limit is memory.current +
+#   16 MiB, so it grows with the lane's reclaimable cache (a 2 GiB cap would refuse a cache-heavy
+#   lane); the lane's original limit, host-approved, stays the outer bound;
 # - at most the lowered limit is written in total (the cgroup cannot hold more anyway);
 # - stops at the first rise of the lane's oom_kill counter, at a write error, or as soon as
 #   memory.max changes again (the helper restored it); the memfd is freed when this process exits.
 import json
+stop = root + '.trigger-stop'
 original = json.load(open(root + '.trigger-armed'))['original_limit']
 lowered = limit()
-if lowered == 'max' or lowered == original or int(lowered) > 2 * 1024**3:
+if os.path.exists(stop):
+    print('OOM fixture refused: cleanup already stopped the trigger')
+    raise SystemExit(3)
+if not (lowered.isdigit() and original.isdigit() and int(lowered) < int(original)):
     print(f'OOM fixture refused: memory.max={lowered} original={original}')
     raise SystemExit(3)
 budget = int(lowered)
@@ -832,7 +866,7 @@ block = b'\0' * (1024 * 1024)
 chunk = b'0123456789abcdef' * 4095 + b'012345678901234\n'
 written = 0
 while written < budget:
-    if oom_kills() != kills or limit() != lowered:
+    if oom_kills() != kills or limit() != lowered or os.path.exists(stop):
         break
     try:
         written += os.write(pressure, block)
@@ -871,13 +905,30 @@ os.replace(root + '.trigger.json.tmp', root + '.trigger.json')
 '''
 
 
-def _live_cli_owners(lane, alive, since):
-    """Name each live CLI from the lane's spawn records, and separate those left by earlier tests.
+def _is_live_cli(process):
+    return bool(process.get("args")) and process["args"][0].endswith("/claude") and process["state"] not in {"Z", "X"}
+
+
+async def _live_cli_identities(lane):
+    """(pid, start ticks) of every live Claude CLI in the lane now; take it when a test starts."""
+    return {(p["pid"], p["start"]) for p in await lane.procs() if _is_live_cli(p)}
+
+
+def _live_cli_owners(lane, alive, preexisting):
+    """Describe each live CLI from independent evidence, without guessing whose test it belongs to.
 
     In run 20261203T180649Z-c6c22c the cap ramp's baseline failed as "parent CLI did not close", but
-    the parent's CLI had been idle-killed 28 s before the deadline; the one live CLI was spawned by the
-    previous test's deleted-topic child (an orphaned turn OBS no longer tracked). Spawn records are
-    matched by (pid, start ticks), so a reused pid is not misattributed.
+    the parent's CLI had been idle-killed 28 s before the deadline; the live CLI belonged (by its
+    environment) to the previous test's deleted-topic child, an orphaned turn OBS no longer tracked.
+
+    Fields, per (pid, start ticks), so a reused pid is never confused with another process:
+    - ``alive_at_test_start``: the process was in the test-start snapshot (``preexisting``). This is
+      the only "earlier test" evidence used; a CLI an earlier test's leak starts later (an orphaned
+      turn reconnecting) is not in it and is reported as started during this test.
+    - ``env_team`` / ``env_agent_name`` / ``env_resume``: the identity OBS put in the CLI's environment,
+      as the lane's process observer read it (lanectl _observe_cli_processes). It names the agent the
+      CLI runs for, not the test that caused it.
+    - ``first_observed_at``: when that observer first saw the process (it polls), not the spawn time.
     """
     path = lane.lane_dir / "cli-processes.jsonl"
     records = {}
@@ -885,35 +936,36 @@ def _live_cli_owners(lane, alive, since):
         for line in path.read_text().splitlines():
             if line.strip():
                 record = json.loads(line)
-                records[(record.get("pid"), record.get("start"))] = record
+                records.setdefault((record.get("pid"), record.get("start")), record)
     owners = []
     for process in alive:
-        record = records.get((process.get("pid"), process.get("start"))) or {}
-        spawned = record.get("ts")
-        owners.append({"pid": process.get("pid"), "agent_name": record.get("agent_name"), "team": record.get("team"),
-                       "resume": record.get("resume"), "spawned_at": spawned,
-                       "origin": ("unrecorded spawn" if spawned is None
-                                  else "earlier test" if since is not None and float(spawned) < since
-                                  else "this test")})
+        key = (process.get("pid"), process.get("start"))
+        record = records.get(key)
+        owners.append({"pid": key[0], "start_ticks": key[1],
+                       "alive_at_test_start": None if preexisting is None else key in preexisting,
+                       "observer_record": record is not None,
+                       "env_team": (record or {}).get("team"), "env_agent_name": (record or {}).get("agent_name"),
+                       "env_resume": (record or {}).get("resume"), "first_observed_at": (record or {}).get("ts")})
     return owners
 
 
-async def _no_live_cli(lane, reason, since=None):
-    """Wait up to 30 s for no live Claude CLI in the lane; on failure, say whose CLIs they are.
+async def _no_live_cli(lane, reason, preexisting=None):
+    """Wait up to 30 s for no live Claude CLI in the lane; on failure, describe every live one.
 
-    ``since`` is this test's start (epoch seconds): a CLI spawned before it is reported as left over
-    from an earlier test rather than as this test's failure to close its own.
+    Any live CLI still fails the check: a CLI left by an earlier test is a leak too and is never
+    excused. ``preexisting`` is the test-start snapshot from _live_cli_identities; when every live
+    CLI was already alive then, the failure says so instead of blaming this test.
     """
     deadline = asyncio.get_running_loop().time() + 30
     while True:  # obs-e2e-lint: allow (idle CLI exit is observed via /proc)
-        alive = [p for p in await lane.procs() if p.get("args") and p["args"][0].endswith("/claude") and p["state"] not in {"Z", "X"}]
+        alive = [p for p in await lane.procs() if _is_live_cli(p)]
         if not alive:
             return
         if asyncio.get_running_loop().time() >= deadline:
-            owners = _live_cli_owners(lane, alive, since)
-            leftovers = [o for o in owners if o["origin"] == "earlier test"]
-            headline = ("CLI left running by an earlier test (lane contamination), not this test's: " + reason
-                        if leftovers and len(leftovers) == len(owners) else reason)
+            owners = _live_cli_owners(lane, alive, preexisting)
+            headline = reason
+            if preexisting is not None and all(o["alive_at_test_start"] for o in owners):
+                headline = "every live CLI was already alive when this test started (left by earlier work): " + reason
             raise AssertionError({"reason": headline, "live_clis": owners})
         await asyncio.sleep(1)  # obs-e2e-lint: allow (bounded process-identity poll)
 
@@ -937,7 +989,7 @@ async def _real_cli_oom(lane, state):
     """
     assert lane.manifest.get("oom_broker", {}).get("enabled"), "real CLI OOM broker is not provisioned"
     assert lane.manifest["requested_lanes"] == 1, "CLI OOM case requires one isolated lane"
-    test_started = time.time()
+    preexisting = await _live_cli_identities(lane)
     nonce = uuid.uuid4().hex[:8].upper()
     name = "release-oom-" + nonce
     local = lane.lane_dir / "state" / name
@@ -946,8 +998,9 @@ async def _real_cli_oom(lane, state):
     fifo = await lane.exec(PYTHON, "-c", "import os,sys; os.mkfifo(sys.argv[1],0o600)", inside + ".fifo")
     assert fifo["rc"] == 0, fifo
     state["inside"] = inside
-    await _no_live_cli(lane, "unrelated CLI still active in OOM lane", since=test_started)
+    await _no_live_cli(lane, "unrelated CLI still active in OOM lane", preexisting=preexisting)
     parent = await _parent(lane, "release CLI OOM parent", nonce)
+    state["parent"] = parent
     state["launched"] = []
     child_start = await _launch_executor(lane, parent, f"Release CLI OOM {nonce}",
                                          _fixture_prompt(f"Reply exactly CHILD-READY-{nonce}; do not call any tools."),
@@ -957,9 +1010,9 @@ async def _real_cli_oom(lane, state):
     agent, session, topic = child_start["agent_name"], primed["session_id"], int(child_start["topic_id"])
     # The child going idle wakes the parent (run 20261203T180649Z-c6c22c: 4.9 s later); let that wake
     # finish now, or its CLI can start during the held turn and break the single-target check below.
-    await _settle_parent_wake(lane, parent, primed)
+    await _settle_parent_wake(lane, parent, primed, required=True)
     # Let kill-on-idle close the parent's and the child's CLIs, so only the target is eligible.
-    await _no_live_cli(lane, "priming CLIs did not become idle", since=test_started)
+    await _no_live_cli(lane, "priming CLIs did not become idle", preexisting=preexisting)
     mark = lane.events.mark()
     sent = await lane.send(topic, _hold_prompt(f"python3 {inside}.py {inside}", f"DONE-{nonce}"))
     start = await lane.wait("turn_start", match={"trigger_message_id": sent.message_id}, after=mark)
@@ -1054,6 +1107,9 @@ async def _real_cli_oom(lane, state):
         assert (end.get("failed") and visible_error) or recovery, "target route neither visibly reported failure nor recovered after the kill"
         after_turn = await lane.turn(topic, f"Reply exactly RECOVERED-{nonce}; use no tools.", timeout=180)
         assert not after_turn.end.get("failed") and f"RECOVERED-{nonce}" in after_turn.text, after_turn.messages
+        # A wake after the child's later, message-triggered turns is not evidenced (none followed the
+        # held turn in run 20261203T180649Z-c6c22c), so it is not required; one that starts is settled.
+        await _settle_parent_wake(lane, parent, after_turn.end, required=False)
     finally:
         tail.close()
 
@@ -1071,3 +1127,6 @@ async def test_real_cli_oom_is_reported_and_route_recovers(lane):
             await lane.exec(PYTHON, "-c", _RELEASE_ONE, inside + ".fifo")
         if not complete and state.get("launched"):
             await _stop_unfinished(lane, state["launched"])
+        if not complete and state.get("parent") is not None:
+            with contextlib.suppress(AssertionError):  # the body's own failure is the one reported
+                await _settle_parent_wake(lane, state["parent"], state["parent"], required=False)
