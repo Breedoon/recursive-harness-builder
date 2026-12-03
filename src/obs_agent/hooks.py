@@ -24,6 +24,7 @@ import importlib.util
 import inspect
 import logging
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Awaitable
@@ -771,10 +772,22 @@ def _trusted_hook_source(file_path: str, vault_path: Path, function_name: str) -
             raise HookValidationError("path/function pair is not a trusted hook capability")
 
         def git(*args: str) -> bytes:
-            return subprocess.run(
-                ["git", "--no-optional-locks", "--literal-pathspecs", "-C", str(root), *args],
-                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
-            ).stdout
+            # obs-108: a fork refused for lack of process slots (EAGAIN, e.g. the
+            # shared per-user process limit filled by browser containers on
+            # 2026-12-03 11:21-11:25Z) says nothing about the hook. Retry briefly
+            # instead of rejecting a trusted hook and failing the whole turn.
+            for delay in (0.1, 0.25, 0.5, 1.0, None):
+                try:
+                    return subprocess.run(
+                        ["git", "--no-optional-locks", "--literal-pathspecs", "-C", str(root), *args],
+                        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+                    ).stdout
+                except BlockingIOError:
+                    if delay is None:
+                        raise
+                    _log.warning("hook verification could not start git (EAGAIN); retrying in %.2fs", delay)
+                    time.sleep(delay)
+            raise AssertionError("unreachable")
 
         if Path(git("rev-parse", "--show-toplevel").decode().strip()).resolve() != root:
             raise HookValidationError("configured vault must be the Git repository root")
@@ -789,7 +802,12 @@ def _trusted_hook_source(file_path: str, vault_path: Path, function_name: str) -
             raise HookValidationError("hook has uncommitted modifications; commit reviewed hook code first")
         return path, source
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        reason = str(exc) if isinstance(exc, HookValidationError) else "hook path or Git verification failed"
+        if isinstance(exc, HookValidationError):
+            reason = str(exc)
+        elif isinstance(exc, BlockingIOError):
+            reason = f"could not start git to verify the hook (system process limit reached: {exc})"
+        else:
+            reason = "hook path or Git verification failed"
         _log.warning("Rejected user hook path=%r reason=%s", file_path, reason)
         raise HookValidationError(f"Rejected user hook {file_path!r}: {reason}") from exc
 
