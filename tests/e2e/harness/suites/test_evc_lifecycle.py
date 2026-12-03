@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from tests.e2e.harness.events import EventLog, FileTail
+from tests.e2e.harness.restart_identity import after_restart, before_restart
 from tests.e2e.harness.suites.test_isolation import (
     test_i_lane_sees_only_its_own_processes,
     test_ii_host_pid_is_unreachable,
@@ -73,7 +74,7 @@ async def _shape(lane, shape, nonce, root, signals, proof):
         child_prompt = "Role: executor. Isolated E2E lifecycle fixture only; no exploration, registration or helpers. " + (
             f"Reply exactly CHILD-READY-{nonce}; do not call any tools." if proof.get("prime_child_before_shape") else prompt)
         if is_alt:
-            payload = {"display_name": f"EV-C fixture {nonce}", "fork": False, "model": "sol", "effort": "low",
+            payload = {"display_name": f"EV-C fixture {nonce}", "fork": False, "model": proof.get("child_model", "sol"), "effort": "low",
                        "hooks": json.dumps(hooks), "env": json.dumps({"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "0"}),
                        "inherit_schedules": "false", "prompt": child_prompt}
             launch = await lane.send(topic, "Call the `mcp__obs-agent__AgentTask` tool exactly once with these exact arguments, "
@@ -222,7 +223,11 @@ async def _after_cleanup_observation_epoch(proof, cleanup):
     proof["post_cleanup_observation_started_epoch"] = time.time()
 
 
-async def _run(lane, config, shape, path):
+class RestartToolSurvived(AssertionError):
+    pass
+
+
+async def _run(lane, config, shape, path, *, child_model="sol", record_restart=False):
     if path not in {"P1a", "P1c", "P2", "P7"}:
         raise NotImplementedError(f"No native trigger implemented for {path}; never count fall-through as RAN-PASS")
     if shape not in {"S1", "S2", "S3", "S4", "S5h", "S5m"}:
@@ -247,7 +252,7 @@ async def _run(lane, config, shape, path):
                          "P7": "24cf5ca:src/obs_agent/telegram.py:14024-14033"}.get(path,
                          "24cf5ca:src/obs_agent/telegram.py:5995-6011"),
              "added_hook": shape in {"S4", "S5h"}, "mcp_lane_copy_mechanism": shape == "S5m",
-             "require_child": path in {"P1c", "P1d", "P5"}}
+             "require_child": path in {"P1c", "P1d", "P5"}, "child_model": child_model}
     target = _proof_path(lane, case)
     try:
         proof["configuration_before_turn"] = await _helper(lane, "setup", root, shape)
@@ -304,8 +309,16 @@ async def _run(lane, config, shape, path):
         elif path == "P7":
             log_path = lane.lane_dir / "logs/telegram-prod.log"
             offset = log_path.stat().st_size
+            witness = None
+            if record_restart:
+                child = proof["fixture_child"]
+                call = proof["background_bash_call"]
+                witness = await before_restart(lane, team=child["team_name"], agent=child["agent_name"],
+                                               session_id=call["source_session"], tool_use_id=call["tool_use_id"])
             proof["restart_requested_epoch"] = time.time()
             proof["next_daemon_ready"] = await lane.restart_obs("maintenance")
+            if witness is not None:
+                await after_restart(lane, witness, proof["next_daemon_ready"])
             future = asyncio.get_running_loop().create_future()
             def line(text, seen):
                 if "[orphan_reaper]" in text and ("no orphaned" in text or "terminated orphaned" in text):
@@ -324,7 +337,10 @@ async def _run(lane, config, shape, path):
             checks = [p for p in after["identity_checks"] if p["pid"] in prior]
             assert len(checks) == len(prior) and all(p["outcome"] != "UNAVAILABLE" for p in checks), checks
             alive = [p for p in checks if p["outcome"] == "SAME_IDENTITY" and p["state"] not in {"Z", "X"}]
-            assert not alive, alive
+            other_survivors = [row for row in alive if row["pid"] != observed.get("pid")]
+            assert not other_survivors, other_survivors
+            if alive:
+                raise RestartToolSurvived(alive)
         proof["raw_status"] = "RAN-PASS"
     except Exception as exc:
         proof.update(raw_status="RAN-FAIL", error=type(exc).__name__ + ": " + str(exc)[-2000:])

@@ -143,7 +143,8 @@ def _mounts(code_dir: Path, run_dir: Path, cli_path: Path | None, extra_ro: tupl
     return mounts
 
 
-def _runner_env(secret_env: dict[str, str], userbot_id: int, run_id: str, *, prod_send: bool = False) -> dict[str, str]:
+def _runner_env(secret_env: dict[str, str], userbot_id: int, run_id: str, *, prod_send: bool = False,
+                oom_nonce: str | None = None) -> dict[str, str]:
     from .secrets import resolve
     env = _common_env()
     for name in ("OBS_TEST_TELEGRAM_SESSION", "OBS_TEST_TELEGRAM_API_ID", "OBS_TEST_TELEGRAM_API_HASH"):
@@ -153,6 +154,8 @@ def _runner_env(secret_env: dict[str, str], userbot_id: int, run_id: str, *, pro
         env["OBS_E2E_PROD_SEND_TOKEN"] = resolve(load_profile("prod-send").bot_token_ref, secret_env)
     env.update(OBS_E2E_RUN_ID=run_id, OBS_E2E_USERBOT_ID=str(userbot_id),
                OBS_E2E_REGISTRY_DIR=str(_registry_dir()), OBS_E2E_LOCK_DIR=str(E2E_ROOT / "locks"))
+    if oom_nonce is not None:
+        env["OBS_E2E_OOM_NONCE"] = oom_nonce
     return env
 
 
@@ -169,6 +172,11 @@ def _start_container(docker, run_dir: Path, name: str, image: str, **kwargs) -> 
     """Start one container, then save its actual Docker mounts for isolation probe (vii)(a)."""
     docker.run_container(name, image, **kwargs)
     docker.record_mounts(name, kwargs["role"], run_dir / "isolation" / f"mounts-{name}.json")
+    if kwargs["role"] == "lane" and not docker._dry_run():
+        expected = kwargs["lane_memory_mib"] * 1024 * 1024
+        host_config = docker.inspect(name).get("HostConfig", {})
+        if host_config.get("Memory") != expected or host_config.get("MemorySwap") != expected:
+            raise HarnessError(f"lane {name} has an unexpected memory or swap limit")
 
 
 def _stream_runner(docker, name: str, run_dir: Path) -> int:
@@ -204,12 +212,14 @@ def _stream_runner(docker, name: str, run_dir: Path) -> int:
 
 
 def _run_once(args) -> int:
-    from . import credcheck, creds, docker, profiles, provision
+    from . import credcheck, creds, docker, oom_broker, profiles, provision
     from .results import compute_timing, write_summary
     from .secrets import bot_id_of, fingerprint, production_bot_tokens, read_env_file, resolve
     from .userbot import UserbotLock, UserbotLockTimeout
     import httpx
 
+    if not 1024 <= args.lane_memory_mib <= 12288:
+        raise HarnessError("lane memory must be between 1024 and 12288 MiB")
     run_id = args.run_id or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + random_secrets.token_hex(3)
     if not RUN_ID.fullmatch(run_id):
         raise HarnessError("run id must be YYYYmmddTHHMMSSZ- followed by six lowercase hexadecimal digits")
@@ -229,6 +239,8 @@ def _run_once(args) -> int:
     resync, sentinel, result = None, None, 2
     launch_lock = None
     isolation, isolation_before = None, None
+    suite_names = {part.strip() for part in args.suite.split(",")}
+    broker_state = oom_broker.state(run_id) if suite_names.intersection({"release-combined", "all"}) else None
     previous_handlers = {}
 
     def interrupted(signum, frame):
@@ -348,12 +360,20 @@ def _run_once(args) -> int:
             provision.write_lane_json(lane_dir, row)
             manifest["lanes"].append({**row, "bot_token_fingerprint": fingerprint(token), "credentials": credentials})
             homes.append(lane_dir / "home")
+        oom_nonce = None
+        if broker_state is not None:
+            oom_nonce = oom_broker.start(docker, broker_state, run_dir, private,
+                                         [row["lane"] for row in manifest["lanes"]])
+            manifest["oom_broker"] = {"enabled": True, "broker_sha256": oom_broker.BROKER_SHA256,
+                                      "helper_sha256": oom_broker.HELPER_SHA256}
         resync = creds.ResyncThread(homes, interval=600)
         resync.start()
         provision.write_env_file(private / "runner.env", _runner_env(secret_env, userbot_id, run_id,
-                                                                   prod_send=getattr(args, "prod_send", False)))
+                                                                   prod_send=getattr(args, "prod_send", False),
+                                                                   oom_nonce=oom_nonce))
         provision.write_env_file(private / "relay.env", _common_env())
         manifest["flags"] = {"cgroup_parent": "obs-e2e.slice", "memory": "14g", "memory_swap": "14g",
+                             "lane_memory_mib": args.lane_memory_mib,
                              "cpus": 8, "pids_limit": 8192, "user": "1000:1000", "init": True}
         if {"isolation", "all"}.intersection(part.strip() for part in args.suite.split(",")):
             from . import isolation
@@ -376,6 +396,7 @@ def _run_once(args) -> int:
                       docker.Mount(lane_dir / "home", "/home/agent"),
                       docker.Mount(lane_dir / "vault", "/workspace/runtime/git/obs-vault-active")]
             _start_container(docker, run_dir, row["container"], image, role="lane", run_id=run_id, lane=row["lane"],
+                                 lane_memory_mib=args.lane_memory_mib,
                                  env_file=private / f"{row['lane']}.env", mounts=mounts, workdir=str(HARNESS_ROOT),
                                  command=[PYTHON, "-m", "tests.e2e.harness.lanectl", "serve", "--lane-dir", str(lane_dir)])
         runner_name = f"obs-e2e-{run_id}-runner"
@@ -386,6 +407,12 @@ def _run_once(args) -> int:
                          docker.Mount(E2E_ROOT / "locks", str(E2E_ROOT / "locks")),
                          docker.Mount(HARNESS_ROOT, str(HARNESS_ROOT), ro=True),
                          docker.Mount(Path("/workspace/obs/.venv"), "/workspace/obs/.venv", ro=True)]
+        if broker_state is not None:
+            broker_root = broker_state["root"] + "/oom"
+            runner_mounts.extend([
+                docker.HostBrokerMount(broker_root + "/request", str(run_dir / "oom/request"), False),
+                docker.HostBrokerMount(broker_root + "/receipt", str(run_dir / "oom/receipt"), True),
+            ])
         _start_container(docker, run_dir, runner_name, image, role="runner", run_id=run_id,
                              env_file=private / "runner.env", mounts=runner_mounts, add_host_gateway=False,
                              workdir=str(HARNESS_ROOT),
@@ -412,7 +439,14 @@ def _run_once(args) -> int:
         for sig in previous_handlers:
             signal.signal(sig, signal.SIG_IGN)
         teardown_errors = []
-        if not args.keep_lanes:
+        broker_cleanup_failed = False
+        if broker_state is not None:
+            try:
+                oom_broker.stop(docker, broker_state, run_dir)
+            except Exception as exc:
+                broker_cleanup_failed = True
+                teardown_errors.append(f"run-scoped OOM broker: {exc.__class__.__name__}")
+        if not args.keep_lanes or broker_cleanup_failed:
             try:
                 docker.rm_run(run_id)
             except Exception as exc:

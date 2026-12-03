@@ -7,6 +7,7 @@ import uuid
 
 import pytest
 
+from tests.e2e.harness.restart_identity import after_restart, before_restart
 from tests.e2e.harness.suites.test_tap_fail_open import _messages, _until_changed
 
 pytestmark = [pytest.mark.suite("obs22-shapes"), pytest.mark.needs(all_lanes=False, credential=("dev", "sub"))]
@@ -87,15 +88,21 @@ async def test_maintenance_restart_mid_tool_recovers_by_fork(lane):
         while True:
             output = await lane.wait("jsonl_append", match={"session_id": session_id, "type": "assistant"}, after=cursor)
             blocks = (output["row"].get("message") or {}).get("content") or []
-            if any(isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Bash"
-                   and marker.name in str((b.get("input") or {}).get("command", "")) for b in blocks):
+            matching = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Bash"
+                        and marker.name in str((b.get("input") or {}).get("command", ""))]
+            if matching:
+                assert len(matching) == 1 and matching[0].get("id"), matching
+                tool_use_id = matching[0]["id"]
                 break
             cursor = output
     async def started():
         return marker.exists()
     await _until_changed(lane, started)
     mark = lane.events.mark()
+    witness = await before_restart(lane, team=primed.end["team"], agent=child["agent_name"],
+                                   session_id=session_id, tool_use_id=tool_use_id)
     restarted = await lane.restart_obs("maintenance")
+    await after_restart(lane, witness, restarted)
     assert restarted["ready"].get("obs") == "RUNNING", restarted
     try:
         resumed = await lane.wait("turn_end", agent=child["agent_name"], after=mark, timeout=180)

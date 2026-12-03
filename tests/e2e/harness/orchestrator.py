@@ -142,6 +142,8 @@ def _worker_env(run_dir: Path, **extra: str) -> dict[str, str]:
     env = {name: value for name, value in os.environ.items()
            if name != "OBS_E2E_PROD_SEND_TOKEN" and
            not name.startswith(("OBS_TEST_TELEGRAM_", "OBS_TELEGRAM_USERBOT_", "OBS_PROD_"))}
+    if extra.get("OBS_E2E_ROLE") != "worker":
+        env.pop("OBS_E2E_OOM_NONCE", None)
     env.update(PYTHONPATH=str(HARNESS_ROOT), OBS_E2E_RUN_DIR=str(run_dir),
                PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
     env.update(extra)

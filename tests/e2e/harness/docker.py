@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shlex
 import subprocess
 import tempfile
@@ -41,6 +42,13 @@ class Mount:
     src: Path
     dst: str
     ro: bool = False
+
+
+@dataclass(frozen=True)
+class HostBrokerMount:
+    src: str
+    dst: str
+    ro: bool
 
 
 def _dry_run() -> bool:
@@ -183,6 +191,23 @@ def _mount_argument(mount: Mount) -> str:
     return output.getvalue()
 
 
+def _broker_mount_argument(mount: HostBrokerMount, *, role: str, run_id: str) -> str:
+    if role != "runner" or not re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{6}", run_id):
+        raise ValueError("host broker mounts are only permitted in a named runner")
+    root = f"/run/obs-e2e-oom/{run_id}/oom"
+    target = f"{E2E_ROOT}/runs/{run_id}/oom"
+    allowed = {(f"{root}/request", f"{target}/request", False),
+               (f"{root}/receipt", f"{target}/receipt", True)}
+    if (mount.src, mount.dst, mount.ro) not in allowed:
+        raise ValueError("host broker mount is outside this run's request/receipt pair")
+    fields = ["type=bind", f"src={mount.src}", f"dst={mount.dst}"]
+    if mount.ro:
+        fields.append("readonly")
+    output = io.StringIO()
+    csv.writer(output, lineterminator="").writerow(fields)
+    return output.getvalue()
+
+
 def run_container(
     name: str,
     image: str,
@@ -191,11 +216,12 @@ def run_container(
     run_id: str,
     lane: str | None = None,
     env_file: Path,
-    mounts: list[Mount],
+    mounts: list[Mount | HostBrokerMount],
     network: str = "bridge",
     add_host_gateway: bool = True,
     command: list[str],
     workdir: str | None = None,
+    lane_memory_mib: int = 2048,
 ) -> str:
     if not command:
         raise ValueError("An explicit container command is required")
@@ -204,11 +230,17 @@ def run_container(
     # Validate all sources before any Docker operation, even host-path discovery.
     _validate_source(Path(env_file))
     for mount in mounts:
-        _validate_source(Path(mount.src), read_only=mount.ro)
+        if isinstance(mount, HostBrokerMount):
+            _broker_mount_argument(mount, role=role, run_id=run_id)
+        else:
+            _validate_source(Path(mount.src), read_only=mount.ro)
+    if not 1024 <= lane_memory_mib <= 12288:
+        raise ValueError("lane memory must be between 1024 and 12288 MiB")
+    memory = f"{lane_memory_mib}m" if role == "lane" else "14g"
     args = [
         "run", "--detach", "--name", name,
         "--init", "--user", "1000:1000", "--cgroup-parent", "obs-e2e.slice",
-        "--memory", "14g", "--memory-swap", "14g", "--cpus", "8", "--pids-limit", "8192",
+        "--memory", memory, "--memory-swap", memory, "--cpus", "8", "--pids-limit", "8192",
         "--env-file", to_host_path(env_file),
         "--tmpfs", "/tmp:rw,exec,size=1g", "--security-opt", "no-new-privileges",
         "--label", f"obs-e2e.run={run_id}", "--label", f"obs-e2e.role={role}",
@@ -223,7 +255,9 @@ def run_container(
     if workdir is not None:
         args.extend(["--workdir", str(workdir)])
     for mount in mounts:
-        args.extend(["--mount", _mount_argument(mount)])
+        argument = (_broker_mount_argument(mount, role=role, run_id=run_id)
+                    if isinstance(mount, HostBrokerMount) else _mount_argument(mount))
+        args.extend(["--mount", argument])
     result = _run([*args, image, *command])
     return f"dry-run:{name}" if _dry_run() else result.stdout.strip()
 

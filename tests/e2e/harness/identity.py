@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 
 BUNDLED_PATH = "/workspace/obs/.venv/lib/python3.12/site-packages/claude_agent_sdk/_bundled/claude"
@@ -11,6 +12,84 @@ def _records(path: Path) -> list[dict]:
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _expected_restart(lane_dir: Path, build: dict, native: list[dict], events: list[dict],
+                      processes: list[dict], requested: str) -> bool:
+    """Exempt only one independently observed, intentionally interrupted CLI build."""
+    root = lane_dir.parent.parent / "tests" / lane_dir.name
+    starts = _records(root / "restart-start.jsonl")
+    finishes = _records(root / "restart-finish.jsonl")
+    matching = [r for r in starts if r.get("team") == build.get("team")
+                and r.get("agent_name") == build.get("agent_name")
+                and r.get("old_build_ts") == build.get("ts")
+                and r.get("old_build_seq") == build.get("seq")
+                and r.get("old_daemon_pid") == build.get("pid")]
+    if len(matching) != 1:
+        return False
+    start = matching[0]
+    done = [r for r in finishes if r.get("id") == start.get("id")]
+    if len(done) != 1:
+        return False
+    finish = done[0]
+    try:
+        old_session = str(uuid.UUID(start["old_session_id"]))
+        restarted_at = float(start["restart_at"])
+        snapshot_at = float(finish["snapshot_at"])
+        old_identity = (int(start["old_cli_pid"]), int(start["old_cli_start"]))
+        new_daemon = int(finish["new_daemon_pid"])
+        old_daemon = int(start["old_daemon_pid"])
+        tool_id = start["tool_use_id"]
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not tool_id or not build["ts"] <= restarted_at <= snapshot_at or new_daemon == old_daemon:
+        return False
+    if (finish.get("restart_rc") != 0 or
+            f"sent SIGUSR1 (maintenance restart) to telegram_main pid {old_daemon}" not in finish.get("restart_stdout", "")):
+        return False
+    if not any((p.get("pid"), p.get("start")) == old_identity and p.get("argv0") == requested
+               and p.get("ts", 0) <= restarted_at for p in native):
+        return False
+    snapshot = finish.get("after_processes")
+    if not isinstance(snapshot, list) or any(not isinstance(p, dict) or
+                                             ((p.get("pid"), p.get("start")) == old_identity
+                                              and p.get("state") not in {"Z", "X"}) for p in snapshot):
+        return False
+    if not any(p.get("pid") == new_daemon and p.get("state") not in {"Z", "X"} for p in snapshot):
+        return False
+    session_path = lane_dir / "home" / ".claude" / "projects" / "-workspace-runtime-git-obs-vault-active" / (old_session + ".jsonl")
+    try:
+        old_rows = _records(session_path)
+    except (OSError, ValueError):
+        return False
+    if not any(block.get("type") == "tool_use" and block.get("name") == "Bash" and block.get("id") == tool_id
+               for row in old_rows if isinstance(row, dict) and row.get("type") == "assistant"
+               and row.get("sessionId") == old_session and isinstance(row.get("message"), dict)
+               for block in (row["message"].get("content") or []) if isinstance(block, dict)):
+        return False
+    team, agent = build.get("team"), build.get("agent_name")
+    resumed = [e for e in events if e.get("kind") == "session_build" and e.get("team") == team
+               and e.get("agent_name") == agent and e.get("pid") == new_daemon
+               and e.get("source") == "resume" and e.get("ts", 0) >= restarted_at and e.get("session_id")]
+    for later in resumed:
+        new_session = later["session_id"]
+        linked = new_session == old_session or any(
+            e.get("kind") == "recovery" and e.get("team") == team and e.get("agent_name") == agent
+            and e.get("outcome") == "forked" and e.get("old_session_id") == old_session
+            and e.get("session_id") == new_session and restarted_at <= e.get("ts", 0) <= later["ts"]
+            for e in events)
+        next_builds = [e["ts"] for e in resumed if e["ts"] > later["ts"]]
+        until = min(next_builds) if next_builds else float("inf")
+        native_resume = any(p.get("team") == team and p.get("agent_name") == agent
+                            and p.get("argv0") == requested and later["ts"] <= p.get("ts", 0) < until
+                            for p in processes)
+        completed = any(e.get("kind") == "turn_end" and e.get("team") == team and e.get("agent_name") == agent
+                        and e.get("pid") == new_daemon and e.get("session_id") == new_session
+                        and e.get("failed") is False and later["ts"] <= e.get("ts", 0) < until
+                        for e in events)
+        if linked and native_resume and completed:
+            return True
+    return False
 
 
 def lane_identity(lane_dir: Path, manifest: dict) -> dict:
@@ -47,7 +126,10 @@ def lane_identity(lane_dir: Path, manifest: dict) -> dict:
         if not native and not expected_dead:
             row["errors"].append("missing independent CLI argv0")
         if not completions and not expected_dead:
-            row["errors"].append("missing turn_end")
+            if _expected_restart(lane_dir, build, native, events, processes, requested):
+                row["expected_restart"] = True
+            else:
+                row["errors"].append("missing turn_end")
         actual_build = build.get("cli_path") or BUNDLED_PATH
         expected_build = "cc-2.1.59" if requested == BUNDLED_PATH else "cli-path"
         if actual_build != requested or build.get("runtime") != expected_build:
@@ -59,7 +141,7 @@ def lane_identity(lane_dir: Path, manifest: dict) -> dict:
             if process.get("argv0") != requested:
                 row["errors"].append("native process argv0 differs from requested CLI")
         for end in completions:
-            used_ends.add(end["seq"])
+            used_ends.add(id(end))
             if (end.get("cli_path") or BUNDLED_PATH) != requested or end.get("cli_runtime") != expected_runtime:
                 row["errors"].append("turn_end differs from requested CLI")
         row["status"] = "SETUP-INVALID" if row["errors"] else "MATCH"
@@ -70,7 +152,7 @@ def lane_identity(lane_dir: Path, manifest: dict) -> dict:
         if (process["pid"], process["start"]) not in used_processes:
             errors.append({"reason": "CLI process has no matching session_build", "process": process})
     for end in ends:
-        if end["seq"] not in used_ends:
+        if id(end) not in used_ends:
             errors.append({"reason": "turn_end has no matching session_build", "turn_end": end})
     return {"lane": lane_dir.name, "requested": manifest.get("cli_path") or BUNDLED_PATH,
             "status": "SETUP-INVALID" if errors else "MATCH" if rows else "NOT-EXERCISED",

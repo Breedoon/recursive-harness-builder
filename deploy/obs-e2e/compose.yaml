@@ -17,6 +17,8 @@ x-common: &common
 services:
   lane:
     <<: *common
+    mem_limit: ${OBS_E2E_LANE_MEMORY:-2g}
+    memswap_limit: ${OBS_E2E_LANE_MEMORY:-2g}
     # Build once: all three services use this image, without competing exporters.
     build:
       context: .

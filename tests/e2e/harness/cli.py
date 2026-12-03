@@ -32,6 +32,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--cli-path", type=Path, help="replacement CLI executable to test")
     run.add_argument("--canary-cli", type=Path, help="obs-cli binary a lane's obs-cli-canary.json may name (mounted read-only; does not select it)")
     run.add_argument("--lanes", type=_positive, default=5)
+    run.add_argument("--lane-memory-mib", type=int, default=2048,
+                     help="per-lane hard RAM limit in MiB (1024–12288; swap disabled)")
     run.add_argument("--suite", required=True, help="comma-separated suite names or tags (all selects every suite)")
     profiles = run.add_mutually_exclusive_group(required=True)
     profiles.add_argument("--profile")
