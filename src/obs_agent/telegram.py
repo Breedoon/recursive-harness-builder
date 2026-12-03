@@ -11419,6 +11419,40 @@ class TelegramBot:
             self._background_delivery_tasks.pop(route, None)
         self._on_detached_wake_done(task)
 
+    def _unstarted_child_launch_prompt(
+        self,
+        state: TelegramSessionState | None,
+        record: _ForkTaskRecord | None = None,
+    ) -> str | None:
+        """The launch request of a child a restart cut off before its first turn ran.
+
+        obs-105 restores such a child as interrupted, idle and wakeable, but it has
+        no transcript to continue: a wake (inbox wake or queued-update delivery)
+        would otherwise start a blank session holding only the wake note, and the
+        child has to ask its parent for its brief (iPhone-case worker after the
+        2026-12-03 10:54Z restart, obs-106). Returns the original request, framed,
+        to put in front of the wake; None when the child has a transcript.
+        """
+        if record is None and state is not None:
+            record = self._fork_tasks_by_id.get(self._fork_task_by_child_route.get(state.route) or "")
+        if record is None or record.status != "failed" or record.error != _RESTART_INTERRUPTED_ERROR:
+            return None
+        session_id = ((state.session_id if state is not None else None) or record.child_session_id or "").strip()
+        if session_id and self._session_resumable(session_id):
+            return None
+        if not (record.prompt or record.prompt_file_content):
+            return None
+        launch = self._compose_prompt_file_context(
+            prompt=record.prompt,
+            prompt_file=record.prompt_file,
+            prompt_file_content=record.prompt_file_content,
+        )
+        return (
+            "(System: OBS restarted before your first turn ran, so you have no earlier session. "
+            "Your original task from your launcher follows; after it comes the message that woke you.)\n\n"
+            f"{launch}"
+        )
+
     async def _deliver_background_queue(self, state: TelegramSessionState) -> None:
         lock = self._get_route_lock(state.route)
         if lock.locked():
@@ -11442,6 +11476,10 @@ class TelegramBot:
             )
             state.pending_messages.extend(queued)
             trigger_message = state.pending_messages[-1]
+            user_text = _AUTO_DELIVERY_PROMPT
+            launch_prompt = self._unstarted_child_launch_prompt(state)
+            if launch_prompt:
+                user_text = f"{launch_prompt}\n\n{_AUTO_DELIVERY_PROMPT}"
             # Reserve this route before asynchronous session/transport startup.
             state.busy = True
             prior_failures = self._auto_delivery_backoff.get(state.route, (0, 0.0))[0]
@@ -11450,7 +11488,7 @@ class TelegramBot:
             try:
                 outcome = await self._run_and_send(
                     state=state,
-                    user_text=_AUTO_DELIVERY_PROMPT,
+                    user_text=user_text,
                     bot=bot,
                     trigger_message=trigger_message,
                     # One visible error per failure streak, not one per retry.
@@ -12863,6 +12901,9 @@ class TelegramBot:
             summary=summary_norm,
             content=content_norm,
         )
+        launch_prompt = self._unstarted_child_launch_prompt(child_state, record)
+        if launch_prompt:
+            wake_prompt = f"{launch_prompt}\n\n{wake_prompt}"
 
         current_child_session_id = (child_state.session_id or "").strip() or record.child_session_id
         if current_child_session_id:
@@ -12958,6 +12999,9 @@ class TelegramBot:
             summary=summary_norm,
             content=content_norm,
         )
+        launch_prompt = self._unstarted_child_launch_prompt(state)
+        if launch_prompt:
+            wake_prompt = f"{launch_prompt}\n\n{wake_prompt}"
         self._clear_stop_latch(state, "inbox_wake")
         queued_before = _drain_queue(state.hook_state.message_queue)
         await self._run_and_send(
