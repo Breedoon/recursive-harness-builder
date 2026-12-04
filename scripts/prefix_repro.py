@@ -124,6 +124,13 @@ def _options(args, *, session_id=None, resume=None, env_extra=None, hooks=None, 
         env=env,
         resume=resume,
         extra_args=extra,
+        # setting_sources=[] resolves no settings file, so the CLI's built-in
+        # housekeeping would otherwise default cleanupPeriodDays to 30 and sweep
+        # every top-level session JSONL older than 30 days across the whole
+        # ~/.claude/projects corpus once this process is 10 minutes old (the
+        # 2026-12-02 transcript loss; vault obs-94). Pin retention explicitly;
+        # it does not touch the request bytes the cache scenarios measure.
+        settings='{"cleanupPeriodDays": 365}',
         setting_sources=[],
         # the real Claude Code system prompt (what OBS agents run with); its
         # system[2] is where the GrowthBook-driven boundary marker lands
