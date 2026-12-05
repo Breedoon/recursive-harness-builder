@@ -1104,7 +1104,7 @@ class TelegramBot:
         max_attempts = op.max_attempts if isinstance(op.max_attempts, int) and op.max_attempts > 0 else None
         while True:
             topic_missing_exc: Exception | None = None
-            for candidate in candidates:
+            for sender_number, candidate in enumerate(candidates, start=1):
                 await self._wait_for_chat_send_slot(op.route.chat_id)
                 try:
                     sent = await candidate.send_message(
@@ -1174,7 +1174,7 @@ class TelegramBot:
                         logger.warning(
                             "Topic reported deleted/closed for route=%s by sender %d/%d: %s",
                             op.route,
-                            candidates.index(candidate) + 1,
+                            sender_number,
                             len(candidates),
                             exc,
                         )
