@@ -932,6 +932,9 @@ class TelegramBot:
         self._schedule_poller_task: asyncio.Task | None = None
         self._idle_evict_task: asyncio.Task | None = None
         self._cli_slots_pending = 0
+        self._cli_priority_waiters = 0
+        self._cli_aged_local_waiters = 0
+        self._cli_overflow_pending = 0
         self._idle_kill_tasks: set[asyncio.Task] = set()
         self._cli_hang_task: asyncio.Task | None = None
         # Loop-stall fix (2026-10-21): last head uuid validated by a per-stream-event
@@ -3341,72 +3344,86 @@ class TelegramBot:
         )
 
     async def _acquire_cli_slot(self, state: TelegramSessionState):
-        """vault-s40i5: at most claude_live_process_cap agents working at once.
+        """Admit CLI starts, prioritizing hosted and user-facing routes.
 
-        Counts only working agents (Daniel 2026-12-02 13:12Z: "the 20 limit ... for
-        active agents"), plus starts already admitted but not yet connected. Idle CLIs
-        are closed by the idle kill, not here. When the cap is full the start waits, never
-        fails; after _CLI_CAP_MAX_WAIT_SECONDS it is admitted over the cap, loudly, so a
-        parent blocked on its own child cannot deadlock the fleet. Returns a release callable.
+        Active CLIs and pending starts count toward the cap. Priority starts may go
+        over it immediately, and other starts after the deadlock-valve wait, only
+        when available memory meets the floor. Direct human messages bypass the cap.
         """
         cap = int(getattr(self._config, "claude_live_process_cap", 0) or 0)
         if cap <= 0:
             return None
-        # P0 2026-12-03: Daniel's (or Pati's) own message is never queued behind background
-        # agents; the topic looked idle for minutes while his turn waited for a slot.
-        if getattr(state.session_manager, "turn_direct_human", False):
-            active = sum(
-                1 for other in self._states_by_route.values()
-                if other is not state and self._is_active_cli_state(other)
-            )
-            if active + self._cli_slots_pending >= cap:
-                logger.warning(
-                    "[cli_cap] cap=%d active=%d pending=%d; direct human message on route=%s bypasses the cap",
-                    cap, active, self._cli_slots_pending, state.route,
-                )
-            cap = 0
+        model = self._state_model_name(state)
+        user_facing = state.route not in self._fork_task_by_child_route or (
+            "new_chat_guard.py" in str(state.session_manager.user_hooks or "")
+        )
+        priority = not _maint.is_local_model(model) or user_facing
+        priority_registered = False
+        aged_registered = False
+        overflow_reserved = False
         waited_since: float | None = None
         overflow_refusal_logged = False
-        while True:
-            active = sum(
-                1 for other in self._states_by_route.values()
-                if other is not state and self._is_active_cli_state(other)
-            )
-            if cap <= 0 or active + self._cli_slots_pending < cap:
-                break
-            if waited_since is not None and getattr(state.session_manager, "turn_direct_human", False):
-                logger.warning("[cli_cap] direct human message arrived for waiting route=%s; admitting now", state.route)
-                break
-            if waited_since is None:
-                waited_since = time.monotonic()
-                logger.warning(
-                    "[cli_cap] cap=%d active=%d pending=%d; start on route=%s waits",
-                    cap, active, self._cli_slots_pending, state.route,
-                )
-            elif time.monotonic() - waited_since >= float(
-                getattr(self._config, "claude_cap_overflow_after_seconds", _CLI_CAP_MAX_WAIT_SECONDS)
-            ):
-                # Deadlock valve: working parents can block on children that need a slot.
-                # The cap protects memory, so go over it only with ample memory left
-                # (trunk 2026-12-02 14:07Z); otherwise keep waiting.
-                floor = float(getattr(self._config, "claude_cap_overflow_min_available_gib", 16.0) or 0.0)
-                available = _available_memory_gib()
-                if available is not None and available >= floor:
-                    logger.error(
-                        "[cli_cap] cap=%d still full after %.0fs; admitting route=%s over the cap "
-                        "(available %.1f GiB >= %.1f GiB)",
-                        cap, time.monotonic() - waited_since, state.route, available, floor,
-                    )
+        try:
+            while True:
+                if getattr(state.session_manager, "turn_direct_human", False):
+                    logger.warning("[cli_cap] direct human message on route=%s bypasses the cap", state.route)
                     break
-                if not overflow_refusal_logged:
-                    overflow_refusal_logged = True
-                    logger.error(
-                        "[cli_cap] cap=%d still full after %.0fs; route=%s keeps waiting "
-                        "(available %s GiB < %.1f GiB)",
-                        cap, time.monotonic() - waited_since, state.route,
-                        "unknown" if available is None else f"{available:.1f}", floor,
+                if priority and not priority_registered:
+                    self._cli_priority_waiters += 1
+                    priority_registered = True
+                now = time.monotonic()
+                valve_due = waited_since is not None and now - waited_since >= float(
+                    getattr(self._config, "claude_cap_overflow_after_seconds", _CLI_CAP_MAX_WAIT_SECONDS)
+                )
+                if not priority and valve_due and not aged_registered:
+                    self._cli_aged_local_waiters += 1
+                    aged_registered = True
+                active = sum(
+                    1 for other in self._states_by_route.values()
+                    if other is not state and self._is_active_cli_state(other)
+                )
+                full = active + self._cli_slots_pending >= cap
+                if not full and (
+                    (priority and not self._cli_aged_local_waiters)
+                    or (not priority and (valve_due or not self._cli_priority_waiters))
+                ):
+                    break
+                if waited_since is None:
+                    waited_since = now
+                    logger.warning(
+                        "[cli_cap] cap=%d active=%d pending=%d; start on route=%s waits "
+                        "(model=%s priority=%s priority_waiters=%d)",
+                        cap, active, self._cli_slots_pending, state.route, model, priority, self._cli_priority_waiters,
                     )
-            await asyncio.sleep(_CLI_CAP_WAIT_SECONDS)
+                if (
+                    full and (priority or valve_due) and not self._cli_overflow_pending
+                    and (not priority or not self._cli_aged_local_waiters)
+                ):
+                    floor = float(getattr(self._config, "claude_cap_overflow_min_available_gib", 16.0) or 0.0)
+                    available = _available_memory_gib()
+                    if available is not None and available >= floor:
+                        logger.warning(
+                            "[cli_cap] cap=%d still full after %.0fs; admitting route=%s over the cap "
+                            "(available %.1f GiB >= %.1f GiB) model=%s priority=%s",
+                            cap, now - waited_since, state.route, available, floor, model, priority,
+                        )
+                        self._cli_overflow_pending += 1
+                        overflow_reserved = True
+                        break
+                    if not overflow_refusal_logged:
+                        overflow_refusal_logged = True
+                        logger.warning(
+                            "[cli_cap] queued route=%s model=%s priority=%s: memory guard "
+                            "(available %s GiB < %.1f GiB)",
+                            state.route, model, priority,
+                            "unknown" if available is None else f"{available:.1f}", floor,
+                        )
+                await asyncio.sleep(_CLI_CAP_WAIT_SECONDS)
+        finally:
+            if priority_registered:
+                self._cli_priority_waiters -= 1
+            if aged_registered:
+                self._cli_aged_local_waiters -= 1
         if waited_since is not None:
             logger.info("[cli_cap] start on route=%s admitted after %.1fs", state.route, time.monotonic() - waited_since)
         self._cli_slots_pending += 1
@@ -3417,6 +3434,8 @@ class TelegramBot:
             if not released:
                 released = True
                 self._cli_slots_pending -= 1
+                if overflow_reserved:
+                    self._cli_overflow_pending -= 1
 
         return _release
 
