@@ -3366,7 +3366,12 @@ class TelegramBot:
         try:
             while True:
                 if getattr(state.session_manager, "turn_direct_human", False):
-                    logger.warning("[cli_cap] direct human message on route=%s bypasses the cap", state.route)
+                    active = sum(
+                        1 for other in self._states_by_route.values()
+                        if other is not state and self._is_active_cli_state(other)
+                    )
+                    if waited_since is not None or active + self._cli_slots_pending >= cap:
+                        logger.warning("[cli_cap] direct human message on route=%s bypasses the cap", state.route)
                     break
                 if priority and not priority_registered:
                     self._cli_priority_waiters += 1
