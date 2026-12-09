@@ -780,11 +780,6 @@ class SessionManager:
         else:
             options.resume = None
 
-        if _event_tap.enabled():
-            self._e2e_cli_path = options.cli_path
-            _event_tap.emit_session_build(options, env_overrides=self._sdk_env_overrides,
-                session_id=options.resume or self._session_id, model=cli_model,
-                claude_route=is_claude_model(clean_model))
         return options
 
     def _session_is_unborn(self) -> bool:
