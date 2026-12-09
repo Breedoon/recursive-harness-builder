@@ -58,8 +58,9 @@ async def test_child_of_a_blocked_parent_goes_over_the_cap_only_with_memory(lane
     log_start = len(_log(lane))
     topic = await lane.new_topic()
     ready = await lane.turn(topic, f"Reply with exactly READY-{nonce}; do not call tools.")
-    prefix = str(ready.end["agent_name"]).split("-", 1)[0]
-    child = f"{prefix}-cap-child-{nonce.lower()}"
+    assert ready.end.get("failed") is False, ready.end
+    # An explicit agent_name must be hash-prefixed: ten hex digits, then a name.
+    child = f"{uuid.uuid4().hex[:10]}-cap-child-{nonce.lower()}"
     launch = {"display_name": f"Cap child {nonce}", "agent_name": child, "fork": False,
               "inherit_schedules": "false", "prompt": f"Reply with exactly C-{nonce}; do not call tools."}
     output = {"task_id": "", "team_name": "", "agent_name": child, "block": "true", "timeout": "60000"}
