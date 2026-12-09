@@ -9,6 +9,7 @@ Scratch test (not for upstream as is). Two probes:
 from __future__ import annotations
 
 import json
+import subprocess
 import uuid
 
 import pytest
@@ -58,6 +59,9 @@ async def test_command_hooks_and_sdk_hook(lane):
     # OBS only loads hooks from its trusted list, so the probe replaces this lane's own copy of a trusted,
     # allow-all guard (the lane vault is a per-run copy; the real vault is untouched).
     (lane.lane_dir / "vault" / GUARD_PATH).write_text(GUARD_SRC)
+    # OBS also refuses a hook file with uncommitted changes, so commit it in the lane's own vault repo.
+    subprocess.run(["git", "-C", str(lane.lane_dir / "vault"), "-c", "user.name=obs90", "-c", "user.email=obs90@local",
+                    "commit", "-qam", "obs90 probe guard"], check=True)
     nonce = _nonce()
     topic = await lane.new_topic(f"obs90 hooks {nonce}")
     # Root chats are reasoning-only in OBS (Bash is denied there), so tool hooks are probed in the child.
