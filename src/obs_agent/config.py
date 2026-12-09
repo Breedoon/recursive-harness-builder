@@ -424,11 +424,14 @@ class OBSConfig:
     # full (Daniel 2026-12-02 13:00Z/13:12Z: "20 agents ... at once", "for active
     # agents"). Idle CLIs are closed by claude_kill_on_idle, not counted. 0 disables.
     claude_live_process_cap: int = 20
-    # Non-human priority starts, and other starts after the valve wait, may exceed
-    # the cap only when host and container memory both meet this floor.
+    # The cap is a ceiling (ops-1028.3): only Daniel's/Pati's messages and a child
+    # whose parent waits on it (blocked on it now, or mid-turn after the valve wait)
+    # go over it, and that child only while host and container memory meet this floor.
+    # The valve wait also lets an aged local start take the next free slot.
     claude_cap_overflow_min_available_gib: float = 16.0
     claude_cap_overflow_after_seconds: float = 600.0
-    # Telegram users whose own messages bypass the cap (Daniel, Pati).
+    # Telegram users whose own messages run foreground and never wait on the cap
+    # (Daniel, Pati). P0 2026-12-03; the E2E lane sets its test user here.
     direct_human_user_ids: tuple[int, ...] = (227177188, 1350518665)
     fork_cache_warmup_delay_seconds: float = 1.0
 

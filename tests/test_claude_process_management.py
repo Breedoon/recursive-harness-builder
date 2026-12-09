@@ -15,6 +15,8 @@ class FakeSessionManager:
         self.connected = connected
         self.disconnect_calls: list[bool] = []
         self.session_id = None
+        self.model_override = None
+        self.user_hooks = None
 
     def has_connected_client(self) -> bool:
         return self.connected
@@ -528,42 +530,159 @@ async def test_pending_starts_count_toward_the_cap(bot, monkeypatch):
     (await asyncio.wait_for(waiter, 1))()
 
 
-@pytest.mark.asyncio
-async def test_cap_admits_over_the_limit_after_max_wait_only_with_memory_headroom(bot, monkeypatch):
+def _cap_setup(bot, monkeypatch, *, memory_gib=30.0, valve=0.05):
     import obs_agent.telegram as tg
 
     monkeypatch.setattr(tg, "_CLI_CAP_WAIT_SECONDS", 0.01)
-    bot._config.claude_cap_overflow_after_seconds = 0.05
-    monkeypatch.setattr(tg, "_available_memory_gib", lambda: 30.0)
-    bot._config.claude_live_process_cap = 1
-    bot._config.claude_cap_overflow_min_available_gib = 16.0
-    _idle_route(bot, 1, idle_for=600, busy=True)
-    starting = _state(_route(2), FakeSessionManager(connected=False))
-    bot._states_by_route[starting.route] = starting
-
-    release = await asyncio.wait_for(bot._acquire_cli_slot(starting), 1)
-    release()
-
-
-@pytest.mark.asyncio
-async def test_cap_keeps_waiting_past_max_wait_when_memory_is_short(bot, monkeypatch):
-    import obs_agent.telegram as tg
-
-    monkeypatch.setattr(tg, "_CLI_CAP_WAIT_SECONDS", 0.01)
-    bot._config.claude_cap_overflow_after_seconds = 0.02
-    memory = {"gib": 4.0}
+    memory = {"gib": memory_gib}
     monkeypatch.setattr(tg, "_available_memory_gib", lambda: memory["gib"])
+    bot._config.claude_cap_overflow_after_seconds = valve
     bot._config.claude_live_process_cap = 1
     bot._config.claude_cap_overflow_min_available_gib = 16.0
-    _idle_route(bot, 1, idle_for=600, busy=True)
+    return memory
+
+
+def _child_of(bot, parent_route, child_index, *, model=None):
+    """A launched child route whose record names ``parent_route`` as its parent."""
+    child = _state(_route(child_index), FakeSessionManager(connected=False))
+    child.session_manager.model_override = model
+    bot._states_by_route[child.route] = child
+    record = _record(f"c{child_index}", child.route, completed_at=time.time(), idle_ready=False)
+    record.parent_route = parent_route
+    bot._fork_tasks_by_id[record.task_id] = record
+    bot._fork_task_by_child_route[child.route] = record.task_id
+    return child, record
+
+
+@pytest.mark.asyncio
+async def test_cap_is_a_ceiling_a_plain_start_never_goes_over_after_the_valve(bot, monkeypatch):
+    _cap_setup(bot, monkeypatch, valve=0.02)
+    busy_route, _ = _idle_route(bot, 1, idle_for=600, busy=True)
     starting = _state(_route(2), FakeSessionManager(connected=False))
     bot._states_by_route[starting.route] = starting
 
     waiter = asyncio.create_task(bot._acquire_cli_slot(starting))
     await asyncio.sleep(0.15)
+    assert not waiter.done(), "nothing but a waited-on child or a human goes over the cap"
+    bot._states_by_route[busy_route].busy = False
+    (await asyncio.wait_for(waiter, 1))()
+    assert bot._cli_overflow_pending == 0
+
+
+@pytest.mark.asyncio
+async def test_child_of_a_mid_turn_parent_goes_over_the_cap_after_the_valve(bot, monkeypatch):
+    _cap_setup(bot, monkeypatch, valve=0.05)
+    parent_route, _ = _idle_route(bot, 1, idle_for=600, busy=True)  # the parent holds the only slot
+    child, _ = _child_of(bot, parent_route, 2)
+
+    waiter = asyncio.create_task(bot._acquire_cli_slot(child))
+    await asyncio.sleep(0.02)
+    assert not waiter.done()
+    release = await asyncio.wait_for(waiter, 1)
+    assert bot._cli_overflow_pending == 1
+    release()
+    assert bot._cli_overflow_pending == 0 and bot._cli_slots_pending == 0
+
+
+@pytest.mark.asyncio
+async def test_child_of_a_blocked_parent_goes_over_the_cap_at_once(bot, monkeypatch):
+    _cap_setup(bot, monkeypatch, valve=600)
+    parent_route, _ = _idle_route(bot, 1, idle_for=600, busy=True)
+    child, record = _child_of(bot, parent_route, 2)
+    bot._cli_parent_waits[record.task_id] = 1  # parent in AgentTaskOutput(block=true)
+
+    (await asyncio.wait_for(bot._acquire_cli_slot(child), 1))()
+
+
+@pytest.mark.asyncio
+async def test_child_of_an_idle_parent_waits_for_a_slot(bot, monkeypatch):
+    _cap_setup(bot, monkeypatch, valve=0.02)
+    _idle_route(bot, 1, idle_for=600, busy=True)  # someone else holds the slot
+    parent_route, _ = _idle_route(bot, 3, idle_for=600, busy=False)
+    child, _ = _child_of(bot, parent_route, 2)
+
+    waiter = asyncio.create_task(bot._acquire_cli_slot(child))
+    await asyncio.sleep(0.15)
+    assert not waiter.done()
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert bot._cli_priority_waiters == 0 and bot._cli_slots_pending == 0
+
+
+@pytest.mark.asyncio
+async def test_waited_on_child_keeps_waiting_while_memory_is_short(bot, monkeypatch):
+    memory = _cap_setup(bot, monkeypatch, memory_gib=4.0, valve=600)
+    parent_route, _ = _idle_route(bot, 1, idle_for=600, busy=True)
+    child, record = _child_of(bot, parent_route, 2)
+    bot._cli_parent_waits[record.task_id] = 1
+
+    waiter = asyncio.create_task(bot._acquire_cli_slot(child))
+    await asyncio.sleep(0.15)
     assert not waiter.done(), "must not go over the cap while memory is short"
     memory["gib"] = 20.0
     (await asyncio.wait_for(waiter, 1))()
+
+
+@pytest.mark.asyncio
+async def test_one_over_cap_start_connects_at_a_time(bot, monkeypatch):
+    _cap_setup(bot, monkeypatch, valve=600)
+    parent_route, _ = _idle_route(bot, 1, idle_for=600, busy=True)
+    first, first_record = _child_of(bot, parent_route, 2)
+    second, second_record = _child_of(bot, parent_route, 3)
+    bot._cli_parent_waits[first_record.task_id] = 1
+    bot._cli_parent_waits[second_record.task_id] = 1
+
+    release_first = await asyncio.wait_for(bot._acquire_cli_slot(first), 1)
+    waiter = asyncio.create_task(bot._acquire_cli_slot(second))
+    await asyncio.sleep(0.05)
+    assert not waiter.done(), "the second over-cap start waits until the first one connects"
+    release_first()
+    (await asyncio.wait_for(waiter, 1))()
+
+
+@pytest.mark.asyncio
+async def test_blocking_task_output_marks_the_parent_as_waiting(bot):
+    route = _route(5)
+    record = _record("w1", route, completed_at=time.time(), idle_ready=False)
+    record.status = "launched"
+    bot._fork_tasks_by_id[record.task_id] = record
+    gate = asyncio.Event()
+
+    async def _run():
+        await gate.wait()
+
+    bot._fork_task_tasks[record.task_id] = asyncio.create_task(_run())
+    bot._resolve_task_lookup = lambda **kwargs: record  # type: ignore[method-assign]
+    waiter = asyncio.create_task(
+        bot._fork_task_output(route=_route(0), args={"task_id": "w1", "block": True, "timeout": 5000})
+    )
+    await asyncio.sleep(0.02)
+    assert bot._cli_parent_waits == {"w1": 1}
+    gate.set()
+    await asyncio.wait_for(waiter, 1)
+    assert bot._cli_parent_waits == {}
+
+
+@pytest.mark.asyncio
+async def test_free_slot_goes_to_a_hosted_start_before_a_local_one(bot, monkeypatch):
+    _cap_setup(bot, monkeypatch, valve=600)
+    busy_route, _ = _idle_route(bot, 1, idle_for=600, busy=True)
+    parent_route, _ = _idle_route(bot, 9, idle_for=600, busy=False)
+    local, _ = _child_of(bot, parent_route, 2, model="glm")
+    hosted, _ = _child_of(bot, parent_route, 3, model="opus")
+    monkeypatch.setattr("obs_agent.telegram._maint.is_local_model", lambda model: model == "glm")
+
+    local_waiter = asyncio.create_task(bot._acquire_cli_slot(local))
+    await asyncio.sleep(0.02)
+    hosted_waiter = asyncio.create_task(bot._acquire_cli_slot(hosted))
+    await asyncio.sleep(0.02)
+    bot._states_by_route[busy_route].busy = False
+    release = await asyncio.wait_for(hosted_waiter, 1)
+    await asyncio.sleep(0.05)
+    assert not local_waiter.done(), "the local start waits behind the hosted one"
+    release()
+    (await asyncio.wait_for(local_waiter, 1))()
 
 
 def test_available_memory_reads_a_positive_number():

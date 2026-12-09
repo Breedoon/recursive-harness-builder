@@ -893,6 +893,7 @@ class TelegramBot:
         # (team, agent) -> (member data fingerprint, monotonic write time, config
         # size after the write); see _upsert_team_projection_config (obs-54).
         self._team_projection_written: dict[tuple[str, str], tuple[str, float, int]] = {}
+        self._team_projection_batch: dict[str, list[tuple[str, str | None, dict[str, Any] | None]]] | None = None
         self._topic_schedules_by_id: dict[str, _TopicScheduleRecord] = {}
         self._pending_schedule_owners: dict[str, tuple[_TopicScheduleRecord, Any]] = {}
         self._pending_schedule_owner_retirements: set[str] = set()
@@ -935,6 +936,8 @@ class TelegramBot:
         self._cli_priority_waiters = 0
         self._cli_aged_local_waiters = 0
         self._cli_overflow_pending = 0
+        # task_id -> AgentTaskOutput(block=true) calls waiting on that child now.
+        self._cli_parent_waits: dict[str, int] = {}
         self._idle_kill_tasks: set[asyncio.Task] = set()
         self._cli_hang_task: asyncio.Task | None = None
         # Loop-stall fix (2026-10-21): last head uuid validated by a per-stream-event
@@ -2050,7 +2053,99 @@ class TelegramBot:
             for sid in ownership.owners.keys() - self._topic_schedules_by_id.keys():
                 self._retire_topic_schedule_owner(sid)
 
-        for entry in snapshot.task_handle_states:
+        # ops-1028.3: restore rewrote every handle's rows one autocommit at a time
+        # and rewrote its team's config.json once per handle (~27 GB of JSON for
+        # 16k handles, ~6 of the ~8 startup minutes). Commit the rows once and
+        # write each team config once, only if it changed. Every row is still
+        # rewritten in load order, so updated_at keeps its order and its role
+        # as the retention keep-alive.
+        projection_batch: dict[str, list[tuple[str, str | None, dict[str, Any] | None]]] = {}
+        restore_started = time.monotonic()
+        self._team_projection_batch = projection_batch
+        try:
+            with self._state_store.transaction():
+                self._restore_task_handles(snapshot.task_handle_states, owed_scope)
+        finally:
+            self._team_projection_batch = None
+        rows_done = time.monotonic()
+        self._flush_team_projection_batch(projection_batch)
+        logger.info(
+            "[restore] %d task handles in %.1fs, team configs in %.1fs",
+            len(snapshot.task_handle_states),
+            rows_done - restore_started,
+            time.monotonic() - rows_done,
+        )
+
+        restored_inbox_keys: set[tuple[str, str]] = set()
+        for key in self._team_worker_records:
+            restored_inbox_keys.add(key)
+        for key in self._route_inbox_targets:
+            restored_inbox_keys.add(key)
+
+        for entry in snapshot.team_worker_states:
+            if entry.task_id in self._fork_tasks_by_id:
+                continue
+            key = self._team_worker_key(entry.team_name, entry.agent_name)
+            if key is None:
+                continue
+            child_route = TelegramRoute(
+                chat_id=entry.child_chat_id,
+                thread_id=entry.child_thread_id,
+            )
+            child_state = self._states_by_route.get(child_route)
+            if child_state is None:
+                child_state = self._build_session_state(child_route)
+                self._states_by_route[child_route] = child_state
+            if entry.child_session_id and child_state.session_id != entry.child_session_id:
+                child_state.session_manager.set_session_id(entry.child_session_id)
+                self._route_by_session_id[entry.child_session_id] = child_route
+
+            restored_idle_ready = entry.idle_ready
+            if not restored_idle_ready and entry.status not in {"failed", "stopped"}:
+                # Pragmatic restart policy: if we cannot prove terminal shutdown,
+                # restore as idle-ready so teammate messages can wake the worker.
+                restored_idle_ready = True
+
+            record = _ForkTaskRecord(
+                task_id=entry.task_id,
+                parent_route=child_route,
+                parent_session_id_at_launch=entry.child_session_id,
+                parent_source_uuid=self._session_heads.get(entry.child_session_id, ""),
+                child_route=child_route,
+                child_session_id=entry.child_session_id,
+                prompt="",
+                description=entry.description,
+                status="completed" if restored_idle_ready else entry.status,
+                is_fork=False,
+                launch_tool_name="AgentTask",
+                team_name=entry.team_name,
+                agent_name=entry.agent_name,
+                idle_ready=restored_idle_ready,
+                emit_parent_callback=False,
+            )
+            self._fork_tasks_by_id[record.task_id] = record
+            self._team_worker_records[key] = record.task_id
+            self._fork_task_by_child_route[child_route] = record.task_id
+            child_state.session_manager.set_sdk_env_overrides(
+                self._with_explicit_env(
+                    child_state,
+                    self._build_team_worker_env(
+                        team_name=record.team_name,
+                        agent_name=record.agent_name,
+                    ),
+                )
+            )
+            self._upsert_route_inbox_target(
+                child_state,
+                allow_jsonl_lookup=False,
+                persist_projection_config=False,
+            )
+            restored_inbox_keys.add(key)
+
+        self._mark_restored_team_inboxes_read(restored_inbox_keys)
+
+    def _restore_task_handles(self, entries, owed_scope) -> None:
+        for entry in entries:
             child_route = TelegramRoute(
                 chat_id=entry.child_chat_id,
                 thread_id=entry.child_thread_id,
@@ -2136,75 +2231,7 @@ class TelegramBot:
             key = self._team_worker_key(record.team_name, record.agent_name)
             if key is not None:
                 self._team_worker_records[key] = record.task_id
-                self._register_team_worker_record(record)
-
-        restored_inbox_keys: set[tuple[str, str]] = set()
-        for key in self._team_worker_records:
-            restored_inbox_keys.add(key)
-        for key in self._route_inbox_targets:
-            restored_inbox_keys.add(key)
-
-        for entry in snapshot.team_worker_states:
-            if entry.task_id in self._fork_tasks_by_id:
-                continue
-            key = self._team_worker_key(entry.team_name, entry.agent_name)
-            if key is None:
-                continue
-            child_route = TelegramRoute(
-                chat_id=entry.child_chat_id,
-                thread_id=entry.child_thread_id,
-            )
-            child_state = self._states_by_route.get(child_route)
-            if child_state is None:
-                child_state = self._build_session_state(child_route)
-                self._states_by_route[child_route] = child_state
-            if entry.child_session_id and child_state.session_id != entry.child_session_id:
-                child_state.session_manager.set_session_id(entry.child_session_id)
-                self._route_by_session_id[entry.child_session_id] = child_route
-
-            restored_idle_ready = entry.idle_ready
-            if not restored_idle_ready and entry.status not in {"failed", "stopped"}:
-                # Pragmatic restart policy: if we cannot prove terminal shutdown,
-                # restore as idle-ready so teammate messages can wake the worker.
-                restored_idle_ready = True
-
-            record = _ForkTaskRecord(
-                task_id=entry.task_id,
-                parent_route=child_route,
-                parent_session_id_at_launch=entry.child_session_id,
-                parent_source_uuid=self._session_heads.get(entry.child_session_id, ""),
-                child_route=child_route,
-                child_session_id=entry.child_session_id,
-                prompt="",
-                description=entry.description,
-                status="completed" if restored_idle_ready else entry.status,
-                is_fork=False,
-                launch_tool_name="AgentTask",
-                team_name=entry.team_name,
-                agent_name=entry.agent_name,
-                idle_ready=restored_idle_ready,
-                emit_parent_callback=False,
-            )
-            self._fork_tasks_by_id[record.task_id] = record
-            self._team_worker_records[key] = record.task_id
-            self._fork_task_by_child_route[child_route] = record.task_id
-            child_state.session_manager.set_sdk_env_overrides(
-                self._with_explicit_env(
-                    child_state,
-                    self._build_team_worker_env(
-                        team_name=record.team_name,
-                        agent_name=record.agent_name,
-                    ),
-                )
-            )
-            self._upsert_route_inbox_target(
-                child_state,
-                allow_jsonl_lookup=False,
-                persist_projection_config=False,
-            )
-            restored_inbox_keys.add(key)
-
-        self._mark_restored_team_inboxes_read(restored_inbox_keys)
+                self._register_team_worker_record(record, restoring=True)
 
     @staticmethod
     def _restored_record_owes_callback(record: _ForkTaskRecord) -> bool:
@@ -3343,12 +3370,37 @@ class TelegramBot:
             state.busy or state.hook_state.execution_active
         )
 
-    async def _acquire_cli_slot(self, state: TelegramSessionState):
-        """Admit CLI starts, prioritizing hosted and user-facing routes.
+    def _parent_waiting_on_child(self, state: TelegramSessionState, *, valve_due: bool) -> bool:
+        """True when this start is a child whose parent is waiting on it.
 
-        Active CLIs and pending starts count toward the cap. Priority starts may go
-        over it immediately, and other starts after the deadlock-valve wait, only
-        when available memory meets the floor. Direct human messages bypass the cap.
+        The parent is blocked in AgentTaskOutput(block=true) on this child now, or,
+        once the valve wait has passed, it is still mid-turn holding a CLI (it may
+        wait by other means). This is the deadlock the old valve guarded: a working
+        parent holding a slot while its child needs one.
+        """
+        task_id = self._fork_task_by_child_route.get(state.route)
+        if not task_id:
+            return False
+        if self._cli_parent_waits.get(task_id, 0) > 0:
+            return True
+        if not valve_due:
+            return False
+        record = self._fork_tasks_by_id.get(task_id)
+        if record is None or record.parent_route == state.route:
+            return False
+        parent_state = self._get_state(record.parent_route, create=False)
+        return parent_state is not None and self._is_active_cli_state(parent_state)
+
+    async def _acquire_cli_slot(self, state: TelegramSessionState):
+        """Admit CLI starts under a real ceiling (ops-1028.3, vault-twd7d).
+
+        Active CLIs and admitted-but-unconnected starts count toward the cap. A free
+        slot goes to hosted or user-facing starts first; a local start that has
+        waited the valve time goes ahead of them, so local work still progresses.
+        Nothing starts beyond the cap except Daniel's and Pati's own messages and a
+        child whose parent is waiting on it (Daniel 2026-12-09 00:18Z: "20 is a
+        conservative limit"); that child goes over only while host and container
+        memory meet the floor, one over-cap start connecting at a time.
         """
         cap = int(getattr(self._config, "claude_live_process_cap", 0) or 0)
         if cap <= 0:
@@ -3401,16 +3453,17 @@ class TelegramBot:
                         cap, active, self._cli_slots_pending, state.route, model, priority, self._cli_priority_waiters,
                     )
                 if (
-                    full and (priority or valve_due) and not self._cli_overflow_pending
-                    and (not priority or not self._cli_aged_local_waiters)
+                    full
+                    and not self._cli_overflow_pending
+                    and self._parent_waiting_on_child(state, valve_due=valve_due)
                 ):
                     floor = float(getattr(self._config, "claude_cap_overflow_min_available_gib", 16.0) or 0.0)
                     available = _available_memory_gib()
                     if available is not None and available >= floor:
                         logger.warning(
-                            "[cli_cap] cap=%d still full after %.0fs; admitting route=%s over the cap "
-                            "(available %.1f GiB >= %.1f GiB) model=%s priority=%s",
-                            cap, now - waited_since, state.route, available, floor, model, priority,
+                            "[cli_cap] cap=%d full; admitting route=%s over the cap: its parent waits on it "
+                            "(waited %.0fs, available %.1f GiB >= %.1f GiB) model=%s",
+                            cap, state.route, now - waited_since, available, floor, model,
                         )
                         self._cli_overflow_pending += 1
                         overflow_reserved = True
@@ -3418,9 +3471,9 @@ class TelegramBot:
                     if not overflow_refusal_logged:
                         overflow_refusal_logged = True
                         logger.warning(
-                            "[cli_cap] queued route=%s model=%s priority=%s: memory guard "
-                            "(available %s GiB < %.1f GiB)",
-                            state.route, model, priority,
+                            "[cli_cap] route=%s: parent waits on it but memory is short "
+                            "(available %s GiB < %.1f GiB); it waits for a slot",
+                            state.route,
                             "unknown" if available is None else f"{available:.1f}", floor,
                         )
                 await asyncio.sleep(_CLI_CAP_WAIT_SECONDS)
@@ -5653,44 +5706,126 @@ class TelegramBot:
                     return
             except OSError:
                 pass
+        if self._team_projection_batch is not None:
+            # ops-1028.3: during restore, collect and write each team once.
+            self._team_projection_batch.setdefault(normalized_team, []).append(
+                (normalized_agent, child_session_id, obs_metadata)
+            )
+            return
         team_dir.mkdir(parents=True, exist_ok=True)
 
-        payload: dict[str, Any] = {}
+        payload = self._load_team_config_payload(config_path)
+        members = self._team_config_members(payload)
+        self._apply_team_projection(
+            payload,
+            members,
+            None,
+            team=normalized_team,
+            agent=normalized_agent,
+            child_session_id=child_session_id,
+            obs_metadata=obs_metadata,
+            now_ms=int(time.time() * 1000),
+            keep_unchanged_stamps=False,
+        )
+        payload["members"] = members
+        serialized = json.dumps(payload, indent=2, ensure_ascii=True)
+        config_path.write_text(serialized, encoding="utf-8")
+
+        self._ensure_team_inbox_file(team_dir, normalized_agent)
+        # ensure_ascii output: characters are bytes.
+        self._team_projection_written[memo_key] = (fingerprint, time.monotonic(), len(serialized))
+
+    @staticmethod
+    def _load_team_config_payload(config_path: Path) -> dict[str, Any]:
         if config_path.exists():
             try:
                 loaded = json.loads(config_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
-                    payload = loaded
+                    return loaded
             except Exception:
                 logger.debug("Failed to parse team config %s; recreating", config_path, exc_info=True)
+        return {}
 
-        now_ms = int(time.time() * 1000)
-        if not isinstance(payload.get("name"), str) or not str(payload.get("name")).strip():
-            payload["name"] = normalized_team
-        if not isinstance(payload.get("createdAt"), int):
-            payload["createdAt"] = now_ms
-        lead_agent_id = str(payload.get("leadAgentId") or f"team-lead@{normalized_team}")
-        payload["leadAgentId"] = lead_agent_id
-        if child_session_id and (not isinstance(payload.get("leadSessionId"), str) or not payload.get("leadSessionId")):
-            payload["leadSessionId"] = child_session_id
-
+    @staticmethod
+    def _team_config_members(payload: dict[str, Any]) -> list[dict[str, Any]]:
         members_raw = payload.get("members")
-        members: list[dict[str, Any]] = [
+        return [
             member for member in members_raw
             if isinstance(member, dict)
         ] if isinstance(members_raw, list) else []
+
+    @staticmethod
+    def _ensure_team_inbox_file(team_dir: Path, agent: str) -> None:
+        inbox_dir = team_dir / "inboxes"
+        inbox_dir.mkdir(parents=True, exist_ok=True)
+        inbox_path = inbox_dir / f"{agent}.json"
+        if not inbox_path.exists():
+            inbox_path.write_text("[]", encoding="utf-8")
+
+    @staticmethod
+    def _member_without_stamps(member: dict[str, Any]) -> dict[str, Any]:
+        stripped = {key: value for key, value in member.items() if key != "joinedAt"}
+        obs = stripped.get("obs")
+        if isinstance(obs, dict):
+            stripped["obs"] = {key: value for key, value in obs.items() if key != "updated_at"}
+        return stripped
+
+    def _apply_team_projection(
+        self,
+        payload: dict[str, Any],
+        members: list[dict[str, Any]],
+        index: dict[str, int] | None,
+        *,
+        team: str,
+        agent: str,
+        child_session_id: str | None,
+        obs_metadata: dict[str, Any] | None,
+        now_ms: int,
+        keep_unchanged_stamps: bool,
+    ) -> None:
+        """Upsert the team lead and one worker into a loaded team config.
+
+        ``index`` maps agentId to its position in ``members`` (kept current) so a
+        batch of upserts does not rescan the list. With ``keep_unchanged_stamps``
+        a member whose fields match apart from joinedAt and obs.updated_at keeps
+        its stored entry, so a restore that changes nothing writes nothing.
+        """
+        if not isinstance(payload.get("name"), str) or not str(payload.get("name")).strip():
+            payload["name"] = team
+        if not isinstance(payload.get("createdAt"), int):
+            payload["createdAt"] = now_ms
+        lead_agent_id = str(payload.get("leadAgentId") or f"team-lead@{team}")
+        payload["leadAgentId"] = lead_agent_id
+        if child_session_id and (not isinstance(payload.get("leadSessionId"), str) or not payload.get("leadSessionId")):
+            payload["leadSessionId"] = child_session_id
 
         def _upsert_member(member: dict[str, Any]) -> None:
             member_id = str(member.get("agentId") or "").strip()
             if not member_id:
                 return
-            for idx, existing in enumerate(members):
-                if str(existing.get("agentId") or "").strip() == member_id:
-                    merged = dict(existing)
-                    merged.update(member)
-                    members[idx] = merged
+            if index is not None:
+                position = index.get(member_id)
+            else:
+                position = next(
+                    (
+                        idx for idx, existing in enumerate(members)
+                        if str(existing.get("agentId") or "").strip() == member_id
+                    ),
+                    None,
+                )
+            if position is not None:
+                existing = members[position]
+                merged = dict(existing)
+                merged.update(member)
+                if keep_unchanged_stamps and (
+                    self._member_without_stamps(merged) == self._member_without_stamps(existing)
+                ):
                     return
+                members[position] = merged
+                return
             members.append(member)
+            if index is not None:
+                index[member_id] = len(members) - 1
 
         _upsert_member(
             {
@@ -5704,12 +5839,10 @@ class TelegramBot:
                 "subscriptions": [],
             }
         )
-
-        worker_agent_id = f"{normalized_agent}@{normalized_team}"
         _upsert_member(
             {
-                "agentId": worker_agent_id,
-                "name": normalized_agent,
+                "agentId": f"{agent}@{team}",
+                "name": agent,
                 "agentType": "general-purpose",
                 "model": getattr(self._config, "model", "claude-opus-4-7"),
                 "joinedAt": now_ms,
@@ -5721,17 +5854,50 @@ class TelegramBot:
             }
         )
 
-        payload["members"] = members
-        serialized = json.dumps(payload, indent=2, ensure_ascii=True)
-        config_path.write_text(serialized, encoding="utf-8")
-
-        inbox_dir = team_dir / "inboxes"
-        inbox_dir.mkdir(parents=True, exist_ok=True)
-        inbox_path = inbox_dir / f"{normalized_agent}.json"
-        if not inbox_path.exists():
-            inbox_path.write_text("[]", encoding="utf-8")
-        # ensure_ascii output: characters are bytes.
-        self._team_projection_written[memo_key] = (fingerprint, time.monotonic(), len(serialized))
+    def _flush_team_projection_batch(self, batch: dict[str, list[tuple[str, str | None, dict[str, Any] | None]]]) -> None:
+        """Write each team config touched during restore once, and only if it changed."""
+        teams_written = 0
+        for team, upserts in batch.items():
+            try:
+                team_dir = Path.home() / ".claude" / "teams" / team
+                config_path = team_dir / "config.json"
+                team_dir.mkdir(parents=True, exist_ok=True)
+                payload = self._load_team_config_payload(config_path)
+                original = json.dumps(payload, sort_keys=True)
+                members = self._team_config_members(payload)
+                index: dict[str, int] = {}
+                for position, member in enumerate(members):
+                    index.setdefault(str(member.get("agentId") or "").strip(), position)
+                now_ms = int(time.time() * 1000)
+                for agent, child_session_id, obs_metadata in upserts:
+                    self._apply_team_projection(
+                        payload,
+                        members,
+                        index,
+                        team=team,
+                        agent=agent,
+                        child_session_id=child_session_id,
+                        obs_metadata=obs_metadata,
+                        now_ms=now_ms,
+                        keep_unchanged_stamps=True,
+                    )
+                payload["members"] = members
+                if json.dumps(payload, sort_keys=True) != original or not config_path.exists():
+                    serialized = json.dumps(payload, indent=2, ensure_ascii=True)
+                    config_path.write_text(serialized, encoding="utf-8")
+                    teams_written += 1
+                size = config_path.stat().st_size
+                stamp = time.monotonic()
+                for agent, child_session_id, obs_metadata in upserts:
+                    self._ensure_team_inbox_file(team_dir, agent)
+                    self._team_projection_written[(team, agent)] = (
+                        self._team_projection_fingerprint(child_session_id, obs_metadata),
+                        stamp,
+                        size,
+                    )
+            except Exception:
+                logger.warning("[restore] team config update failed team=%s", team, exc_info=True)
+        logger.info("[restore] team configs: %d touched, %d rewritten", len(batch), teams_written)
 
     @staticmethod
     def _team_projection_fingerprint(
@@ -6086,8 +6252,14 @@ class TelegramBot:
             completed_at=record.completed_at,
         )
 
-    def _register_team_worker_record(self, record: _ForkTaskRecord) -> None:
-        self._remove_team_worker_mappings_for_task(record.task_id)
+    def _register_team_worker_record(self, record: _ForkTaskRecord, *, restoring: bool = False) -> None:
+        if restoring:
+            # ops-1028.3: at restore each task_id is loaded once and only the key
+            # just set maps to it, so the O(n) mapping scan (5 s for 16k handles)
+            # would remove and re-add that one key. The stored row is still reset.
+            self._state_store.delete_team_worker_state_by_task_id(task_id=record.task_id)
+        else:
+            self._remove_team_worker_mappings_for_task(record.task_id)
         self._persist_task_handle_record(record)
         key = self._team_worker_key(record.team_name, record.agent_name)
         if key is not None:
@@ -14261,6 +14433,8 @@ class TelegramBot:
         output_file = self._record_output_file(record)
         if task is not None and not task.done():
             if block:
+                # ops-1028.3: a parent blocked here may admit its child over the CLI cap.
+                self._cli_parent_waits[task_id] = self._cli_parent_waits.get(task_id, 0) + 1
                 try:
                     await asyncio.wait_for(asyncio.shield(task), timeout / 1000.0)
                 except asyncio.TimeoutError:
@@ -14268,6 +14442,12 @@ class TelegramBot:
                         "content": [{"type": "text", "text": "<retrieval_status>timeout</retrieval_status>"}],
                         "tool_use_result": {"retrieval_status": "timeout", "task": None},
                     }
+                finally:
+                    remaining = self._cli_parent_waits.get(task_id, 1) - 1
+                    if remaining > 0:
+                        self._cli_parent_waits[task_id] = remaining
+                    else:
+                        self._cli_parent_waits.pop(task_id, None)
             else:
                 running_output = (record.result_text or "").strip() or self._record_output_snapshot(record).strip() or None
                 return self._build_fork_task_output_result(

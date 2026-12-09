@@ -6,7 +6,9 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import Iterator
 from pathlib import Path
 
 
@@ -171,6 +173,22 @@ class TelegramStateStore:
         if self._conn is None:
             raise RuntimeError("TelegramStateStore is not initialized")
         return self._conn
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Group writes into one commit (ops-1028.3: restore wrote ~50k rows one
+        autocommit at a time). Nested use joins the outer transaction."""
+        conn = self._require_conn()
+        if conn.in_transaction:
+            yield
+            return
+        conn.execute("BEGIN")
+        try:
+            yield
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
 
     @staticmethod
     def _decode_lineage_json(raw: object) -> tuple[str, ...] | None:
