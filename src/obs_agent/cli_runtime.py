@@ -227,7 +227,6 @@ def load_canary(path: Path) -> Canary:
         return Canary("invalid", detail="percentage")
     with _lock:
         _warned.pop(str(path), None)
-        _seen_paths.add(cli_path)
     runtime_id_for_path(cli_path)  # start hashing off-thread so the id is known by the first spawn
     return Canary(
         "valid",
@@ -440,6 +439,12 @@ def get_record(db_path: Path, session_id: str | None) -> RuntimeRecord | None:
     return RuntimeRecord(row[0], row[1], row[2], row[3]) if row else None
 
 
+def mark_used(cli_path: str) -> None:
+    """A session is being built on this canary binary: from now on its orphans are reapable."""
+    with _lock:
+        _seen_paths.add(cli_path)
+
+
 def put_record(
     db_path: Path,
     session_id: str,
@@ -460,6 +465,9 @@ def put_record(
     what keeps a percentage-drawn session sticky across resume builds whose
     reason is "resume stays on ...". ``created_at`` is set once.
     """
+    if cli_path:
+        with _lock:
+            _seen_paths.add(cli_path)  # a session built on it, whether or not the record below persists: reaper authority starts here
     try:
         conn = _connect(db_path, create=True)
         assert conn is not None
@@ -527,27 +535,19 @@ def inherit_record(source_session_id: str | None, new_session_id: str | None, *,
         logger.debug("obs-cli runtime inheritance failed", exc_info=True)
 
 
-REAPABLE_BASENAME = "obs-cli"
-
-
 def known_cli_paths(state_db_path: Path | str | None = None) -> frozenset[str]:
-    """Every canary binary path this process or a previous one has used.
+    """Every canary binary path an OBS process has actually started a CLI from.
 
     The orphan reaper matches argv[0] against these: the in-memory set covers
-    this process, the file covers the current selection, and the persisted
-    table covers a binary an earlier OBS process started, including after the
-    file was edited or removed (rollback).
+    this process and the persisted table covers a binary an earlier OBS process
+    started, including after the canary file was edited or removed (rollback).
+    A path that is only written in the canary file, and was never used by OBS,
+    gets no kill authority (obs-90.9.4 review): a wrong or hostile entry there
+    cannot make unrelated orphans reapable.
     """
     paths: set[str] = set()
     with _lock:
         paths.update(_seen_paths)
-    try:
-        raw = json.loads(canary_path(state_db_path).read_bytes())
-        value = raw.get("cli_path") if isinstance(raw, dict) else None
-        if isinstance(value, str) and os.path.isabs(value):
-            paths.add(value)
-    except (OSError, ValueError):
-        pass
     try:
         conn = _connect(runtime_db_path(state_db_path), create=False)
         if conn is not None:
@@ -557,9 +557,7 @@ def known_cli_paths(state_db_path: Path | str | None = None) -> frozenset[str]:
                 conn.close()
     except (sqlite3.Error, OSError) as exc:
         _warn_once(runtime_db_path(state_db_path), f"db:{exc.__class__.__name__}", f"obs-cli runtime records unreadable ({exc}); treating as empty")
-    # Kill authority only for an obs-cli binary: a mistyped or hostile canary path (say /usr/bin/python3)
-    # must never make unrelated orphans reapable (obs-90.9.4 review).
-    return frozenset(path for path in paths if os.path.basename(path) == REAPABLE_BASENAME)
+    return frozenset(paths)
 
 
 # --------------------------------------------------------------------------
