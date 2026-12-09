@@ -210,11 +210,13 @@ def load_canary(path: Path) -> Canary:
         or not os.path.isabs(cli_path)
         or not os.path.isfile(cli_path)
         or not os.access(cli_path, os.X_OK)
+        or not is_release_path(cli_path)
     ):
         _warn_once(
             path,
             f"cli:{cli_path!r}",
-            f"obs-cli canary cli_path {cli_path!r} is not an absolute executable file; using bundled {BUNDLED_RUNTIME}",
+            f"obs-cli canary cli_path {cli_path!r} is not an executable obs-cli release "
+            f"({RELEASES_ROOT}/<commit>/obs-cli); using bundled {BUNDLED_RUNTIME}",
         )
         return Canary("invalid", detail="cli_path")
     percentage = data.get("percentage", 0)
@@ -439,6 +441,24 @@ def get_record(db_path: Path, session_id: str | None) -> RuntimeRecord | None:
     return RuntimeRecord(row[0], row[1], row[2], row[3]) if row else None
 
 
+# A canary binary must be a pinned obs-cli release: <RELEASES_ROOT>/<commit>/obs-cli. That fixed,
+# OBS-owned location is what gives the orphan reaper its authority, as the bundled CLI's fixed SDK path
+# does for production's rule, so no selected arbitrary executable can make unrelated orphans reapable
+# (obs-90.9.4 review). The E2E harness may point it at its own tree with OBS_CLI_RELEASES_ROOT.
+RELEASES_ROOT = os.environ.get("OBS_CLI_RELEASES_ROOT", "/workspace/runtime/obs-cli/releases").rstrip("/")
+
+
+def is_release_path(cli_path: str) -> bool:
+    parts = os.path.normpath(cli_path).rsplit("/", 2)
+    return (
+        len(parts) == 3
+        and parts[0] == os.path.normpath(RELEASES_ROOT)
+        and bool(parts[1])
+        and parts[1] not in (".", "..")
+        and parts[2] == "obs-cli"
+    )
+
+
 def mark_used(cli_path: str) -> None:
     """A session is being built on this canary binary: from now on its orphans are reapable."""
     with _lock:
@@ -541,13 +561,21 @@ def known_cli_paths(state_db_path: Path | str | None = None) -> frozenset[str]:
     The orphan reaper matches argv[0] against these: the in-memory set covers
     this process and the persisted table covers a binary an earlier OBS process
     started, including after the canary file was edited or removed (rollback).
-    A path that is only written in the canary file, and was never used by OBS,
-    gets no kill authority (obs-90.9.4 review): a wrong or hostile entry there
-    cannot make unrelated orphans reapable.
+    The canary file's current path is included so a daemon that died between
+    spawning a CLI and its init still recognises the orphan. Only pinned obs-cli
+    release paths count (``is_release_path``), so no other executable ever
+    gains kill authority (obs-90.9.4 review).
     """
     paths: set[str] = set()
     with _lock:
         paths.update(_seen_paths)
+    try:
+        raw = json.loads(canary_path(state_db_path).read_bytes())
+        value = raw.get("cli_path") if isinstance(raw, dict) else None
+        if isinstance(value, str):
+            paths.add(value)  # covers a daemon that died after spawning but before the session's init
+    except (OSError, ValueError):
+        pass
     try:
         conn = _connect(runtime_db_path(state_db_path), create=False)
         if conn is not None:
@@ -557,7 +585,7 @@ def known_cli_paths(state_db_path: Path | str | None = None) -> frozenset[str]:
                 conn.close()
     except (sqlite3.Error, OSError) as exc:
         _warn_once(runtime_db_path(state_db_path), f"db:{exc.__class__.__name__}", f"obs-cli runtime records unreadable ({exc}); treating as empty")
-    return frozenset(paths)
+    return frozenset(path for path in paths if is_release_path(path))
 
 
 # --------------------------------------------------------------------------
