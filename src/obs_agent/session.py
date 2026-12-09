@@ -503,12 +503,12 @@ class SessionManager:
             # CLI another credential (obs-cli reads this key, OBS does not strip it) is never drawn.
             model=None if "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR" in env else clean_model,
         )
-        runtime = selection.runtime
         if selection.cli_path and not cli_runtime.mark_used(selection.cli_path, state_db):
             # Fail closed: a canary whose path cannot be persisted would be invisible to a restarted
             # reaper, so this build stays on the bundled CLI (obs-90.9.4 review).
             selection = dataclasses.replace(selection, runtime=cli_runtime.BUNDLED_RUNTIME, cli_path=None,
                                             reason="canary path not persisted; bundled")
+        runtime = selection.runtime
         if selection.cli_path:
             options.cli_path = selection.cli_path
         elif options.cli_path:  # a lane-wide OBS_CLI_PATH stays in force
