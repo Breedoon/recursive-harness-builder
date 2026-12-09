@@ -127,3 +127,32 @@ async def test_floating_limit_prompt_and_stop_hooks(lane):
     assert "prompt" in proof["events"], proof
     assert "stop_hook_stop" in proof["events"], proof
     assert "Stopped:" in turn.text, proof
+
+
+async def test_mcp_resource_tools_and_exa_search(lane):
+    """The vault's project MCP server (exa) is reachable end to end, and the MCP resource tools answer."""
+    nonce = _nonce()
+    topic = await lane.new_topic(f"obs90 mcp {nonce}")
+    first = await lane.turn(topic, f"Reply with exactly: READY-{nonce}")
+    assert f"READY-{nonce}" in first.text, first.messages
+    child = await _launch(lane, topic, first, {
+        "display_name": f"obs90 mcp {nonce}", "fork": False, "effort": "low",
+        "prompt": ("Call these tools once each, one after the other, and nothing else: first ListMcpResourcesTool with no "
+                   "arguments; then mcp__exa__web_search_exa with query \"Rust programming language\" and numResults 1. "
+                   f"Then reply exactly DONE-{nonce}.")}, nonce)
+    end = await lane.wait("turn_end", agent=child["agent_name"], after=child, timeout=240)
+    assert not end.get("failed") and end.get("session_id"), end
+    uses, results = {}, {}
+    for row in _jsonl_rows(lane, end["session_id"]):
+        content = (row.get("message") or {}).get("content")
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                uses[block.get("id")] = block.get("name")
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                results[block.get("tool_use_id")] = {"is_error": bool(block.get("is_error")),
+                                                     "text": str(block.get("content"))[:300]}
+    calls = [{"tool": uses.get(i), **r} for i, r in results.items()]
+    (lane.lane_dir / "state" / "obs90-mcp-proof.json").write_text(json.dumps({"calls": calls}))
+    by_tool = {c["tool"]: c for c in calls}
+    assert "ListMcpResourcesTool" in by_tool and not by_tool["ListMcpResourcesTool"]["is_error"], calls
+    assert "mcp__exa__web_search_exa" in by_tool and not by_tool["mcp__exa__web_search_exa"]["is_error"], calls
