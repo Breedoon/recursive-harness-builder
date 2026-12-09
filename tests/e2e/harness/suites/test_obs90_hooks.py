@@ -119,7 +119,11 @@ async def test_floating_limit_prompt_and_stop_hooks(lane):
     (limits / "claude-reserve.json").write_text(json.dumps(live))
     nonce = _nonce()
     topic = await lane.new_topic(f"obs90 reserve {nonce}")
-    turn = await lane.turn(topic, f"Reply with exactly: HELLO-{nonce}")
+    try:
+        turn = await lane.turn(topic, f"Reply with exactly: HELLO-{nonce}")
+    finally:
+        # The stop zone would deny every later test's tools and launches in this lane.
+        (limits / "claude-reserve.json").unlink(missing_ok=True)
     session = turn.end.get("session_id")
     events = [r for r in _decisions(lane) if r.get("session") == session]
     proof = {"events": [r.get("event") for r in events], "reply": turn.text[-400:], "failed": turn.end.get("failed")}
