@@ -88,8 +88,8 @@ def _record_cli_argv0(client) -> None:
         pid = client._transport._process.pid
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
         CLI_ARGV0S.append(raw.split(b"\0", 1)[0].decode("utf-8", "replace"))
-    except Exception:  # a transport without a /proc entry records nothing; a --cli-path run then fails
-        pass
+    except Exception as exc:  # an unverified process is recorded, so a --cli-path run fails on it
+        CLI_ARGV0S.append(f"<unreadable: {exc.__class__.__name__}>")
 
 
 class ClaudeSDKClient(_SDKClient):
