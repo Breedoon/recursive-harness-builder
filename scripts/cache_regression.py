@@ -29,6 +29,8 @@ Statuses
                   errors meanwhile -- probably provider overload, not the proxy;
                   rerun later before trusting a PASS
   SKIPPED         not run because the route kept returning provider errors
+  SETUP-INVALID   fixture/CLI identity precondition absent; inconclusive, never PASS
+  CHARACTERIZATION  separately reported Haiku recovery retention, not gate acceptance
 
 Exit status: 0 all PASS; 1 at least one FAIL; 2 no FAIL but some
 PROVIDER-ERROR/SKIPPED (inconclusive -- rerun that route later).
@@ -39,6 +41,8 @@ Examples
   # a scratch proxy you started from the working tree on another port
   .venv/bin/python scripts/cache_regression.py --base-url http://127.0.0.1:28942 \
       --log-dir /workspace/runtime/cache-proxy-scratch/new/requests
+  # Terra instead of the default Sol on the GPT route (coverage unchanged; recorded as models.codex)
+  .venv/bin/python scripts/cache_regression.py --codex-model terra
   # one route, a few scenarios
   .venv/bin/python scripts/cache_regression.py --providers anthropic ws_resume volatile_flip
 """
@@ -93,7 +97,8 @@ def identity(base_url: str) -> dict:
 def scenario_names(provider: str) -> list[str]:
     listing = subprocess.run([sys.executable, str(PREFIX_REPRO), "--list"],
                              capture_output=True, text=True, check=True).stdout
-    names = [ln.split()[0] for ln in listing.splitlines() if ln.strip()]
+    names = [ln.split()[0] for ln in listing.splitlines() if ln.strip()
+             and ln.split()[0] != "recovery_multi_haiku"]
     return [n for n in names if provider == "anthropic" or n not in ANTHROPIC_ONLY]
 
 
@@ -107,6 +112,8 @@ def run_one(args, provider: str, name: str, out_dir: Path) -> dict:
         cmd += ["--model", args.model]
     if getattr(args, "codex_model", None) and provider == "codex":  # None = prefix_repro's own default (sol)
         cmd += ["--model", args.codex_model]
+    if getattr(args, "cli_path", None) and provider == "anthropic":  # the canary applies to the Claude route only
+        cmd += ["--cli-path", args.cli_path]
     t0 = time.time()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True,
@@ -118,17 +125,23 @@ def run_one(args, provider: str, name: str, out_dir: Path) -> dict:
     res = {"scenario": name, "provider": provider, "seconds": round(time.time() - t0), "rc": rc}
     try:
         r = json.loads(json_out.read_text())[0]
-        res.update(status=r.get("status") or ("PASS" if r.get("ok") else "FAIL"),
+        res.update(status=r.get("status") or ("PASS" if r.get("ok") else "FAIL"), model=r.get("model"),
                    sessions=r.get("sessions") or [], error=r.get("error"),
                    provider_errors=len(r.get("provider_errors") or []),
                    bad_pairs=[{"b": p.get("b"), "class": p.get("class"), "ratio": p.get("ratio")}
                               for p in r.get("pairs", []) if not p.get("ok")],
-                   requests=r.get("requests") or [])
+                   requests=r.get("requests") or [], cli_argv0s=r.get("cli_argv0s") or [],
+                   cli_processes=r.get("cli_processes") or [], observed_shape=(r.get("meta") or {}).get("observed_shape"),
+                   retained_fraction=r.get("retained_fraction"))
         if res["status"] == "ERROR":  # driver error without upstream 5xx: treat as a failure
             res["status"] = "FAIL"
     except Exception:
         res.update(status="FAIL", error="no result written (runner crashed or was killed)",
                    sessions=[], provider_errors=0, bad_pairs=[], requests=[])
+    if provider == "anthropic" and name == "recovery_multi":
+        # This is always a separate report, never a gate scenario or a rerun
+        # capable of clearing recovery_multi's acceptance result.
+        res["haiku_characterization"] = run_one(args, provider, "recovery_multi_haiku", out_dir)
     return res
 
 
@@ -146,6 +159,9 @@ def _write_gate_report(out_dir: Path, *, args, ident: dict, live: str | None, re
                        overall: str) -> None:
     """gate.json: what scripts/cache_gate.py (vault-3px5) matches before a restart or merge."""
     code = ident.get("code") or _code_identity()
+    characterizations = [r["haiku_characterization"] for r in results if "haiku_characterization" in r]
+    characterizations += [r for r in results if r["scenario"] == "recovery_multi_haiku"]
+    results = [r for r in results if r["scenario"] != "recovery_multi_haiku"]
     providers_run = sorted({r["provider"] for r in results if r.get("status") != "SKIPPED"})
     route_ok = {p: all(r.get("status") == "PASS" for r in results if r["provider"] == p)
                 for p in {r["provider"] for r in results}}
@@ -164,17 +180,26 @@ def _write_gate_report(out_dir: Path, *, args, ident: dict, live: str | None, re
     report = {
         "result": overall,
         "scenario_results": scenario_results,
+        "characterizations": characterizations,
         "scenario_failures": scenario_failures,
         # every route that actually ran; the gate refuses a report missing either required route
         "providers": providers_run,
         "providers_all_pass": sorted(p for p, ok in route_ok.items() if ok),
+        # the model each route actually ran (what prefix_repro.py resolved and used); recorded only, the
+        # gate (cache_gate.py) does not match on it. A route with mixed models lists them all, sorted.
+        "models": {p: "+".join(sorted({r["model"] for r in results if r["provider"] == p and r.get("model")}))
+                   or None for p in providers_run},
         "scenarios": "all" if not args.scenarios else list(args.scenarios),
         "code": code,
         "proxy_source": live,
         "base_url": args.base_url,
+        # None = every scenario ran the bundled CLI (the admission gate); a path = a canary run on the Claude route
+        "cli_path": getattr(args, "cli_path", None),
         "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
-    (out_dir / "gate.json").write_text(json.dumps(report, indent=1))
+    # A canary run (--cli-path) is evidence about obs-cli, not the admission gate: it never writes gate.json.
+    gate_name = "gate-canary.json" if report["cli_path"] else "gate.json"
+    (out_dir / gate_name).write_text(json.dumps(report, indent=1))
 
 
 def main(argv=None) -> int:
@@ -184,10 +209,15 @@ def main(argv=None) -> int:
     ap.add_argument("--base-url", default=DEFAULT_BASE_URL)
     ap.add_argument("--log-dir", default=DEFAULT_LOG_DIR,
                     help="the request log dir OF THE PROXY UNDER TEST (scratch proxies have their own)")
-    ap.add_argument("--model", default=None, help="Claude model for the anthropic route (default: harness Haiku)")
+    ap.add_argument("--model", default=None, help="Claude model for the anthropic route (default: Haiku, "
+                    "except recovery_multi acceptance uses qualified production Opus)")
     ap.add_argument("--codex-model", default=None,
-                    help="GPT model for the codex route, for example luna (default: prefix_repro.py's own "
-                         "default, sol); passed to every codex-route run (ported from obs-22.86, 5adcd33)")
+                    help="GPT model for the codex route, for example terra (default: prefix_repro.py's own "
+                         "default, sol); passed to every codex-route run, reruns included, and recorded as "
+                         "models.codex in the report")
+    ap.add_argument("--cli-path", default=None,
+                    help="run the anthropic route's scenarios on this CLI executable (an obs-cli canary "
+                         "gate); the argv[0] each process had is asserted and recorded. Default: bundled.")
     ap.add_argument("--threshold", type=float, default=0.95)
     ap.add_argument("--scenario-timeout", type=int, default=600)
     ap.add_argument("--max-provider-errors", type=int, default=2,
@@ -235,12 +265,17 @@ def main(argv=None) -> int:
             elif res["status"] == "PROVIDER-ERROR":
                 extra = f"  upstream 5xx: {res['provider_errors']}"
             print(f"[{provider}] {name:20s} {res['status']:14s} {res['seconds']:4d}s{extra}", flush=True)
+            if "haiku_characterization" in res:
+                char = res["haiku_characterization"]
+                print(f"[{provider}] recovery_multi_haiku {char['status']} "
+                      f"retained_fraction={char.get('retained_fraction')} (not gate acceptance)", flush=True)
             (out_dir / "results.json").write_text(json.dumps(results, indent=1))
 
     (out_dir / "results.json").write_text(json.dumps(results, indent=1))
     # session ids of this run, so fleet tallies can exclude harness traffic
     (out_dir / "harness_sessions.txt").write_text(
-        "\n".join(s for r in results for s in r.get("sessions", [])) + "\n")
+        "\n".join(s for r in results for sample in (r, r.get("haiku_characterization", {}))
+                  for s in sample.get("sessions", [])) + "\n")
 
     counts: dict[str, int] = {}
     for r in results:
@@ -248,16 +283,17 @@ def main(argv=None) -> int:
     print("\nSUMMARY " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) + f"   (files: {out_dir})")
     fails = [r for r in results if r["status"] == "FAIL"]
     overall = ("FAIL" if fails else "INCONCLUSIVE"
-               if any(r["status"] in ("PROVIDER-ERROR", "SKIPPED") for r in results) else "PASS")
+               if any(r["status"] in ("PROVIDER-ERROR", "SKIPPED", "SETUP-INVALID", "CHARACTERIZATION") for r in results) else "PASS")
     _write_gate_report(out_dir, args=args, ident=ident, live=live, results=results, overall=overall)
     if fails:
         print("RESULT: FAIL -- cache-prefix regression. For each bad pair run:\n"
               f"  .venv/bin/python scripts/prefix_diff.py --log-dir {args.log_dir} --prev-any <request id>\n"
               "  (or prefix_diff.py <earlier req id> <later req id>) and read the first divergence.")
         return 1
-    if any(r["status"] in ("PROVIDER-ERROR", "SKIPPED") for r in results):
-        print("RESULT: INCONCLUSIVE -- no cache FAIL, but some scenarios hit provider errors or were "
-              "skipped. Rerun that route later; do not call it a PASS.")
+    if any(r["status"] in ("PROVIDER-ERROR", "SKIPPED", "SETUP-INVALID", "CHARACTERIZATION") for r in results):
+        print("RESULT: INCONCLUSIVE -- no cache FAIL, but a scenario had provider errors, was "
+              "skipped, had an invalid fixture, or was characterization only. Inspect the recorded result; "
+              "do not call it a gate PASS.")
         return 2
     print("RESULT: PASS")
     return 0
