@@ -6109,6 +6109,9 @@ class TelegramBot:
                                recovery_session_id, exc)
         _event_tap.emit_route("recovery", self, state.route, state=state, source=source, outcome="forked", old_session_id=session_id, session_id=recovery_session_id, reason=target.health.unsafe_tail_reason)
 
+        _event_tap.emit_route("recovery", self, state.route, state=state, source=source, outcome="forked",
+                              old_session_id=session_id, session_id=recovery_session_id,
+                              reason=target.health.unsafe_tail_reason)
         self._set_session_head(session_id=session_id, jsonl_uuid=target.target_uuid)
         self._set_session_head(session_id=recovery_session_id, jsonl_uuid=target.target_uuid)
         await self._activate_route_session(state, recovery_session_id)
