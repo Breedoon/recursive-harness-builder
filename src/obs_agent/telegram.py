@@ -6109,6 +6109,7 @@ class TelegramBot:
             except OSError as exc:
                 logger.warning("[refusal_loop] could not record the streak for session_id=%s: %s",
                                recovery_session_id, exc)
+        _event_tap.emit_route("recovery", self, state.route, state=state, source=source, outcome="forked", old_session_id=session_id, session_id=recovery_session_id, reason=target.health.unsafe_tail_reason)
 
         _event_tap.emit_route("recovery", self, state.route, state=state, source=source, outcome="forked",
                               old_session_id=session_id, session_id=recovery_session_id,
