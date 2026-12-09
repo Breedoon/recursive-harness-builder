@@ -527,6 +527,9 @@ def inherit_record(source_session_id: str | None, new_session_id: str | None, *,
         logger.debug("obs-cli runtime inheritance failed", exc_info=True)
 
 
+REAPABLE_BASENAME = "obs-cli"
+
+
 def known_cli_paths(state_db_path: Path | str | None = None) -> frozenset[str]:
     """Every canary binary path this process or a previous one has used.
 
@@ -554,7 +557,9 @@ def known_cli_paths(state_db_path: Path | str | None = None) -> frozenset[str]:
                 conn.close()
     except (sqlite3.Error, OSError) as exc:
         _warn_once(runtime_db_path(state_db_path), f"db:{exc.__class__.__name__}", f"obs-cli runtime records unreadable ({exc}); treating as empty")
-    return frozenset(paths)
+    # Kill authority only for an obs-cli binary: a mistyped or hostile canary path (say /usr/bin/python3)
+    # must never make unrelated orphans reapable (obs-90.9.4 review).
+    return frozenset(path for path in paths if os.path.basename(path) == REAPABLE_BASENAME)
 
 
 # --------------------------------------------------------------------------
