@@ -933,8 +933,9 @@ class TelegramBot:
         self._schedule_poller_task: asyncio.Task | None = None
         self._idle_evict_task: asyncio.Task | None = None
         self._cli_slots_pending = 0
-        self._cli_priority_waiters = 0
-        self._cli_aged_local_waiters = 0
+        # Starts waiting at the CLI cap: sequence -> (wait start, monotonic; priority).
+        self._cli_waiters: dict[int, tuple[float, bool]] = {}
+        self._cli_waiter_seq = 0
         self._cli_overflow_pending = 0
         # task_id -> AgentTaskOutput(block=true) calls waiting on that child now.
         self._cli_parent_waits: dict[str, int] = {}
@@ -3382,12 +3383,24 @@ class TelegramBot:
             return False
         return self._cli_parent_waits.get(task_id, 0) > 0
 
+    def _cli_waiter_may_take_slot(self, token: int, now: float, valve_seconds: float) -> bool:
+        """Who gets a free slot: starts that have waited the valve time go first, oldest
+        first, whatever their model, so neither hosted nor local work can starve. Among
+        the rest, hosted or user-facing starts go before local ones."""
+        since, priority = self._cli_waiters[token]
+        aged = [(start, seq) for seq, (start, _) in self._cli_waiters.items() if now - start >= valve_seconds]
+        if aged:
+            return min(aged) == (since, token)
+        if priority:
+            return True
+        return not any(is_priority for _, is_priority in self._cli_waiters.values())
+
     async def _acquire_cli_slot(self, state: TelegramSessionState):
         """Admit CLI starts under a real ceiling (ops-1028.3, vault-twd7d).
 
         Active CLIs and admitted-but-unconnected starts count toward the cap. A free
-        slot goes to hosted or user-facing starts first; a local start that has
-        waited the valve time goes ahead of them, so local work still progresses.
+        slot goes first to starts that have waited the valve time, oldest first, then
+        to hosted or user-facing starts, then to local ones (_cli_waiter_may_take_slot).
         Nothing starts beyond the cap except Daniel's and Pati's own messages and a
         child whose parent is blocked on it in AgentTaskOutput (Daniel 2026-12-09
         00:18Z: "20 is a conservative limit"); that child goes over only while host
@@ -3401,8 +3414,10 @@ class TelegramBot:
             "new_chat_guard.py" in str(state.session_manager.user_hooks or "")
         )
         priority = not _maint.is_local_model(model) or user_facing
-        priority_registered = False
-        aged_registered = False
+        valve_seconds = float(
+            getattr(self._config, "claude_cap_overflow_after_seconds", _CLI_CAP_MAX_WAIT_SECONDS)
+        )
+        token: int | None = None
         overflow_reserved = False
         waited_since: float | None = None
         overflow_refusal_logged = False
@@ -3416,34 +3431,24 @@ class TelegramBot:
                     if waited_since is not None or active + self._cli_slots_pending >= cap:
                         logger.warning("[cli_cap] direct human message on route=%s bypasses the cap", state.route)
                     break
-                if priority and not priority_registered:
-                    self._cli_priority_waiters += 1
-                    priority_registered = True
                 now = time.monotonic()
-                valve_due = waited_since is not None and now - waited_since >= float(
-                    getattr(self._config, "claude_cap_overflow_after_seconds", _CLI_CAP_MAX_WAIT_SECONDS)
-                )
-                if not priority and valve_due and not aged_registered:
-                    self._cli_aged_local_waiters += 1
-                    aged_registered = True
+                if token is None:
+                    self._cli_waiter_seq += 1
+                    token = self._cli_waiter_seq
+                    self._cli_waiters[token] = (now, priority)
                 active = sum(
                     1 for other in self._states_by_route.values()
                     if other is not state and self._is_active_cli_state(other)
                 )
                 full = active + self._cli_slots_pending >= cap
-                # Aged local starts go ahead of fresh priority ones, but a priority
-                # start that has itself waited the valve time is not held behind them.
-                if not full and (
-                    (priority and (valve_due or not self._cli_aged_local_waiters))
-                    or (not priority and (valve_due or not self._cli_priority_waiters))
-                ):
+                if not full and self._cli_waiter_may_take_slot(token, now, valve_seconds):
                     break
                 if waited_since is None:
                     waited_since = now
                     logger.warning(
                         "[cli_cap] cap=%d active=%d pending=%d; start on route=%s waits "
-                        "(model=%s priority=%s priority_waiters=%d)",
-                        cap, active, self._cli_slots_pending, state.route, model, priority, self._cli_priority_waiters,
+                        "(model=%s priority=%s waiting=%d)",
+                        cap, active, self._cli_slots_pending, state.route, model, priority, len(self._cli_waiters),
                     )
                 if (
                     full
@@ -3471,10 +3476,8 @@ class TelegramBot:
                         )
                 await asyncio.sleep(_CLI_CAP_WAIT_SECONDS)
         finally:
-            if priority_registered:
-                self._cli_priority_waiters -= 1
-            if aged_registered:
-                self._cli_aged_local_waiters -= 1
+            if token is not None:
+                self._cli_waiters.pop(token, None)
         if waited_since is not None:
             logger.info("[cli_cap] start on route=%s admitted after %.1fs", state.route, time.monotonic() - waited_since)
         self._cli_slots_pending += 1

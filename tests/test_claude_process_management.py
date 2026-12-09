@@ -606,7 +606,7 @@ async def test_child_of_an_idle_parent_waits_for_a_slot(bot, monkeypatch):
     waiter.cancel()
     with pytest.raises(asyncio.CancelledError):
         await waiter
-    assert bot._cli_priority_waiters == 0 and bot._cli_slots_pending == 0
+    assert bot._cli_waiters == {} and bot._cli_slots_pending == 0
 
 
 @pytest.mark.asyncio
@@ -708,20 +708,45 @@ async def test_blocking_task_output_on_a_self_parented_record_does_not_count(bot
     await asyncio.wait_for(waiter, 1)
 
 
-@pytest.mark.asyncio
-async def test_aged_hosted_start_is_not_held_behind_aged_local_ones(bot, monkeypatch):
-    _cap_setup(bot, monkeypatch, valve=0.03)
+async def _two_waiters(bot, monkeypatch, first_model, second_model, gap):
+    """Queue two starts ``gap`` seconds apart behind a busy slot, free it, return who went first."""
     busy_route, _ = _idle_route(bot, 1, idle_for=600, busy=True)
     parent_route, _ = _idle_route(bot, 9, idle_for=600, busy=False)
-    hosted, _ = _child_of(bot, parent_route, 3, model="opus")
+    first, _ = _child_of(bot, parent_route, 2, model=first_model)
+    second, _ = _child_of(bot, parent_route, 3, model=second_model)
     monkeypatch.setattr("obs_agent.telegram._maint.is_local_model", lambda model: model == "glm")
-    bot._cli_aged_local_waiters = 1  # a stream of aged local starts is always waiting
-
-    hosted_waiter = asyncio.create_task(bot._acquire_cli_slot(hosted))
-    await asyncio.sleep(0.1)  # past the valve wait
+    first_waiter = asyncio.create_task(bot._acquire_cli_slot(first))
+    await asyncio.sleep(gap)
+    second_waiter = asyncio.create_task(bot._acquire_cli_slot(second))
+    await asyncio.sleep(0.03)
     bot._states_by_route[busy_route].busy = False
-    (await asyncio.wait_for(hosted_waiter, 1))()
-    bot._cli_aged_local_waiters = 0
+    done, _ = await asyncio.wait({first_waiter, second_waiter}, return_when=asyncio.FIRST_COMPLETED)
+    winner = "first" if first_waiter in done else "second"
+    loser = second_waiter if winner == "first" else first_waiter
+    await asyncio.sleep(0.05)
+    assert not loser.done(), "only one start may take the one free slot"
+    (done.pop().result())()
+    (await asyncio.wait_for(loser, 1))()
+    assert bot._cli_waiters == {}
+    return winner
+
+
+@pytest.mark.asyncio
+async def test_aged_local_start_goes_before_a_fresh_hosted_one(bot, monkeypatch):
+    _cap_setup(bot, monkeypatch, valve=0.1)
+    assert await _two_waiters(bot, monkeypatch, "glm", "opus", gap=0.15) == "first"
+
+
+@pytest.mark.asyncio
+async def test_aged_starts_go_oldest_first_hosted_before_local(bot, monkeypatch):
+    _cap_setup(bot, monkeypatch, valve=0.02)
+    assert await _two_waiters(bot, monkeypatch, "opus", "glm", gap=0.05) == "first"
+
+
+@pytest.mark.asyncio
+async def test_aged_starts_go_oldest_first_local_before_hosted(bot, monkeypatch):
+    _cap_setup(bot, monkeypatch, valve=0.02)
+    assert await _two_waiters(bot, monkeypatch, "glm", "opus", gap=0.05) == "first"
 
 
 @pytest.mark.asyncio
