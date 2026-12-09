@@ -90,3 +90,40 @@ async def test_command_hooks_and_sdk_hook(lane):
     assert any(not r["is_error"] and f"HOOKED-{nonce}" in r["text"] for r in results), proof
     # 2.1.59 replaces the guard's reason with a generic line; obs-cli passes it through. Both are a refusal.
     assert any(r["is_error"] and ("obs90 probe" in r["text"] or "denied this tool" in r["text"]) for r in results), proof
+
+
+def _decisions(lane):
+    path = lane.lane_dir / "state" / "ops-limits" / "claude-reserve-decisions.jsonl"
+    rows = []
+    if path.exists():
+        for line in path.read_text().splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+    return rows
+
+
+async def test_floating_limit_prompt_and_stop_hooks(lane):
+    """Acceptance for the floating Claude limit (claude_reserve.py, ops-981) on the lane's own copy of the vault:
+    with the lane's reserve reading put in the stop zone, the UserPromptSubmit hook records the turn and the Stop
+    hook sends the turn back once with the stop line, so the reply carries it."""
+    import datetime as dt
+
+    now = dt.datetime.now(dt.timezone.utc)
+    live = {"mode": "enforce", "remaining_percent": 1.0, "resets_at": (now + dt.timedelta(days=2)).isoformat(),
+            "observed_at": now.isoformat(), "rate_pp_h": 0.264, "grants_unspent_pp": 0.0, "committed": [],
+            "committed_sessions": [], "helper_teams": [], "zone": "stop"}
+    limits = lane.lane_dir / "state" / "ops-limits"
+    limits.mkdir(parents=True, exist_ok=True)
+    (limits / "claude-reserve.json").write_text(json.dumps(live))
+    nonce = _nonce()
+    topic = await lane.new_topic(f"obs90 reserve {nonce}")
+    turn = await lane.turn(topic, f"Reply with exactly: HELLO-{nonce}")
+    session = turn.end.get("session_id")
+    events = [r for r in _decisions(lane) if r.get("session") == session]
+    proof = {"events": [r.get("event") for r in events], "reply": turn.text[-400:], "failed": turn.end.get("failed")}
+    (lane.lane_dir / "state" / "obs90-reserve-proof.json").write_text(json.dumps(proof))
+    assert "prompt" in proof["events"], proof
+    assert "stop_hook_stop" in proof["events"], proof
+    assert "Stopped:" in turn.text, proof
