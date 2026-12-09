@@ -156,3 +156,25 @@ async def test_mcp_resource_tools_and_exa_search(lane):
     by_tool = {c["tool"]: c for c in calls}
     assert "ListMcpResourcesTool" in by_tool and not by_tool["ListMcpResourcesTool"]["is_error"], calls
     assert "mcp__exa__web_search_exa" in by_tool and not by_tool["mcp__exa__web_search_exa"]["is_error"], calls
+
+
+async def test_blocked_prompt_ends_the_turn(lane):
+    """A UserPromptSubmit command hook that blocks (exit 2) ends that turn instead of stranding it, and the
+    next message gets a normal reply in the same conversation."""
+    path = lane.lane_dir / "vault" / ".claude" / "settings.json"
+    data = json.loads(path.read_text())
+    data.setdefault("hooks", {}).setdefault("UserPromptSubmit", []).append({"hooks": [{
+        "type": "command", "timeout": 5,
+        "command": "grep -q BLOCKME && { echo 'obs90 probe: prompt blocked' >&2; exit 2; }; exit 0"}]})
+    path.write_text(json.dumps(data, indent=2))
+    nonce = _nonce()
+    topic = await lane.new_topic(f"obs90 block {nonce}")
+    first = await lane.turn(topic, f"Reply with exactly: READY-{nonce}")
+    assert f"READY-{nonce}" in first.text, first.messages
+    blocked = await lane.turn(topic, f"BLOCKME Reply with exactly: LEAKED-{nonce}")
+    assert f"LEAKED-{nonce}" not in blocked.text, blocked.messages
+    after = await lane.turn(topic, f"Reply with exactly: AFTER-{nonce}")
+    proof = {"blocked_end": {k: blocked.end.get(k) for k in ("failed", "subtype", "turns")},
+             "blocked_text": blocked.text[-300:], "after_same_session": after.end.get("session_id") == first.end.get("session_id")}
+    (lane.lane_dir / "state" / "obs90-block-proof.json").write_text(json.dumps(proof))
+    assert f"AFTER-{nonce}" in after.text, proof
