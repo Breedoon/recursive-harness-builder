@@ -459,13 +459,14 @@ def is_release_path(cli_path: str) -> bool:
     )
 
 
-def mark_used(cli_path: str, db_path: Path | str | None = None) -> None:
+def mark_used(cli_path: str, db_path: Path | str | None = None) -> bool:
     """A session is being built on this canary binary: from now on its orphans are reapable.
 
     The path is persisted to ``cli_path_seen`` here, before the CLI spawns and independently of a
     session id, so a daemon that dies before the session's init and restarts after the canary file
-    was edited or removed still recognises the orphan (obs-90.9.4 review). A failed write is warned
-    once and leaves the in-memory mark; the build itself never fails on it.
+    was edited or removed still recognises the orphan (obs-90.9.4 review). Returns False when the
+    path could not be persisted; the caller then builds on the bundled CLI instead, so no canary
+    process ever runs untracked. The build itself never fails on it.
     """
     with _lock:
         _seen_paths.add(cli_path)
@@ -482,8 +483,10 @@ def mark_used(cli_path: str, db_path: Path | str | None = None) -> None:
                     )
             finally:
                 conn.close()
+            return True
     except (sqlite3.Error, OSError) as exc:
-        _warn_once(target, f"seen:{exc.__class__.__name__}", f"obs-cli canary path not persisted ({exc}); orphans of it are recognised by this process only")
+        _warn_once(target, f"seen:{exc.__class__.__name__}", f"obs-cli canary path not persisted ({exc}); using bundled {BUNDLED_RUNTIME}")
+    return False
 
 
 def put_record(
