@@ -39,6 +39,8 @@ Examples
   # a scratch proxy you started from the working tree on another port
   .venv/bin/python scripts/cache_regression.py --base-url http://127.0.0.1:28942 \
       --log-dir /workspace/runtime/cache-proxy-scratch/new/requests
+  # Terra instead of the default Sol on the GPT route (coverage unchanged; recorded as models.codex)
+  .venv/bin/python scripts/cache_regression.py --codex-model terra
   # one route, a few scenarios
   .venv/bin/python scripts/cache_regression.py --providers anthropic ws_resume volatile_flip
 """
@@ -107,6 +109,8 @@ def run_one(args, provider: str, name: str, out_dir: Path) -> dict:
         cmd += ["--model", args.model]
     if getattr(args, "codex_model", None) and provider == "codex":  # None = prefix_repro's own default (sol)
         cmd += ["--model", args.codex_model]
+    if getattr(args, "cli_path", None) and provider == "anthropic":  # the canary applies to the Claude route only
+        cmd += ["--cli-path", args.cli_path]
     t0 = time.time()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True,
@@ -118,12 +122,12 @@ def run_one(args, provider: str, name: str, out_dir: Path) -> dict:
     res = {"scenario": name, "provider": provider, "seconds": round(time.time() - t0), "rc": rc}
     try:
         r = json.loads(json_out.read_text())[0]
-        res.update(status=r.get("status") or ("PASS" if r.get("ok") else "FAIL"),
+        res.update(status=r.get("status") or ("PASS" if r.get("ok") else "FAIL"), model=r.get("model"),
                    sessions=r.get("sessions") or [], error=r.get("error"),
                    provider_errors=len(r.get("provider_errors") or []),
                    bad_pairs=[{"b": p.get("b"), "class": p.get("class"), "ratio": p.get("ratio")}
                               for p in r.get("pairs", []) if not p.get("ok")],
-                   requests=r.get("requests") or [])
+                   requests=r.get("requests") or [], cli_argv0s=r.get("cli_argv0s") or [])
         if res["status"] == "ERROR":  # driver error without upstream 5xx: treat as a failure
             res["status"] = "FAIL"
     except Exception:
@@ -168,13 +172,21 @@ def _write_gate_report(out_dir: Path, *, args, ident: dict, live: str | None, re
         # every route that actually ran; the gate refuses a report missing either required route
         "providers": providers_run,
         "providers_all_pass": sorted(p for p, ok in route_ok.items() if ok),
+        # the model each route actually ran (what prefix_repro.py resolved and used); recorded only, the
+        # gate (cache_gate.py) does not match on it. A route with mixed models lists them all, sorted.
+        "models": {p: "+".join(sorted({r["model"] for r in results if r["provider"] == p and r.get("model")}))
+                   or None for p in providers_run},
         "scenarios": "all" if not args.scenarios else list(args.scenarios),
         "code": code,
         "proxy_source": live,
         "base_url": args.base_url,
+        # None = every scenario ran the bundled CLI (the admission gate); a path = a canary run on the Claude route
+        "cli_path": getattr(args, "cli_path", None),
         "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
-    (out_dir / "gate.json").write_text(json.dumps(report, indent=1))
+    # A canary run (--cli-path) is evidence about obs-cli, not the admission gate: it never writes gate.json.
+    gate_name = "gate-canary.json" if report["cli_path"] else "gate.json"
+    (out_dir / gate_name).write_text(json.dumps(report, indent=1))
 
 
 def main(argv=None) -> int:
@@ -188,6 +200,9 @@ def main(argv=None) -> int:
     ap.add_argument("--codex-model", default=None,
                     help="GPT model for the codex route, for example luna (default: prefix_repro.py's own "
                          "default, sol); passed to every codex-route run (ported from obs-22.86, 5adcd33)")
+    ap.add_argument("--cli-path", default=None,
+                    help="run the anthropic route's scenarios on this CLI executable (an obs-cli canary "
+                         "gate); the argv[0] each process had is asserted and recorded. Default: bundled.")
     ap.add_argument("--threshold", type=float, default=0.95)
     ap.add_argument("--scenario-timeout", type=int, default=600)
     ap.add_argument("--max-provider-errors", type=int, default=2,
