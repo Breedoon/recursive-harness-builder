@@ -3370,26 +3370,17 @@ class TelegramBot:
             state.busy or state.hook_state.execution_active
         )
 
-    def _parent_waiting_on_child(self, state: TelegramSessionState, *, valve_due: bool) -> bool:
-        """True when this start is a child whose parent is waiting on it.
+    def _parent_waiting_on_child(self, state: TelegramSessionState) -> bool:
+        """True when this start is a child whose parent is blocked on it right now.
 
-        The parent is blocked in AgentTaskOutput(block=true) on this child now, or,
-        once the valve wait has passed, it is still mid-turn holding a CLI (it may
-        wait by other means). This is the deadlock the old valve guarded: a working
-        parent holding a slot while its child needs one.
+        Only the launching parent's own AgentTaskOutput(block=true) on this child
+        counts (``_fork_task_output`` records it). A parent that is merely mid-turn
+        does not: it may be doing unrelated work (review of ops-1028.3).
         """
         task_id = self._fork_task_by_child_route.get(state.route)
         if not task_id:
             return False
-        if self._cli_parent_waits.get(task_id, 0) > 0:
-            return True
-        if not valve_due:
-            return False
-        record = self._fork_tasks_by_id.get(task_id)
-        if record is None or record.parent_route == state.route:
-            return False
-        parent_state = self._get_state(record.parent_route, create=False)
-        return parent_state is not None and self._is_active_cli_state(parent_state)
+        return self._cli_parent_waits.get(task_id, 0) > 0
 
     async def _acquire_cli_slot(self, state: TelegramSessionState):
         """Admit CLI starts under a real ceiling (ops-1028.3, vault-twd7d).
@@ -3398,9 +3389,9 @@ class TelegramBot:
         slot goes to hosted or user-facing starts first; a local start that has
         waited the valve time goes ahead of them, so local work still progresses.
         Nothing starts beyond the cap except Daniel's and Pati's own messages and a
-        child whose parent is waiting on it (Daniel 2026-12-09 00:18Z: "20 is a
-        conservative limit"); that child goes over only while host and container
-        memory meet the floor, one over-cap start connecting at a time.
+        child whose parent is blocked on it in AgentTaskOutput (Daniel 2026-12-09
+        00:18Z: "20 is a conservative limit"); that child goes over only while host
+        and container memory meet the floor, one over-cap start connecting at a time.
         """
         cap = int(getattr(self._config, "claude_live_process_cap", 0) or 0)
         if cap <= 0:
@@ -3440,8 +3431,10 @@ class TelegramBot:
                     if other is not state and self._is_active_cli_state(other)
                 )
                 full = active + self._cli_slots_pending >= cap
+                # Aged local starts go ahead of fresh priority ones, but a priority
+                # start that has itself waited the valve time is not held behind them.
                 if not full and (
-                    (priority and not self._cli_aged_local_waiters)
+                    (priority and (valve_due or not self._cli_aged_local_waiters))
                     or (not priority and (valve_due or not self._cli_priority_waiters))
                 ):
                     break
@@ -3455,7 +3448,7 @@ class TelegramBot:
                 if (
                     full
                     and not self._cli_overflow_pending
-                    and self._parent_waiting_on_child(state, valve_due=valve_due)
+                    and self._parent_waiting_on_child(state)
                 ):
                     floor = float(getattr(self._config, "claude_cap_overflow_min_available_gib", 16.0) or 0.0)
                     available = _available_memory_gib()
@@ -5857,6 +5850,7 @@ class TelegramBot:
     def _flush_team_projection_batch(self, batch: dict[str, list[tuple[str, str | None, dict[str, Any] | None]]]) -> None:
         """Write each team config touched during restore once, and only if it changed."""
         teams_written = 0
+        failures: list[tuple[str, Exception]] = []
         for team, upserts in batch.items():
             try:
                 team_dir = Path.home() / ".claude" / "teams" / team
@@ -5895,9 +5889,17 @@ class TelegramBot:
                         stamp,
                         size,
                     )
-            except Exception:
-                logger.warning("[restore] team config update failed team=%s", team, exc_info=True)
+            except Exception as exc:
+                # The old per-handle path let a filesystem error stop startup; keep that,
+                # but finish the other teams first so one bad team does not hide the rest.
+                logger.error("[restore] team config update failed team=%s", team, exc_info=True)
+                failures.append((team, exc))
         logger.info("[restore] team configs: %d touched, %d rewritten", len(batch), teams_written)
+        if failures:
+            raise RuntimeError(
+                f"restore: {len(failures)} team config(s) could not be written: "
+                + ", ".join(team for team, _ in failures)
+            ) from failures[0][1]
 
     @staticmethod
     def _team_projection_fingerprint(
@@ -14433,8 +14435,11 @@ class TelegramBot:
         output_file = self._record_output_file(record)
         if task is not None and not task.done():
             if block:
-                # ops-1028.3: a parent blocked here may admit its child over the CLI cap.
-                self._cli_parent_waits[task_id] = self._cli_parent_waits.get(task_id, 0) + 1
+                # ops-1028.3: the launching parent blocked here may admit its child over
+                # the CLI cap; any other caller waits like everyone else.
+                parent_waiting = route == record.parent_route and route != record.child_route
+                if parent_waiting:
+                    self._cli_parent_waits[task_id] = self._cli_parent_waits.get(task_id, 0) + 1
                 try:
                     await asyncio.wait_for(asyncio.shield(task), timeout / 1000.0)
                 except asyncio.TimeoutError:
@@ -14443,11 +14448,12 @@ class TelegramBot:
                         "tool_use_result": {"retrieval_status": "timeout", "task": None},
                     }
                 finally:
-                    remaining = self._cli_parent_waits.get(task_id, 1) - 1
-                    if remaining > 0:
-                        self._cli_parent_waits[task_id] = remaining
-                    else:
-                        self._cli_parent_waits.pop(task_id, None)
+                    if parent_waiting:
+                        remaining = self._cli_parent_waits.get(task_id, 1) - 1
+                        if remaining > 0:
+                            self._cli_parent_waits[task_id] = remaining
+                        else:
+                            self._cli_parent_waits.pop(task_id, None)
             else:
                 running_output = (record.result_text or "").strip() or self._record_output_snapshot(record).strip() or None
                 return self._build_fork_task_output_result(

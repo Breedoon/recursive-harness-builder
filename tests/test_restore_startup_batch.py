@@ -201,3 +201,43 @@ async def test_restore_failure_rolls_back_the_row_writes(config, monkeypatch):
         await bot.initialize_runtime()
     assert bot._team_projection_batch is None
     assert [tuple(r) for r in _rows(config, "task_handle_state")] == before
+
+
+def test_transaction_rolls_back_when_commit_fails(tmp_path):
+    from obs_agent.telegram_state_store import TelegramStateStore
+
+    store = TelegramStateStore(tmp_path / "s.sqlite3")
+    store.initialize()
+    conn = store._require_conn()
+    conn.execute("CREATE TABLE t (x INTEGER)")
+    conn.execute("CREATE TABLE p (id INTEGER PRIMARY KEY)")
+    conn.execute("CREATE TABLE c (pid INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)")
+    conn.execute("PRAGMA foreign_keys=ON")
+    with pytest.raises(sqlite3.IntegrityError):
+        with store.transaction():
+            conn.execute("INSERT INTO t VALUES (1)")
+            conn.execute("INSERT INTO c VALUES (99)")  # the deferred check fails at COMMIT
+    assert not conn.in_transaction
+    assert conn.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 0
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_team_config_write_stops_startup_after_the_other_teams(config, monkeypatch):
+    records = [_record(n, "team-a5") for n in range(2)] + [_record(n, "team-b5") for n in range(2, 4)]
+    await _first_daemon(config, records)
+    for team in ("team-a5", "team-b5"):
+        _config_path(team).unlink()
+
+    original_write = Path.write_text
+
+    def failing_write(self, *args, **kwargs):
+        if self.name == "config.json" and self.parent.name == "team-a5":
+            raise OSError("disk full")
+        return original_write(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", failing_write)
+    bot = _bot(config)
+    with pytest.raises(RuntimeError, match="team-a5"):
+        await bot.initialize_runtime()
+    assert _config_path("team-b5").exists()  # the other team was still written

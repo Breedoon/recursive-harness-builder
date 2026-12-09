@@ -570,18 +570,17 @@ async def test_cap_is_a_ceiling_a_plain_start_never_goes_over_after_the_valve(bo
 
 
 @pytest.mark.asyncio
-async def test_child_of_a_mid_turn_parent_goes_over_the_cap_after_the_valve(bot, monkeypatch):
-    _cap_setup(bot, monkeypatch, valve=0.05)
-    parent_route, _ = _idle_route(bot, 1, idle_for=600, busy=True)  # the parent holds the only slot
+async def test_child_of_a_busy_but_not_blocked_parent_waits_even_after_the_valve(bot, monkeypatch):
+    _cap_setup(bot, monkeypatch, valve=0.02)
+    parent_route, _ = _idle_route(bot, 1, idle_for=600, busy=True)  # mid-turn, doing other work
     child, _ = _child_of(bot, parent_route, 2)
 
     waiter = asyncio.create_task(bot._acquire_cli_slot(child))
-    await asyncio.sleep(0.02)
-    assert not waiter.done()
-    release = await asyncio.wait_for(waiter, 1)
-    assert bot._cli_overflow_pending == 1
-    release()
-    assert bot._cli_overflow_pending == 0 and bot._cli_slots_pending == 0
+    await asyncio.sleep(0.15)
+    assert not waiter.done(), "a parent that is only mid-turn is not waiting on its child"
+    bot._states_by_route[parent_route].busy = False
+    (await asyncio.wait_for(waiter, 1))()
+    assert bot._cli_overflow_pending == 0
 
 
 @pytest.mark.asyncio
@@ -662,6 +661,67 @@ async def test_blocking_task_output_marks_the_parent_as_waiting(bot):
     gate.set()
     await asyncio.wait_for(waiter, 1)
     assert bot._cli_parent_waits == {}
+
+
+@pytest.mark.asyncio
+async def test_blocking_task_output_by_another_caller_does_not_count(bot):
+    route = _route(5)
+    record = _record("w2", route, completed_at=time.time(), idle_ready=False)
+    record.status = "launched"
+    bot._fork_tasks_by_id[record.task_id] = record
+    gate = asyncio.Event()
+
+    async def _run():
+        await gate.wait()
+
+    bot._fork_task_tasks[record.task_id] = asyncio.create_task(_run())
+    bot._resolve_task_lookup = lambda **kwargs: record  # type: ignore[method-assign]
+    waiter = asyncio.create_task(
+        bot._fork_task_output(route=_route(7), args={"task_id": "w2", "block": True, "timeout": 5000})
+    )
+    await asyncio.sleep(0.02)
+    assert bot._cli_parent_waits == {}
+    gate.set()
+    await asyncio.wait_for(waiter, 1)
+
+
+@pytest.mark.asyncio
+async def test_blocking_task_output_on_a_self_parented_record_does_not_count(bot):
+    route = _route(6)
+    record = _record("w3", route, completed_at=time.time(), idle_ready=False)
+    record.status = "launched"
+    record.parent_route = route  # an inbox wake re-points the parent at the child itself
+    bot._fork_tasks_by_id[record.task_id] = record
+    gate = asyncio.Event()
+
+    async def _run():
+        await gate.wait()
+
+    bot._fork_task_tasks[record.task_id] = asyncio.create_task(_run())
+    bot._resolve_task_lookup = lambda **kwargs: record  # type: ignore[method-assign]
+    waiter = asyncio.create_task(
+        bot._fork_task_output(route=route, args={"task_id": "w3", "block": True, "timeout": 5000})
+    )
+    await asyncio.sleep(0.02)
+    assert bot._cli_parent_waits == {}
+    gate.set()
+    await asyncio.wait_for(waiter, 1)
+
+
+@pytest.mark.asyncio
+async def test_aged_hosted_start_is_not_held_behind_aged_local_ones(bot, monkeypatch):
+    _cap_setup(bot, monkeypatch, valve=0.03)
+    busy_route, _ = _idle_route(bot, 1, idle_for=600, busy=True)
+    parent_route, _ = _idle_route(bot, 9, idle_for=600, busy=False)
+    hosted, _ = _child_of(bot, parent_route, 3, model="opus")
+    monkeypatch.setattr("obs_agent.telegram._maint.is_local_model", lambda model: model == "glm")
+    bot._cli_aged_local_waiters = 1  # a stream of aged local starts is always waiting
+
+    hosted_waiter = asyncio.create_task(bot._acquire_cli_slot(hosted))
+    await asyncio.sleep(0.1)  # past the valve wait
+    bot._states_by_route[busy_route].busy = False
+    (await asyncio.wait_for(hosted_waiter, 1))()
+    bot._cli_aged_local_waiters = 0
 
 
 @pytest.mark.asyncio

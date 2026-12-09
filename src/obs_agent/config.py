@@ -425,8 +425,8 @@ class OBSConfig:
     # agents"). Idle CLIs are closed by claude_kill_on_idle, not counted. 0 disables.
     claude_live_process_cap: int = 20
     # The cap is a ceiling (ops-1028.3): only Daniel's/Pati's messages and a child
-    # whose parent waits on it (blocked on it now, or mid-turn after the valve wait)
-    # go over it, and that child only while host and container memory meet this floor.
+    # whose parent is blocked on it in AgentTaskOutput go over it, and that child
+    # only while host and container memory meet this floor.
     # The valve wait also lets an aged local start take the next free slot.
     claude_cap_overflow_min_available_gib: float = 16.0
     claude_cap_overflow_after_seconds: float = 600.0

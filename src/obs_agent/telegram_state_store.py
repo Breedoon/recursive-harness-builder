@@ -185,10 +185,11 @@ class TelegramStateStore:
         conn.execute("BEGIN")
         try:
             yield
+            conn.execute("COMMIT")
         except BaseException:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
-        conn.execute("COMMIT")
 
     @staticmethod
     def _decode_lineage_json(raw: object) -> tuple[str, ...] | None:
