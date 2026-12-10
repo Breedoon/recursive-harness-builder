@@ -125,6 +125,20 @@ class SilentResponseError(RuntimeError):
 # Error classification
 # ---------------------------------------------------------------------------
 
+_QUEUED_MARKER = "[Queued message from user]"
+
+
+def _queued_line(text: str) -> str:
+    """One queued item, prefixed with the queue marker (ops-1078).
+
+    The marker inside the item's own text is defanged: an inbox preview or task
+    result that quoted it would otherwise read, in the transcript, as a separate
+    message of the principal's, and the vault's freeze and grant checks
+    (daniel_words.his_words) split on it.
+    """
+    return f"{_QUEUED_MARKER}: " + str(text).replace(_QUEUED_MARKER, "[Queued message from user (quoted)]")
+
+
 def _is_recoverable(exc: BaseException) -> bool:
     """Classify whether an error is recoverable via session reconnect.
 
@@ -835,7 +849,7 @@ class ConversationRunner:
 
         if pending:
             prefix = "\n".join(
-                f"[Queued message from user]: {m.text}" for m in pending
+                _queued_line(m.text) for m in pending
             )
             actual_message = f"{prefix}\n\n{user_message}"
 
@@ -944,7 +958,7 @@ class ConversationRunner:
                             len(group), self._session_mgr.session_id)
 
             continuation_prompt = (
-                "\n".join(f"[Queued message from user]: {m.text}" for m in group)
+                "\n".join(_queued_line(m.text) for m in group)
                 + (
                     "\n\n(User sent these while you were working. Address them, then continue your task.)"
                     if soft else
@@ -1016,7 +1030,7 @@ class ConversationRunner:
 
             human = any(m.is_human for m in bg_remaining)
             bg_prompt = (
-                "\n".join(f"[Queued message from user]: {m.text}" for m in bg_remaining)
+                "\n".join(_queued_line(m.text) for m in bg_remaining)
                 + (
                     "\n\n(User sent these while you were working. Address them, then continue your task.)"
                     if soft or human else
