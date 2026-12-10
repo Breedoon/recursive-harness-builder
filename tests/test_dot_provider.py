@@ -209,3 +209,19 @@ def test_pending_file_is_passed_to_the_helper(rig, tmp_path):
     asyncio.run(provider.send(binding, message, emit))
     argv = runner.calls[0][0]
     assert argv[argv.index("--pending-file") + 1] == str(tmp_path / "pending.json")
+
+
+def test_answer_survives_a_failed_window_cleanup(rig):
+    provider, runner, binding, message, events, emit = rig
+    asyncio.run(provider.send(binding, message, emit))
+
+    async def dirty_cleanup(argv, stdin):
+        await runner(argv, stdin)
+        receipt = Path(argv[argv.index("--receipt-file") + 1])
+        data = json.loads(receipt.read_text())
+        data["cleanup"] = {"complete": False, "state": "cleanup-failure"}
+        receipt.write_text(json.dumps(data))
+        return 1  # the real helper exits 1 when cleanup is incomplete
+    provider.runner = dirty_cleanup
+    result = asyncio.run(provider.collect(binding, message, emit))
+    assert result.state == "completed" and result.payload["text"] == "answer"

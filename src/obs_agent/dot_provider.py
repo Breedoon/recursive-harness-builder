@@ -208,6 +208,9 @@ class DotProvider:
                     await emit(ProviderEvent("progress", message.message_id, message.correlation_id,
                                              {"text": reply["text"]}, event_id))
             return ProviderResult("pending", {"progress_seen": bool(progress_path)})
+        if result and result.get("result") == "complete":
+            # The helper exits 1 when only its window cleanup failed; the answer it wrote is still ours to verify.
+            return self._completed(job, result, marker) or ProviderResult("unknown", {"reason": "collection-unconfirmed"})
         if code != 0 and result and result.get("error") == "mutex-busy":
             return ProviderResult("pending", {"reason": "mutex-busy"})
         if code != 0:
