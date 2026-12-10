@@ -41,7 +41,8 @@ ENV_MARKER = "OBS_R38_RECORDING_LOCAL"
 MODE_STATUS = "status"
 MODE_QUOTES = "quotes"
 _MODES = (MODE_STATUS, MODE_QUOTES)
-STATUSES = ("Done", "Blocked", "Failed", "Running", "Waiting", "Stopped", "Started")
+# PASS/FAIL: a local recording check reports a verdict only (deliverable gate).
+STATUSES = ("Done", "Blocked", "Failed", "Running", "Waiting", "Stopped", "Started", "PASS", "FAIL")
 _STATUS_BY_KEY = {s.lower(): s for s in STATUSES}
 MAX_QUOTE_LINES = 12
 MAX_QUOTE_CHARS = 600

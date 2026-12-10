@@ -32,6 +32,8 @@ CHILD = TelegramRoute(chat_id=-100777, thread_id=11)
     ("Done", "status", "Done"),
     ("  done. ", "status", "Done"),
     ("Blocked", "quotes", "Blocked"),
+    ("pass", "status", "PASS"),
+    ("FAIL.", "status", "FAIL"),
     ("", "status", ""),
     ('Done\n"please book the dentist"', "quotes", 'Done\nDaniel to agents: "please book the dentist"'),
     ('Done\nDaniel to agents: \u201cmove it to Friday\u201d', "quotes", 'Done\nDaniel to agents: "move it to Friday"'),
@@ -50,6 +52,7 @@ def test_gate_passes_fixed_shape(text, mode, expect):
     (f'Done\n"a" "b {SENTINEL}"', "quotes"),
     (f"Status: Done — {SENTINEL}", "quotes"),
     (SENTINEL, "status"),
+    (f"FAIL: {SENTINEL}", "status"),
     ("Done\n" + "\n".join(f'"q{i}"' for i in range(r38.MAX_QUOTE_LINES + 1)), "quotes"),
 ])
 def test_gate_holds_everything_else(text, mode):
