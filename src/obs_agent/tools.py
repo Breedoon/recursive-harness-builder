@@ -799,6 +799,12 @@ def create_obs_tools(
             allow_cold_wake = _coerce_bool_arg(args.get("allow_cold_wake", False), name="allow_cold_wake")
         except ValueError:
             return _error_result(f"Cannot launch {tool_name}: allow_cold_wake must be true or false")
+        try:
+            notify_parent_on_completion = _coerce_bool_arg(
+                args.get("notify_parent_on_completion", True), name="notify_parent_on_completion"
+            )
+        except ValueError:
+            return _error_result(f"Cannot launch {tool_name}: notify_parent_on_completion must be true or false")
         run_in_background = args.get("run_in_background")
         team_name = str(args.get("team_name", "")).strip() or None
         agent_name = str(args.get("agent_name") or "").strip() or None
@@ -996,6 +1002,7 @@ def create_obs_tools(
                 "hooks": user_hooks,
                 "inherit_hooks": inherit_hooks,
                 "allow_cold_wake": allow_cold_wake,
+                "notify_parent_on_completion": notify_parent_on_completion,
             }
             if new_tree_chat is not None:
                 payload["new_tree_chat"] = new_tree_chat
@@ -1072,6 +1079,10 @@ def create_obs_tools(
             "fork": {
                 "type": "boolean",
                 "description": "When true, fork from parent head; when false, start fresh",
+            },
+            "notify_parent_on_completion": {
+                "type": "boolean",
+                "description": "Default true. Set false to suppress this child's successful completion notice to the launching parent; explicit messages and failure notices remain enabled.",
             },
             # run_in_background: hardcoded true, not exposed in MCP schema
             # timeout_ms and max_turns: kept for internal/future use — not exposed in MCP schema

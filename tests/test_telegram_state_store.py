@@ -913,3 +913,24 @@ def test_state_store_delete_task_handle_by_task(tmp_path):
     assert len(snapshot.task_handle_states) == 1
     assert snapshot.task_handle_states[0].task_id == "task-b"
     store.close()
+
+
+def test_state_store_round_trips_completion_notice_opt_out(tmp_path):
+    """ops-1014: a launch's notify_parent_on_completion survives a restart; old rows default to on."""
+    store = TelegramStateStore(tmp_path / "telegram-state.sqlite3")
+    store.initialize()
+    common = dict(
+        parent_chat_id=-1004, parent_thread_id=None, parent_session_id_at_launch="sid",
+        parent_source_uuid=None, child_chat_id=-1004, child_thread_id=None, child_session_id="c",
+        description=None, status="running", is_fork=True, launch_tool_name="AgentTask",
+        team_name=None, agent_name=None, idle_ready=False, terminal_request=None, result_text=None,
+        error=None, timeout_ms=None, max_turns=None, launch_parent_message_id=None,
+        launch_child_message_id=None, child_completion_message_id=None,
+        parent_callback_message_id=None, created_at=1.0, completed_at=None,
+    )
+    store.upsert_task_handle_state(task_id="quiet", notify_parent_on_completion=False, **common)
+    store.upsert_task_handle_state(task_id="default", **common)
+    rows = {r.task_id: r for r in store.load_snapshot().task_handle_states}
+    assert rows["quiet"].notify_parent_on_completion is False
+    assert rows["default"].notify_parent_on_completion is True
+    store.close()

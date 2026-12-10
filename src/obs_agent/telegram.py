@@ -487,6 +487,7 @@ class _ForkTaskRecord:
     wake_source_summary: str | None = None
     wake_source_content: str | None = None
     emit_parent_callback: bool = True
+    notify_parent_on_completion: bool = True
     # Restored after a maintenance restart or crash while mid-turn and not yet
     # called back: the launching parent is still owed a completion callback.
     # The next run of this child (inbox wake included) delivers it once.
@@ -2239,6 +2240,7 @@ class TelegramBot:
                 agent_name=entry.agent_name,
                 idle_ready=entry.idle_ready,
                 emit_parent_callback=False,
+                notify_parent_on_completion=entry.notify_parent_on_completion,
             )
             record.callback_owed = (
                 owed_scope is not None
@@ -6691,6 +6693,7 @@ class TelegramBot:
             parent_callback_message_id=record.parent_callback_message_id,
             created_at=record.created_at,
             completed_at=record.completed_at,
+            notify_parent_on_completion=record.notify_parent_on_completion,
         )
 
     def _register_team_worker_record(self, record: _ForkTaskRecord, *, restoring: bool = False) -> None:
@@ -14305,6 +14308,7 @@ class TelegramBot:
         record.wake_source_summary = None
         record.wake_source_content = None
         record.emit_parent_callback = True
+        record.notify_parent_on_completion = args.get("notify_parent_on_completion", True)
         # The resumer gets the callback of this run; nothing else is owed.
         record.callback_owed = False
         self._register_team_worker_record(record)
@@ -14768,6 +14772,7 @@ class TelegramBot:
             launch_tool_name=launch_tool_name,
             team_name=team_name,
             agent_name=agent_name,
+            notify_parent_on_completion=args.get("notify_parent_on_completion", True),
         )
         self._fork_tasks_by_id[task_id] = record
         self._fork_task_by_child_route[child_route] = task_id
@@ -14992,8 +14997,11 @@ class TelegramBot:
                     role="assistant",
                 )
 
+        parent_callback_enabled = record.emit_parent_callback and (
+            record.status != "completed" or record.notify_parent_on_completion
+        )
         if (
-            record.emit_parent_callback
+            parent_callback_enabled
             and parent_state is not None
             and parent_state.last_bot is None
         ):
@@ -15001,7 +15009,7 @@ class TelegramBot:
             # without one its owed callback would be dropped (vault-u3b.35).
             parent_state.last_bot = self._bot_for_state(parent_state)
         if (
-            record.emit_parent_callback
+            parent_callback_enabled
             and parent_state is not None
             and parent_state.last_bot is not None
         ):
