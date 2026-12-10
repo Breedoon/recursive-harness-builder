@@ -16,6 +16,7 @@ from obs_agent.config import (
     auto_compact_window_for_model,
     compaction_threshold,
     is_claude_model,
+    model_window_tokens,
     normalize_model_for_claude_code,
     parse_context_suffix,
     resolve_model,
@@ -147,30 +148,35 @@ class TestModelContextBoundary:
         assert split_context_suffix("gpt-5.4-mini[200k]") == ("gpt-5.4-mini", 200_000)
 
     def test_claude_code_boundary_adds_resolved_context_suffix(self):
-        assert normalize_model_for_claude_code("gpt") == "gpt-6.1-terra[872k]"
-        assert normalize_model_for_claude_code("claude") == "claude-opus-5-5[1m]"
-        assert normalize_model_for_claude_code("haiku") == "claude-haiku-5-5[1m]"
-        assert normalize_model_for_claude_code("gemini") == "gemini-3.8-flash-high[1m]"
+        # obs-115: the default budget is 500K (or a smaller model window).
+        assert normalize_model_for_claude_code("gpt") == "gpt-6.1-terra[500k]"
+        assert normalize_model_for_claude_code("claude") == "claude-opus-5-5[500k]"
+        assert normalize_model_for_claude_code("haiku") == "claude-haiku-5-5[500k]"
+        assert normalize_model_for_claude_code("gemini").endswith("[500k]")
+        assert normalize_model_for_claude_code("claude[1m]") == "claude-opus-5-5[1m]"
 
     @pytest.mark.parametrize("model", [
         "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.6-terra",
         "gpt-5.5", "gpt-5.4", "gpt-5.4-mini",
     ])
     def test_current_gpt_models_default_to_900k(self, model):
-        assert normalize_model_for_claude_code(model) == f"{model}[900k]"
+        assert model_window_tokens(model) == 900_000
+        assert normalize_model_for_claude_code(model) == f"{model}[500k]"
 
     @pytest.mark.parametrize("alias,model", [("astra", "gpt-6.2-astra"), ("sol", "gpt-6.2-sol")])
     def test_62_astra_sol_use_native_codex_context_budget(self, alias, model):
         resolved = resolve_model_context(alias)
         assert resolved.model == model
-        assert resolved.context_tokens == 872_000
-        assert normalize_model_for_claude_code(alias) == f"{model}[872k]"
+        assert model_window_tokens(alias) == 872_000
+        assert resolved.context_tokens == 500_000
+        assert normalize_model_for_claude_code(alias) == f"{model}[500k]"
 
     def test_terra_uses_paid_codex_route_context_budget(self):
         resolved = resolve_model_context("terra")
         assert resolved.model == "gpt-6.1-terra"
-        assert resolved.context_tokens == 872_000
-        assert normalize_model_for_claude_code("terra") == "gpt-6.1-terra[872k]"
+        assert model_window_tokens("terra") == 872_000
+        assert resolved.context_tokens == 500_000
+        assert normalize_model_for_claude_code("terra") == "gpt-6.1-terra[500k]"
 
     def test_claude_code_boundary_preserves_explicit_context_suffix(self):
         assert normalize_model_for_claude_code("gpt[200k]") == "gpt-6.1-terra[200k]"
@@ -250,15 +256,15 @@ class TestContextSuffixParsing:
         assert clean == "some-model"
         assert tokens == 128_000
 
-    def test_no_suffix_defaults_to_1m(self):
+    def test_no_suffix_defaults_to_500k_budget(self):
         clean, tokens = parse_context_suffix("gemini-3.1-flash-lite-preview")
         assert clean == "gemini-3.1-flash-lite-preview"
-        assert tokens == 1_000_000
+        assert tokens == 500_000
 
     def test_claude_alias_uses_default_obs_context_window(self):
         clean, tokens = parse_context_suffix("claude")
         assert clean == "claude-opus-5-5"
-        assert tokens == 1_000_000
+        assert tokens == 500_000
 
     def test_uppercase_suffix(self):
         clean, tokens = parse_context_suffix("model[1M]")

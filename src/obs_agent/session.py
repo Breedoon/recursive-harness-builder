@@ -546,6 +546,21 @@ class SessionManager:
             # resumed one may be re-keyed there too.
             self._pending_cli_runtime = recorded
 
+    def _session_predates_default_budget(self) -> bool:
+        """Whether the session being resumed began before the 500K default (obs-115)."""
+        from obs_agent.context_default import predates_cutover
+
+        db_path = getattr(self.config, "telegram_state_db_path", None)
+        try:
+            return predates_cutover(
+                session_id=self._session_id,
+                cwd=Path(self.config.vault_path),
+                state_dir=Path(db_path).parent if db_path else None,
+            )
+        except Exception:  # never block a launch on this; a new session gets the default
+            logger.warning("context default cutover check failed", exc_info=True)
+            return False
+
     def _build_base_options(self) -> ClaudeAgentOptions:
         """Build ClaudeAgentOptions with hooks, MCP tools, and resume."""
         from obs_agent.cache_proxy_lifecycle import should_use_proxy
@@ -557,11 +572,21 @@ class SessionManager:
             explicit_compaction_disabled,
             validation_environment,
         )
-        from obs_agent.config import is_claude_model, resolve_model_context
+        import dataclasses
+
+        from obs_agent.config import is_claude_model, model_window_tokens, resolve_model_context
         from obs_agent.hooks import COMPACT_POLICY_HANDOFF, effective_compact_policy
         from obs_agent.spark import is_spark_model, spark_backend_env, spark_provider_window
 
         resolved_model = resolve_model_context(self.effective_model)
+        if not resolved_model.explicit_context and self._session_predates_default_budget():
+            # obs-115: a session begun before the 500K default keeps the model's
+            # own window until its next checkpoint or reset (a new session).
+            # CACHE-PREFIX WARNING: only the compaction percentage differs; the
+            # [1m]/[200k] selector is the same for every budget above 200K.
+            resolved_model = dataclasses.replace(
+                resolved_model, context_tokens=model_window_tokens(resolved_model.model)
+            )
         clean_model = resolved_model.model
         context_tokens = resolved_model.context_tokens
         requested_model = resolved_model.model_with_context
@@ -667,7 +692,7 @@ class SessionManager:
         auto_compact_disabled = (
             (explicit_disable and not wall) or self.compaction_handoff_active
         )
-        provider_window = resolve_model_context(clean_model).context_tokens
+        provider_window = model_window_tokens(clean_model)
         if is_spark_model(clean_model):
             provider_window = spark_provider_window(provider_window, context_tokens)
         context_plan = build_claude_context_plan(

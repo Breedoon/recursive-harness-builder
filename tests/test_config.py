@@ -16,16 +16,20 @@ from obs_agent.config import OBSConfig
 def test_glm_default_native_context(model):
     resolved = config_module.resolve_model_context(model)
     assert resolved.model == config_module.SPARK_GLM_MODEL
-    assert resolved.context_tokens == 1_048_576
+    assert config_module.model_window_tokens(model) == 1_048_576
+    # obs-115: the session budget defaults to 500K; the window stays native.
+    assert resolved.context_tokens == 500_000
     assert not resolved.explicit_context
-    assert resolved.model_with_context == config_module.SPARK_GLM_MODEL
+    assert resolved.model_for_claude_code == config_module.SPARK_GLM_MODEL
+    assert config_module.resolve_model_context(model, budget_tokens=0).context_tokens == 1_048_576
 
 
 def test_glm_native_served_name_context():
     model = "local-sparks-glm-5.3-flash-exl3-abliterated"
     resolved = config_module.resolve_model_context(model)
-    assert resolved.context_tokens == 1_048_576
-    assert resolved.model_with_context == model
+    assert config_module.model_window_tokens(model) == 1_048_576
+    assert resolved.context_tokens == 500_000
+    assert resolved.model_for_claude_code == model
 
 
 def test_glm_explicit_context_and_qwen_default_unchanged():
@@ -38,10 +42,38 @@ def test_glm_explicit_context_and_qwen_default_unchanged():
 def test_deepseek_aliases_use_native_context(model):
     resolved = config_module.resolve_model_context(model)
     assert resolved.model == config_module.SPARK_DEEPSEEK_MODEL
-    assert resolved.context_tokens == 1_048_576
+    assert config_module.model_window_tokens(model) == 1_048_576
+    assert resolved.context_tokens == 500_000
     assert not resolved.explicit_context
-    assert resolved.model_with_context == config_module.SPARK_DEEPSEEK_MODEL
     assert resolved.model_for_claude_code == config_module.SPARK_DEEPSEEK_MODEL
+
+
+@pytest.mark.parametrize("model,window,budget", [
+    ("opus", 1_000_000, 500_000),
+    ("terra", 872_000, 500_000),
+    ("claude-haiku-4-5", 200_000, 200_000),
+    ("qwen", 262_000, 262_000),
+    ("local-gemma4-31b", 48_000, 48_000),
+])
+def test_default_budget_is_500k_or_the_smaller_model_window(model, window, budget):
+    """obs-115 (Daniel 2026-12-10): default 500K, or the model's own window if smaller."""
+    assert config_module.model_window_tokens(model) == window
+    resolved = config_module.resolve_model_context(model)
+    assert resolved.context_tokens == budget
+    assert not resolved.explicit_context
+
+
+def test_explicit_suffix_opts_in_to_more_and_env_changes_the_default(monkeypatch):
+    assert config_module.resolve_model_context("opus[1m]").context_tokens == 1_000_000
+    assert config_module.resolve_model_context("opus[1m]").explicit_context
+    assert config_module.resolve_model_context("glm[1m]").context_tokens == 1_000_000
+    monkeypatch.setenv("OBS_DEFAULT_CONTEXT_TOKENS", "300000")
+    assert config_module.resolve_model_context("opus").context_tokens == 300_000
+    monkeypatch.setenv("OBS_DEFAULT_CONTEXT_TOKENS", "0")  # old behaviour: the model's window
+    assert config_module.resolve_model_context("opus").context_tokens == 1_000_000
+    assert config_module.resolve_model_context("terra").context_tokens == 872_000
+    monkeypatch.setenv("OBS_DEFAULT_CONTEXT_TOKENS", "junk")
+    assert config_module.resolve_model_context("opus").context_tokens == 500_000
 
 
 # --- Vault Path Resolution ---

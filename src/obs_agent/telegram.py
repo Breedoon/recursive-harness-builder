@@ -236,6 +236,36 @@ def _path_is_within(path: Path, parent: Path) -> bool:
     return normalized_path == normalized_parent or normalized_parent in normalized_path.parents
 
 
+def _fork_keeps_parent_budget(child_model: str, parent_planned_model: str | None) -> str:
+    """A fork never starts under a budget smaller than the history it copies (obs-115).
+
+    A fork copies its parent's conversation. When the child names a model with
+    no budget but the parent chose a larger one (an explicit [1m]), the child
+    carries the parent's budget, capped at the child model's own window. An
+    explicit child budget always wins. A parent kept on its old window only
+    because it predates the 500K default passes nothing here: the fork's copied
+    rows predate it too, so context_default keeps the fork on the old window
+    until its own reset.
+    """
+    from obs_agent.config import model_window_tokens, resolve_model_context, split_context_suffix
+
+    if not parent_planned_model:
+        return child_model
+    try:
+        child = resolve_model_context(child_model)
+        if child.explicit_context:
+            return child_model
+        _parent_clean, parent_budget = split_context_suffix(parent_planned_model)
+        if not parent_budget or parent_budget <= child.context_tokens:
+            return child_model
+        budget = min(parent_budget, model_window_tokens(child.model))
+        if budget <= child.context_tokens or budget % 1_000:
+            return child_model
+        return _dc_replace(child, context_tokens=budget, explicit_context=True).model_with_context
+    except ValueError:
+        return child_model
+
+
 # ---------------------------------------------------------------------------
 # FragmentBuffer: reassemble user messages auto-split by Telegram
 # ---------------------------------------------------------------------------
@@ -12777,6 +12807,8 @@ class TelegramBot:
         from obs_agent.effort import child_effort_override, build_effort_env, resolve_effort
 
         child_model = resolve_model(model) if model else parent_state.session_manager.effective_model
+        if is_fork:
+            child_model = _fork_keeps_parent_budget(child_model, parent_state.session_manager.effective_model)
         r38_mode, env_override = self._r38_launch_mode(
             parent_state=parent_state,
             child_model=child_model,

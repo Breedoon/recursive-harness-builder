@@ -162,15 +162,16 @@ class TestSessionOptions:
 
     def test_glm_native_default_builds_session_options(self, config, key_file):
         manager, options = _options(config, GLM)
-        assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "1048576"
-        assert manager.hook_state.effective_model == GLM
+        assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "500000"
+        assert manager.hook_state.effective_model == GLM + "[500k]"
+        assert options.model == GLM + "[1m]"  # same CLI selector as the old 1,048,576 default
         assert options.env["ANTHROPIC_BASE_URL"] == DEFAULT_BASE_URL
 
     def test_glm_4bpw_native_default_builds_session_options(self, config, key_file):
         model = "local-sparks-glm-5.3-flash-exl3-4bpw"
         manager, options = _options(config, model)
-        assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "1048576"
-        assert manager.hook_state.effective_model == model
+        assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "500000"
+        assert manager.hook_state.effective_model == model + "[500k]"
         assert options.env["ANTHROPIC_BASE_URL"] == DEFAULT_BASE_URL
         assert options.env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == model
 

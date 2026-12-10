@@ -8,6 +8,38 @@ OBS suffixes specify a requested budget, not a Claude Code model capability.
 subprocess instead needs a recognized capacity selector and a percentage that
 places compaction at the requested target within that capacity.
 
+## Default budget: 500K, 1M by explicit choice (obs-115, 2026-12-10)
+
+Daniel, 2026-12-10 17:21Z: "the later turns are disproportionately more
+expensive, so we might cap everyone in like half like half a million tokens ...
+and then optionally enlarge it For agents that do needed like big readers, for
+example in PI". So a session with no suffix gets a **budget** of
+`min(500K, the model's own window)` (`config.DEFAULT_SESSION_CONTEXT_TOKENS`;
+`OBS_DEFAULT_CONTEXT_TOKENS` overrides it, `0` restores the old "model's own
+window" default). `MODEL_CONTEXT_WINDOWS` stays the provider capability:
+`config.model_window_tokens()` is the provider window used for the input
+ceiling, never the budget. An agent that needs more launches with a suffix,
+e.g. `model="glm[1m]"`; children that inherit its model inherit the suffix.
+
+- Every budget above 200K keeps the `[1m]` CLI selector, so request bytes do not
+  change: only `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` and
+  `OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS` move (500K Claude: target 467,000;
+  checkpoint warning at 85% of it, about 397,000).
+- **Sessions begun before the change keep the model's window** until their next
+  checkpoint or reset (`context_default.py`). The first time this code plans any
+  session it writes `context-default-cutover.json` beside the state database;
+  a resumed session whose transcript's first timestamp is earlier keeps the old
+  budget. Forks and recoveries copy their source rows with their timestamps, so a
+  fork of an old session is old too and is never planned under its copied
+  history. A checkpoint or reset is a new session and gets the new default. A
+  session that only compacts natively keeps its id, so an old one stays on the
+  old budget until something resets it.
+- Measured effect before shipping (14 days of transcripts, 861 Claude sessions,
+  replayed under the lower line): Claude context per call 320K -> about 245K,
+  Claude input cost about 13-18% lower, about 150 extra checkpoints in 14 days.
+  Script and numbers: obs-artifacts
+  `Drafts/Artifacts/2026-12/obs-115-context-cap/`.
+
 ## Reference curve
 
 The reference points are 200,000 context tokens / approximately 167,000 tokens

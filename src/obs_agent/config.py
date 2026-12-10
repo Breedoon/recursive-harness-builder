@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 _DEFAULT_CODEBASE_ROOT = Path(__file__).resolve().parents[2]
@@ -100,8 +104,16 @@ MODEL_RESOLUTION: dict[str, str] = {
 # Regex for context-window suffix: [1m], [200k], [128k], etc.
 _CONTEXT_SUFFIX_RE = re.compile(r"\[(\d+)([mk])\]$", re.IGNORECASE)
 
+# A model's own window when the table below does not list it (provider capability).
 _DEFAULT_CONTEXT_TOKENS = 1_000_000
 _DEFAULT_AUTO_COMPACT_WINDOW_TOKENS = 0
+# OBS's default per-session context *budget* (obs-115, Daniel 2026-12-10: "cap
+# everyone in like half ... a million tokens ... and then optionally enlarge it").
+# A session with no explicit budget gets min(this, the model's own window); an
+# explicit suffix such as [1m] opts one agent in to more. This is a budget, not a
+# model capability: keep it apart from MODEL_CONTEXT_WINDOWS. Overridable with
+# OBS_DEFAULT_CONTEXT_TOKENS; 0 restores the old "model's own window" default.
+DEFAULT_SESSION_CONTEXT_TOKENS = 500_000
 MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     "claude-haiku-4-5": 200_000,
     "claude-haiku-5-5": 1_000_000,
@@ -236,22 +248,50 @@ def resolve_model(shorthand: str) -> str:
     return resolved
 
 
+def default_session_budget_tokens(environ: Mapping[str, str] | None = None) -> int:
+    """OBS's default context budget for a session that chose none (0 = model window)."""
+    raw = ((environ if environ is not None else os.environ).get("OBS_DEFAULT_CONTEXT_TOKENS") or "").strip()
+    if not raw:
+        return DEFAULT_SESSION_CONTEXT_TOKENS
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("ignoring non-integer OBS_DEFAULT_CONTEXT_TOKENS=%r", raw)
+        return DEFAULT_SESSION_CONTEXT_TOKENS
+    return max(0, value)
+
+
+def model_window_tokens(
+    model_str: str,
+    *,
+    default_context_tokens: int = _DEFAULT_CONTEXT_TOKENS,
+) -> int:
+    """The model's own context window (provider capability), ignoring any budget suffix."""
+    clean, _ctx = split_context_suffix(resolve_model(model_str))
+    return MODEL_CONTEXT_WINDOWS.get(clean.strip().lower(), default_context_tokens)
+
+
 def resolve_model_context(
     model_str: str,
     *,
     default_context_tokens: int = _DEFAULT_CONTEXT_TOKENS,
+    budget_tokens: int | None = None,
 ) -> ModelContext:
-    """Resolve model identity and OBS context window as separate fields."""
+    """Resolve model identity and OBS context budget as separate fields.
+
+    An explicit suffix is the session's budget. Otherwise the budget is the OBS
+    default (``budget_tokens`` or OBS_DEFAULT_CONTEXT_TOKENS, 500K) capped by
+    the model's own window; ``default_context_tokens`` is that window for a
+    model the table does not list.
+    """
     resolved = resolve_model(model_str)
     clean, ctx_tokens = split_context_suffix(resolved)
     clean = clean.strip()
     if ctx_tokens is not None:
         return ModelContext(clean, ctx_tokens, True)
-    return ModelContext(
-        clean,
-        MODEL_CONTEXT_WINDOWS.get(clean.lower(), default_context_tokens),
-        False,
-    )
+    window = MODEL_CONTEXT_WINDOWS.get(clean.lower(), default_context_tokens)
+    budget = default_session_budget_tokens() if budget_tokens is None else budget_tokens
+    return ModelContext(clean, min(window, budget) if budget > 0 else window, False)
 
 
 def context_window_for_model(
@@ -295,8 +335,8 @@ def parse_context_suffix(model_str: str) -> tuple[str, int]:
     ('claude-opus-4-7', 1000000)
     >>> parse_context_suffix("gpt-5.4-mini[200k]")
     ('gpt-5.4-mini', 200000)
-    >>> parse_context_suffix("gemini-3.1-flash-lite-preview")
-    ('gemini-3.1-flash-lite-preview', 1000000)
+    >>> parse_context_suffix("gemini-3.1-flash-lite-preview")  # OBS default budget
+    ('gemini-3.1-flash-lite-preview', 500000)
     """
     resolved = resolve_model_context(model_str)
     return resolved.model, resolved.context_tokens
