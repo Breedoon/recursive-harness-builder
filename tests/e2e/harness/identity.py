@@ -22,7 +22,9 @@ def lane_identity(lane_dir: Path, manifest: dict) -> dict:
     # at or after that moment can never complete, so its missing completion is expected.
     teardown = _records(lane_dir.parent.parent / "tests" / lane_dir.name / "expected-teardown.jsonl")
     torn_down = {(t.get("team"), t.get("agent_name")): float(t["deleted_at"]) for t in teardown}
-    ends = [e for e in events if e.get("kind") == "turn_end"]
+    # An Antigravity turn runs no Claude CLI (ops-826.4); it is not CLI-identity evidence either way.
+    ends = [e for e in events if e.get("kind") == "turn_end"
+            and not str(e.get("cli_runtime") or "").startswith("antigravity")]
     rows, errors = [], []
     used_processes, used_ends = set(), set()
     for index, build in enumerate(builds):

@@ -120,6 +120,40 @@ def code_identity(code: str, run_dir: Path) -> tuple[Path, dict]:
                       "dirty_hash": None, "snapshot": "git-archive", "mounted_path": str(code_dir)}
 
 
+AGY_FILES = (Path("/workspace/runtime/antigravity-cli/antigravity"),
+             Path("/workspace/runtime/antigravity-cli/antigravity.1.5.13-c3fd2c84.pinned"))
+AGY_LOGIN_FILES = (Path(".gemini/antigravity-cli/antigravity-oauth-token"),
+                   Path(".gemini/antigravity-cli/installation_id"),
+                   Path(".config/antigravity/credential-user-scope"))
+
+
+def _copy_agy_login(source: Path, target: Path) -> None:
+    """A lane-private, owner-only copy of only the Antigravity login files (no conversations)."""
+    for rel in AGY_LOGIN_FILES:
+        destination = target / rel
+        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(destination.parent, 0o700)
+        fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as output:
+            output.write((source / rel).read_bytes())
+    os.chmod(target, 0o700)
+
+
+def remove_agy_logins(run_dir: Path) -> list[str]:
+    """Teardown: delete every lane's Antigravity login copy; returns what was removed."""
+    import shutil
+    removed = []
+    lanes = run_dir / "lanes"
+    for lane in sorted(lanes.iterdir()) if lanes.is_dir() else []:
+        home = lane / "home" / ".obs-agy-home"
+        if home.exists():
+            shutil.rmtree(home, ignore_errors=True)
+            if home.exists():
+                raise RuntimeError(f"could not remove {home}")
+            removed.append(str(home))
+    return removed
+
+
 def _common_env() -> dict[str, str]:
     return {"PATH": BASE_PATH, "HOME": "/home/agent", "LANG": "C.UTF-8", "TZ": "UTC",
             "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1", "PYTHONPATH": str(HARNESS_ROOT)}
@@ -259,6 +293,13 @@ def _run_once(args) -> int:
             if not canary_cli.is_file() or not os.access(canary_cli, os.X_OK):
                 raise HarnessError("--canary-cli must be an executable file")
             manifest["canary_cli_sha256"] = _sha_file(canary_cli)
+        agy_home = args.agy_home.expanduser().resolve() if getattr(args, "agy_home", None) else None
+        if agy_home is not None:
+            missing = [str(rel) for rel in AGY_LOGIN_FILES if not (agy_home / rel).is_file()]
+            missing += [str(path) for path in AGY_FILES if not path.is_file()]
+            if missing:
+                raise HarnessError(f"--agy-home is missing {missing}")
+            manifest["agy"] = {"binaries": {str(path): _sha_file(path) for path in AGY_FILES}}
         secret_env = read_env_file()
         userbot_id = _userbot_id(secret_env)
         manifest["userbot_id"] = userbot_id
@@ -337,6 +378,9 @@ def _run_once(args) -> int:
                                      code_dir=code_dir, harness_root=HARNESS_ROOT,
                                      bot_token=token, userbot_id=userbot_id, cli_path=cli_path)
             env["PYTHONPATH"] = str(HARNESS_ROOT)
+            if agy_home is not None:
+                _copy_agy_login(agy_home, lane_dir / "home" / ".obs-agy-home")
+                env["OBS_AGY_HOME"] = "/home/agent/.obs-agy-home"
             provision.write_env_file(private / f"{name}.env", env)
             row = {"run_id": run_id, "lane": name, "index": index - 1, "profile": profile.name,
                    "credential_class": profile.credential_class, "route": profile.route, "model": profile.model,
@@ -362,7 +406,10 @@ def _run_once(args) -> int:
             sentinel = isolation_before["host_sentinel"]["pid"]
             manifest["host_sentinel_pid"] = sentinel
         _atomic_json(run_dir / "manifest.json", manifest)
-        common = _mounts(code_dir, run_dir, cli_path, (canary_cli,) if canary_cli else ())
+        extra = [canary_cli] if canary_cli else []
+        if agy_home is not None:
+            extra.extend(AGY_FILES)
+        common = _mounts(code_dir, run_dir, cli_path, tuple(extra))
         if any(row["needs_cliproxy"] for row in manifest["lanes"]):
             _start_container(docker, run_dir, f"obs-e2e-{run_id}-relay", image, role="relay", run_id=run_id,
                                  env_file=private / "relay.env", mounts=common, network="container:obs-test",
@@ -417,6 +464,12 @@ def _run_once(args) -> int:
                 docker.rm_run(run_id)
             except Exception as exc:
                 teardown_errors.append(f"containers: {exc.__class__.__name__}")
+        try:
+            removed = remove_agy_logins(run_dir)
+            if removed:
+                print(f"obs-e2e {run_id}: removed {len(removed)} lane Antigravity login copies", flush=True)
+        except Exception as exc:
+            teardown_errors.append(f"antigravity login copies: {exc.__class__.__name__}")
         if resync is not None:
             resync.stop()
             resync.join(timeout=30)
