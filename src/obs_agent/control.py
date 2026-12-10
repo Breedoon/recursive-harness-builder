@@ -54,7 +54,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 MAX_REQUEST_BYTES = 1024 * 1024
-OPS = ("ping", "message", "launch", "stop", "new_tree")
+OPS = ("ping", "message", "launch", "stop", "new_tree", "agent_tools", "agent_tool")
 _CALLER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
@@ -116,6 +116,8 @@ def validate_request(request: Any) -> str | None:
         "launch": ("parent_team", "parent_agent", "display_name"),
         "stop": ("parent_team", "parent_agent", "team_name", "agent_name", "expected_task_id", "expected_launch_parent_message_id"),
         "new_tree": ("title",),
+        "agent_tools": ("team_name", "agent_name", "agent_token"),
+        "agent_tool": ("team_name", "agent_name", "agent_token", "tool"),
     }.get(op, ())
     # A stop's generation may be null: a launch whose parent confirmation never
     # reached Telegram has no launch message id (obs-54). It must still be given.
@@ -212,7 +214,8 @@ class ControlServer:
         _audit({
             "op": op, "caller": caller, "idempotency_key": key or None,
             "outcome": _audit_outcome(result),
-            "target": {k: args.get(k) for k in ("team_name", "recipient", "parent_team", "parent_agent", "title")
+            "target": {k: args.get(k) for k in ("team_name", "recipient", "parent_team", "parent_agent", "title",
+                                                 "agent_name", "tool")
                        if args.get(k)},
             "detail": str(result.get("error") or result.get("text") or "")[:300],
         })

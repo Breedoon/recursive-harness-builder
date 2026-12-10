@@ -931,10 +931,17 @@ class SessionManager:
             if is_acp_model(self.effective_model):
                 if self.user_hooks or self.explicit_env_overrides:
                     raise AgyError("Antigravity does not yet support OBS user hooks or env overrides")
+                team = (self._sdk_env_overrides.get("CLAUDE_CODE_TEAM_NAME") or "").strip()
+                agent = (self._sdk_env_overrides.get("CLAUDE_CODE_AGENT_NAME") or "").strip()
+                obs_tools = None
+                if team and agent:
+                    # A fresh secret per connect: the bot hands OBS tools only to this process.
+                    self.hook_state.acp_tool_token = secrets.token_hex(24)
+                    obs_tools = {"team": team, "agent": agent, "token": self.hook_state.acp_tool_token}
                 client = AcpAgyClient(
                     self.effective_model, self.effective_effort, vault=self.config.vault_path,
-                    workspace=workspace_for(self._sdk_env_overrides.get("CLAUDE_CODE_AGENT_NAME")),
-                    env=self._sdk_env_overrides, resume_session_id=self._session_id,
+                    workspace=workspace_for(agent or None),
+                    env=self._sdk_env_overrides, resume_session_id=self._session_id, obs_tools=obs_tools,
                 )
                 try:
                     await client.connect()

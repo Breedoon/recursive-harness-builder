@@ -7548,7 +7548,44 @@ class TelegramBot:
             return tool_result_to_control(await tools["AgentTask"](payload))
         if op == "new_tree":
             return await self._control_new_tree(caller=caller, args=args)
+        if op in ("agent_tools", "agent_tool"):
+            return await self._control_agent_tool(op, args)
         return {"ok": False, "error": f"unsupported op {op}"}
+
+    async def _control_agent_tool(self, op: str, args: dict[str, Any]) -> dict[str, Any]:
+        """An Antigravity agent's OBS tools (ops-826.4): its tool server calls the agent's own
+        handlers, bound to the agent's own route state, so sender identity, lineage, guards and
+        schedules behave exactly as for a Claude agent. The per-connection token OBS gave that
+        agent's Antigravity process is required; it changes at every reconnect."""
+        import hmac as _hmac
+        from obs_agent.acp_client import ACP_OBS_TOOLS
+
+        state = self._control_agent_state(str(args["team_name"]).strip(), str(args["agent_name"]).strip())
+        expected = getattr(state.hook_state, "acp_tool_token", None) if state is not None else None
+        if not expected or not _hmac.compare_digest(str(args["agent_token"]), expected):
+            return {"ok": False, "error": "this agent has no live Antigravity session with that token"}
+        handlers = self._control_tool_objects(hook_state=state.hook_state, session_id=state.session_id)
+        if op == "agent_tools":
+            return {"ok": True, "tools": [
+                {"name": t.name, "description": t.description, "inputSchema": t.input_schema}
+                for t in handlers.values() if t.name in ACP_OBS_TOOLS]}
+        name = str(args["tool"]).strip()
+        if name not in ACP_OBS_TOOLS or name not in handlers:
+            return {"ok": False, "error": f"tool {name!r} is not offered to Antigravity agents"}
+        tool_input = args.get("input") or {}
+        if not isinstance(tool_input, dict):
+            return {"ok": False, "error": "tool input must be an object"}
+        try:
+            result = await handlers[name].handler(tool_input)
+        except Exception as exc:  # a tool's own failure goes back to the model, not the bot
+            return {"ok": False, "error": f"{name} failed: {type(exc).__name__}: {exc}"}
+        return {"ok": not bool(result.get("is_error") or result.get("isError")), "content": result.get("content") or []}
+
+    def _control_tool_objects(self, *, hook_state: HookState, session_id: str | None) -> dict[str, Any]:
+        from obs_agent.tools import create_obs_tools
+
+        tools = create_obs_tools(self._config, lambda: session_id, hook_state=hook_state, return_tools=True)
+        return {tool.name: tool for tool in tools}
 
     async def _control_stop_child(self, args: dict[str, Any]) -> dict[str, Any]:
         """Stop one pinned child generation without waking a model; retain cleanup evidence."""

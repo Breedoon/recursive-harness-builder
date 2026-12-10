@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,10 @@ from obs_agent.agy_client import AGY_BINARY, AgyError, AgyResultMessage, agy_hom
 logger = logging.getLogger(__name__)
 
 ACP_MODELS = {"gemini-4-hydrogen"}
+# OBS tools an Antigravity agent gets through its tool server (obs_agent.agy_mcp). Forks stay out:
+# an Antigravity conversation cannot be forked.
+ACP_OBS_TOOLS = ("SendInboxMessage", "ReadInbox", "search_team", "session_lineage", "AgentTask",
+                 "AgentTaskOutput", "AgentTaskStop", "CronCreate", "CronList", "CronDelete")
 _THOUGHT_LEVELS = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh", "auto": "high"}
 _PRIVACY_GUARD = "Projects/Personal Projects/Agentic/Agent Operations/scripts/ops/recording_privacy.py"
 _RPC_TIMEOUT = 120.0
@@ -80,6 +85,8 @@ class PermissionPolicy:
     def decide(self, tool_call: dict[str, Any]) -> str | None:
         """Return a refusal reason, or None to allow."""
         text = json.dumps(tool_call, ensure_ascii=False)
+        if _is_obs_tool(tool_call):
+            return None
         if str(self.login) in text or any(marker in text for marker in _LOGIN_MARKERS) or text.rstrip('"').endswith("~"):
             return "the Antigravity login is off limits (paths through ~, $HOME, .gemini or .config/antigravity are refused)"
         kind = str(tool_call.get("kind") or "")
@@ -124,6 +131,17 @@ class PermissionPolicy:
         return (done.stderr.strip().splitlines() or ["refused by the recording-privacy guard"])[0][:300]
 
 
+def _is_obs_tool(tool_call: dict[str, Any]) -> bool:
+    """A call to one of OBS's own tools on the ``obs`` MCP server (its handler does the checking)."""
+    name = str(tool_call.get("name") or "")
+    for prefix in ("mcp_obs_", "obs__", "obs/", "obs."):
+        if name.startswith(prefix) and name[len(prefix):] in ACP_OBS_TOOLS:
+            return True
+    meta = tool_call.get("_meta") or {}
+    server = str(meta.get("mcpServer") or meta.get("server") or "")
+    return server == "obs" and name.split("_")[-1] in ACP_OBS_TOOLS
+
+
 def _paths_in(value: Any) -> list[str]:
     if isinstance(value, str):
         return [value] if value.startswith("/") else []
@@ -142,7 +160,7 @@ class AcpAgyClient:
     """An OBS session backed by one Antigravity ACP conversation (fresh or resumed)."""
 
     def __init__(self, model: str, effort: str, *, vault: Path, workspace: Path, env: dict[str, str],
-                 resume_session_id: str | None = None):
+                 resume_session_id: str | None = None, obs_tools: dict[str, str] | None = None):
         from obs_agent.config import parse_context_suffix, resolve_model
 
         self.model = parse_context_suffix(resolve_model(model))[0].lower()
@@ -156,6 +174,7 @@ class AcpAgyClient:
         for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH"):
             self.env.pop(name, None)
         self.resume_session_id = resume_session_id
+        self.obs_tools = obs_tools
         self.session_id: str | None = None
         self.process: asyncio.subprocess.Process | None = None
         self._reader: asyncio.Task | None = None
@@ -272,7 +291,7 @@ class AcpAgyClient:
             })
             if init.get("protocolVersion") != 1:
                 raise AgyError("Antigravity speaks a different ACP version")
-            params = {"cwd": str(self.workspace), "mcpServers": []}
+            params = {"cwd": str(self.workspace), "mcpServers": self._mcp_servers()}
             if self.resume_session_id:
                 session = await self._request("session/load", {**params, "sessionId": self.resume_session_id})
                 session_id = self.resume_session_id
@@ -287,6 +306,17 @@ class AcpAgyClient:
         except BaseException:
             await self.disconnect()
             raise
+
+    def _mcp_servers(self) -> list[dict[str, Any]]:
+        """The OBS tool server, when OBS gave this session an identity and token."""
+        if not self.obs_tools:
+            return []
+        source = str(Path(__file__).resolve().parents[1])
+        env = {"OBS_AGY_TEAM": self.obs_tools["team"], "OBS_AGY_AGENT": self.obs_tools["agent"],
+               "OBS_AGY_TOOL_TOKEN": self.obs_tools["token"], "PYTHONPATH": source,
+               "OBS_CONTROL_DIR": os.environ.get("OBS_CONTROL_DIR") or "/workspace/runtime/state/obs-control"}
+        return [{"name": "obs", "command": sys.executable, "args": ["-m", "obs_agent.agy_mcp"],
+                 "env": [{"name": k, "value": v} for k, v in env.items()]}]
 
     async def _select(self, category: str, value: str, session: dict[str, Any]) -> None:
         options = [o for o in session.get("configOptions") or [] if o.get("category") == category]
@@ -310,8 +340,9 @@ class AcpAgyClient:
         note = (f"OBS provider note: you are an OBS agent on Gemini 4 through Antigravity, with your own file "
                 f"and shell tools. Your workspace is {self.workspace}; the vault is {self.vault}. OBS answers "
                 "tool permission prompts: reads of Daniel's recordings and anything derived from them are "
-                "refused (R38), as is the Antigravity login. OBS tools (inbox messages, launching agents) are "
-                "not connected yet; your final text reply is what OBS delivers.\n\n")
+                "refused (R38), as is the Antigravity login. OBS's own tools (SendInboxMessage, ReadInbox, "
+                "search_team, AgentTask and the rest) are on the MCP server named obs; use them to message "
+                "or launch agents. Your final text reply is what OBS delivers to your topic.\n\n")
         # Said once per conversation: a resumed conversation already holds it.
         first = not self.resume_session_id and not self._noted
         self._noted = True
