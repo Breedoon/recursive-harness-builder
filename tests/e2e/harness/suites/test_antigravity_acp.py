@@ -151,3 +151,71 @@ async def test_antigravity_agent_uses_obs_tools(lane):
     assert sent[0].get("from") == child or child in json.dumps(sent[0]), sent[0]
     text = await _bot_text(lane, int(end["topic_id"]), None)
     assert f"TOOLS-{nonce}" in text and parent in text, text[-3000:]
+
+
+async def test_antigravity_agent_tool_parameters(lane):
+    """6. ops-826.4.14: the tools whose schemas OBS declared as bare parameter maps reach the
+    Gemini agent with their parameters: it launches a Haiku child with AgentTask and reads its
+    answer with AgentTaskOutput (agent_name, block, timeout), creates a one-shot schedule with
+    CronCreate and sees it in CronList, then deletes it with CronDelete in the next turn."""
+    nonce = _nonce()
+    topic = await lane.new_topic()
+    ready = await lane.turn(topic, f"Reply with exactly READY-{nonce}; do not call tools.")
+    team, parent = ready.end["team"], ready.end["agent_name"]
+    mark = lane.events.mark()
+    label = f"e2e-cron-{nonce}"
+    prompt = (
+        "Isolated E2E fixture. Use the OBS tools on the MCP server named obs, not shell commands, in order: "
+        f"1) call AgentTask with fork false, model \"haiku\", effort \"low\", display_name \"Grandchild {nonce}\" and "
+        f"prompt \"Reply with exactly GC-{nonce} and call no tools.\"; "
+        "2) call AgentTaskOutput with agent_name set to the agent_name that AgentTask returned, block true and timeout 300; "
+        f"3) call CronCreate with schedule_mode \"interval\", interval_seconds 86400, max_runs 1, description \"{label}\" "
+        f"and prompt \"E2E fixture schedule {nonce}; reply DONE.\"; 4) call CronList. "
+        f"Then reply with one line: PARAMS-{nonce} <grandchild agent_name> <the reply text AgentTaskOutput showed> "
+        "<the schedule id CronCreate returned> <yes if CronList listed it, else no>."
+    )
+    launched = await lane.control(
+        "--json", "--as", _CALLER, "launch", "--parent-team", team, "--parent", parent,
+        "--name", f"Antigravity params {nonce}", "--fresh", "--model", "gemini-4-hydrogen",
+        "--effort", "high", "--prompt", prompt, timeout=300,
+    )
+    assert launched["rc"] == 0, launched
+    response = json.loads(launched["stdout"])
+    assert response["ok"], response
+    fields = {key.strip(): value.strip() for line in response["text"].splitlines()
+              for key, sep, value in [line.partition(":")] if sep}
+    child = fields["agent_name"]
+
+    end = await lane.wait("turn_end", agent=child, after=mark, timeout=_TURN)
+    assert end.get("failed") is False, end
+    assert end.get("cli_runtime") == "antigravity-acp", end
+    child_topic = int(end["topic_id"])
+    text = await _bot_text(lane, child_topic, None)
+    line = next((l for l in text.splitlines() if f"PARAMS-{nonce}" in l), "")
+    assert line and f"GC-{nonce}" in line, text[-3000:]
+
+    with lane.state_db() as db:
+        rows = db.execute("select schedule_id, enabled, max_runs, interval_seconds from topic_schedule "
+                          "where description = ?", (label,)).fetchall()
+    assert len(rows) == 1, rows
+    schedule_id, enabled, max_runs, interval = rows[0]
+    assert (enabled, max_runs, interval) == (1, 1, 86400), rows
+    assert schedule_id in line and line.rstrip().endswith("yes"), line
+
+    audit = await lane.exec("cat", "/workspace/runtime/state/obs-control/audit.jsonl")
+    calls = [json.loads(l) for l in (audit.get("stdout") or "").splitlines() if l.strip()]
+    used = {(c["target"].get("tool"), c["outcome"]) for c in calls
+            if c.get("op") == "agent_tool" and c.get("target", {}).get("agent_name") == child}
+    for tool in ("AgentTask", "AgentTaskOutput", "CronCreate", "CronList"):
+        assert (tool, "ok") in used, (tool, sorted(used))
+
+    deleted = await lane.turn(child_topic, f"Use the obs CronDelete tool to delete schedule {schedule_id}. "
+                              f"Then reply with exactly DELETED-{nonce}.", timeout=_TURN)
+    assert deleted.end.get("failed") is False, deleted.end
+    with lane.state_db() as db:
+        left = db.execute("select enabled from topic_schedule where schedule_id = ?", (schedule_id,)).fetchall()
+    assert left in ([], [(0,)]), left
+
+    # The Haiku grandchild is a Claude CLI: let it end its turn so the CLI-identity check sees it.
+    grandchild = line.split()[line.split().index(f"PARAMS-{nonce}") + 1]
+    await lane.wait("turn_end", agent=grandchild, after=mark, timeout=_TURN)
