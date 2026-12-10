@@ -629,6 +629,42 @@ def _inbox_lock(path: Path) -> asyncio.Lock:
     return lock
 
 
+def _team_inbox_path(team_name: str, agent_name: str) -> Path:
+    return Path.home() / ".claude" / "teams" / team_name / "inboxes" / f"{agent_name}.json"
+
+
+def _read_inbox_entries(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, list):
+        raise ValueError(f"inbox is not a list: {path}")
+    return [item for item in loaded if isinstance(item, dict)]
+
+
+async def append_inbox_entry_once(team_name: str, agent_name: str, entry: dict, *, delivery_id: str) -> bool:
+    """Append one entry unless an entry with this delivery id is already there (ops-826.5).
+
+    Uses the same per-file lock as SendInboxMessage and ReadInbox, so it must run in the daemon.
+    Returns False when the entry was already present.
+    """
+    path = _team_inbox_path(team_name, agent_name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    async with _inbox_lock(path):
+        entries = _read_inbox_entries(path)
+        if any(item.get("_obs_delivery_id") == delivery_id for item in entries):
+            return False
+        entries.append({**entry, "_obs_delivery_id": delivery_id})
+        path.write_text(json.dumps(entries, ensure_ascii=True), encoding="utf-8")
+        return True
+
+
+async def inbox_has_delivery(team_name: str, agent_name: str, delivery_id: str) -> bool:
+    path = _team_inbox_path(team_name, agent_name)
+    async with _inbox_lock(path):
+        return any(item.get("_obs_delivery_id") == delivery_id for item in _read_inbox_entries(path))
+
+
 def create_obs_tools(
     config: OBSConfig,
     get_session_id: Callable[[], str | None],
@@ -1550,6 +1586,21 @@ def create_obs_tools(
             allow_cold_wake = _coerce_bool_arg(args.get("allow_cold_wake", False), name="allow_cold_wake")
         except ValueError:
             return _error_result("Cannot use SendInboxMessage: allow_cold_wake must be true or false")
+
+        external_router = getattr(hook_state, "external_agent_router", None) if hook_state is not None else None
+        external_binding = external_router.route(team_name, recipient) if external_router is not None else None
+        if external_binding is not None:
+            # ops-826.5: an attached external agent (Dot). The sender is the calling agent's own
+            # bootstrap identity, never the model-supplied sender label.
+            if bootstrap is None or not bootstrap.root_team_key or not bootstrap.agent_name:
+                return _error_result(f"Cannot use SendInboxMessage: {recipient} accepts messages from OBS agents only")
+            queued = external_router.enqueue(external_binding, sender_team=bootstrap.root_team_key.strip(),
+                                             sender_agent=bootstrap.agent_name, content=content)
+            return {
+                "content": [{"type": "text", "text": json.dumps(queued, ensure_ascii=True)}],
+                "tool_use_result": queued,
+                **({} if queued.get("success") else {"is_error": True}),
+            }
 
         if recipient.startswith(_EXTERNAL_SENDER_PREFIX):
             # obs-12: messages from scripts (obs-agentctl message) arrive "from external:NAME".
@@ -2510,6 +2561,25 @@ def create_obs_tools(
             parent_name=parent,
             next_cursor=live_next_cursor,
         )
+        external_router = getattr(hook_state, "external_agent_router", None) if hook_state is not None else None
+        caller_bootstrap = _current_obs_bootstrap()
+        if external_router is not None and offset == 0 and caller_bootstrap is not None and caller_bootstrap.root_team_key:
+            # ops-826.5: external agents this agent's team may message (not lineage members).
+            try:
+                external = external_router.directory(caller_bootstrap.root_team_key.strip())
+            except Exception:
+                logger.warning("search_team: external agent directory failed", exc_info=True)
+                external = []
+            if external:
+                result = {**result, "external_agents": external}
+                element = ET.Element("external_agents")
+                for item in external:
+                    ET.SubElement(element, "external_agent", {
+                        "agent_name": item["agent_name"], "team_name": item["team_name"], "tier": item["tier"],
+                        "fork": item["capabilities"].get("fork", "unknown"),
+                        "obs_tools": item["capabilities"].get("obs_tools", "unknown"), "send": item["send"],
+                    })
+                xml_text = xml_text + "\n" + ET.tostring(element, encoding="unicode")
         return {
             "content": [{"type": "text", "text": xml_text}],
             "tool_use_result": result,

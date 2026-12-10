@@ -229,6 +229,13 @@ def _isolate_control_channel(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_external_agents(tmp_path_factory, monkeypatch):
+    """Never let a test bot start the live external-agent worker, which drives the real Dot UI (ops-826.5)."""
+    monkeypatch.setenv("OBS_EXTERNAL_AGENTS_JOURNAL", str(tmp_path_factory.mktemp("external-agents") / "absent" / "journal.sqlite"))
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _isolate_session_replay_state(tmp_path_factory, monkeypatch):
     """Keep fork/replay provenance and terminal-completion receipts off production.
 

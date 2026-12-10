@@ -812,6 +812,24 @@ def _is_killable_cli_pid(pid: object) -> bool:
     return isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 and pid != os.getpid()
 
 
+class _ExternalAgentRouterProxy:
+    """Lets each route's hook state reach the bot's external-agent runtime once it is running (ops-826.5)."""
+
+    def __init__(self, bot: "TelegramBot") -> None:
+        self._bot = bot
+
+    def route(self, team_name: str, recipient: str):
+        runtime = self._bot._external_agents
+        return runtime.route(team_name, recipient) if runtime is not None else None
+
+    def enqueue(self, binding, **kwargs):
+        return self._bot._external_agents.enqueue(binding, **kwargs)
+
+    def directory(self, sender_team: str):
+        runtime = self._bot._external_agents
+        return runtime.directory(sender_team) if runtime is not None else []
+
+
 class TelegramBot:
     """Telegram bot that wraps ConversationRunner."""
 
@@ -967,6 +985,9 @@ class TelegramBot:
         self._cli_parent_waits: dict[str, int] = {}
         self._idle_kill_tasks: set[asyncio.Task] = set()
         self._cli_hang_task: asyncio.Task | None = None
+        # ops-826.5: external agents (Dot) — off unless an administrator created the journal.
+        self._external_agents: Any = None
+        self._external_agents_checked = False
         # Loop-stall fix (2026-10-21): last head uuid validated by a per-stream-event
         # refresh, per session. Turn/done/post_run refreshes always re-validate.
         self._event_loop_head_checked: dict[str, str] = {}
@@ -3917,6 +3938,7 @@ class TelegramBot:
         hook_state.cron_deleter = self._make_cron_deleter(route)
         hook_state.inbox_recipient_validator = self._make_inbox_recipient_validator(route)
         hook_state.inbox_message_notifier = self._make_inbox_message_notifier(route)
+        hook_state.external_agent_router = _ExternalAgentRouterProxy(self)
         hook_state.stop_event_notifier = self._make_stop_event_notifier(route)
         hook_state.context_snapshot_provider = self._make_context_snapshot_provider(route)
         hook_state.team_status_provider = self._make_team_status_provider(route)
@@ -7480,6 +7502,7 @@ class TelegramBot:
             logger.debug("[loop_stall] monitor start failed", exc_info=True)
         if self._background_task is None or self._background_task.done():
             self._background_task = asyncio.create_task(self._background_poller_loop())
+        self._start_external_agents()
         if self._schedule_poller_task is None or self._schedule_poller_task.done():
             self._schedule_poller_task = asyncio.create_task(self._schedule_poller_loop())
         if (
@@ -8180,8 +8203,75 @@ class TelegramBot:
         except Exception:
             logger.debug("[cli_hang_watchdog] notice failed route=%s", state.route, exc_info=True)
 
+    def _start_external_agents(self) -> None:
+        """Start the external-agent worker once, if its journal exists (ops-826.5)."""
+        if self._external_agents_checked:
+            return
+        self._external_agents_checked = True
+        try:
+            from obs_agent.external_agent_runtime import ExternalAgentRuntime
+
+            runtime = ExternalAgentRuntime.from_environment(self._deliver_external_reply, self._external_reply_present)
+        except Exception:
+            logger.warning("external agents failed to start", exc_info=True)
+            return
+        if runtime is None:
+            return
+        self._external_agents = runtime
+        runtime.start()
+        logger.info("external agents running: %s", [b.agent for b in runtime.store.attached_bindings()])
+
+    async def _external_reply_present(self, delivery: Any) -> bool:
+        from obs_agent.tools import inbox_has_delivery
+
+        return await inbox_has_delivery(delivery.to_team, delivery.to_agent, delivery.delivery_id)
+
+    async def _deliver_external_reply(self, delivery: Any) -> Any:
+        """Write an external agent's reply into the asking agent's inbox once, then wake it if it is warm."""
+        from obs_agent.external_agents import ProviderResult
+        from obs_agent.tools import append_inbox_entry_once
+
+        summary = f"reply from {delivery.from_agent}"
+        entry = {
+            "from": delivery.from_agent,
+            "from_team": delivery.from_team,
+            "text": delivery.content,
+            "summary": summary,
+            "timestamp": datetime.fromtimestamp(delivery.created_at, timezone.utc).isoformat().replace("+00:00", "Z"),
+            "read": False,
+            "message_id": delivery.message_id,
+            "correlation_id": delivery.correlation_id,
+        }
+        created = await append_inbox_entry_once(delivery.to_team, delivery.to_agent, entry, delivery_id=delivery.delivery_id)
+        if not created:
+            return ProviderResult("persisted", {"inbox_persisted": True, "wake_state": "unknown"})
+        sentinel = TelegramRoute(chat_id=0, thread_id=None)
+        wake = "unknown"
+        try:
+            status = await self._make_inbox_recipient_validator(sentinel)(
+                {"team_name": delivery.to_team, "recipient": delivery.to_agent, "allow_cold_wake": False})
+            if status.get("cold"):
+                wake = "cold"  # kept in its inbox; read at its next wake
+            elif not status.get("deliverable"):
+                wake = "failed"
+            else:
+                notified = await self._make_inbox_message_notifier(sentinel)({
+                    "team_name": delivery.to_team, "recipient": delivery.to_agent, "sender": delivery.from_agent,
+                    "sender_team": delivery.from_team, "content": delivery.content, "summary": summary,
+                    "_direct_send": True,
+                })
+                wake = "failed" if isinstance(notified, dict) and notified.get("delivered") is False else "woken"
+        except Exception:
+            logger.warning("external reply wake failed for %s", delivery.delivery_id, exc_info=True)
+        return ProviderResult("persisted", {"inbox_persisted": True, "wake_state": wake})
+
     async def shutdown(self) -> None:
         """Stop background tasks owned by this adapter."""
+        if self._external_agents is not None:
+            try:
+                await self._external_agents.stop()
+            except Exception:
+                logger.warning("external agents stop failed", exc_info=True)
         for task in [*self._idle_kill_tasks, self._crash_snapshot_task, self._idle_evict_task, self._cli_hang_task, *self._stop_escalation_tasks]:
             if task is not None and not task.done():
                 task.cancel()

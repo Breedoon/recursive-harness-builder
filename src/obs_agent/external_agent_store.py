@@ -48,6 +48,8 @@ def _hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+ANY_TEAM = "*"  # a grant to every sender team (one shared Dot serves the whole fleet)
+
 ACTIVE_CHANNEL: contextvars.ContextVar[tuple[int, str] | None] = contextvars.ContextVar("external_agent_channel", default=None)
 ACTIVE_GRANT_FENCE: contextvars.ContextVar[tuple[int, str] | None] = contextvars.ContextVar("external_agent_grant_fence", default=None)
 
@@ -58,6 +60,16 @@ class ChannelLease:
         self.handle = handle
         self.path = path
         self.active = True
+
+
+def _grant(db: sqlite3.Connection, provider: str, external_id: str, team: str, agent: str, sender_team: str):
+    """The sender team's own grant, else the projection's every-team grant."""
+    for candidate in (sender_team, ANY_TEAM):
+        row = db.execute("""SELECT * FROM external_team_grants WHERE provider=? AND external_id=?
+            AND team=? AND agent=? AND sender_team=?""", (provider, external_id, team, agent, candidate)).fetchone()
+        if row is not None and row["active"]:
+            return row
+    return None
 
 
 class ExternalAgentStore:
@@ -349,13 +361,30 @@ class ExternalAgentStore:
                 (*key, binding.route_generation, generation, int(active)))
 
     def team_grant(self, binding: AgentBinding, sender_team: str) -> int | None:
-        row = self.db.execute("""SELECT g.grant_generation FROM external_team_grants g
-            JOIN agent_projections p USING(provider,external_id,team,agent)
-            WHERE g.provider=? AND g.external_id=? AND g.team=? AND g.agent=? AND g.sender_team=?
-              AND g.active=1 AND p.attached=1 AND g.route_generation=p.route_generation AND p.route_generation=?""",
-            (binding.identity.provider, binding.identity.external_id, binding.team, binding.agent,
-             sender_team, binding.route_generation)).fetchone()
-        return row["grant_generation"] if row else None
+        projection = self.db.execute("""SELECT attached,route_generation FROM agent_projections
+            WHERE provider=? AND external_id=? AND team=? AND agent=?""",
+            (binding.identity.provider, binding.identity.external_id, binding.team, binding.agent)).fetchone()
+        if not projection or not projection["attached"] or projection["route_generation"] != binding.route_generation:
+            return None
+        row = _grant(self.db, binding.identity.provider, binding.identity.external_id, binding.team, binding.agent, sender_team)
+        return row["grant_generation"] if row and row["route_generation"] == binding.route_generation else None
+
+    def jobs(self, *, states: tuple[str, ...] | None = None, limit: int = 50) -> list[dict]:
+        """Job rows without their content, newest first (for status and admin views)."""
+        columns = ("seq,message_id,provider,external_id,sender_team,sender_agent,recipient_team,recipient_agent,"
+                   "correlation_id,state,provider_ack_state,created_at,updated_at")
+        if states:
+            marks = ",".join("?" for _ in states)
+            rows = self.db.execute(f"SELECT {columns} FROM jobs WHERE state IN ({marks}) ORDER BY seq DESC LIMIT ?",
+                                   (*states, limit)).fetchall()
+        else:
+            rows = self.db.execute(f"SELECT {columns} FROM jobs ORDER BY seq DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def unknown_jobs(self, identity: ProviderIdentity) -> list[str]:
+        rows = self.db.execute("SELECT message_id FROM jobs WHERE provider=? AND external_id=? AND state='send-unknown' ORDER BY seq",
+                               (identity.provider, identity.external_id)).fetchall()
+        return [row["message_id"] for row in rows]
 
     def enqueue(self, identity: ProviderIdentity, message: AgentMessage, *, idempotency_key: str | None = None,
                 expected_binding: AgentBinding | None = None, expected_grant: int | None = None) -> tuple[str, bool]:
@@ -383,10 +412,8 @@ class ExternalAgentStore:
             if not attached or (expected_binding is not None and expected_binding.route_generation != attached["route_generation"]):
                 raise IdentityConflict("authorized route changed before acceptance")
             recipient = (attached["team"], attached["agent"])
-            grant = db.execute("""SELECT * FROM external_team_grants WHERE provider=? AND external_id=?
-                AND team=? AND agent=? AND sender_team=?""",
-                (identity.provider, identity.external_id, *recipient, message.sender_team)).fetchone()
-            if (not grant or not grant["active"] or grant["route_generation"] != attached["route_generation"]
+            grant = _grant(db, identity.provider, identity.external_id, *recipient, message.sender_team)
+            if (not grant or grant["route_generation"] != attached["route_generation"]
                     or (expected_grant is not None and grant["grant_generation"] != expected_grant)):
                 raise IdentityConflict("sender team has no current grant")
             if idempotency_key is not None:
@@ -494,10 +521,8 @@ class ExternalAgentStore:
             if ((attached["team"], attached["agent"]) != (row["recipient_team"], row["recipient_agent"])
                     or attached["route_generation"] != row["route_generation"]):
                 raise IdentityConflict("job recipient attachment changed or requires reconciliation")
-            grant = db.execute("""SELECT active,route_generation,grant_generation FROM external_team_grants
-                WHERE provider=? AND external_id=? AND team=? AND agent=? AND sender_team=?""",
-                (row["provider"], row["external_id"], row["recipient_team"], row["recipient_agent"], row["sender_team"])).fetchone()
-            if (not grant or not grant["active"] or grant["route_generation"] != row["route_generation"]
+            grant = _grant(db, row["provider"], row["external_id"], row["recipient_team"], row["recipient_agent"], row["sender_team"])
+            if (not grant or grant["route_generation"] != row["route_generation"]
                     or grant["grant_generation"] != row["grant_generation"]):
                 raise IdentityConflict("job grant changed or requires reconciliation")
             ack = db.execute("""SELECT message_id FROM jobs WHERE provider=? AND external_id=?
@@ -705,10 +730,8 @@ class ExternalAgentStore:
             if (not route or not route["attached"] or (route["team"], route["agent"]) != (job["recipient_team"], job["recipient_agent"])
                     or route["route_generation"] != job["route_generation"]):
                 raise StateConflict("permission job's original attachment changed or requires reconciliation")
-            grant = db.execute("""SELECT active,route_generation,grant_generation FROM external_team_grants
-                WHERE provider=? AND external_id=? AND team=? AND agent=? AND sender_team=?""",
-                (job["provider"], job["external_id"], job["recipient_team"], job["recipient_agent"], job["sender_team"])).fetchone()
-            if (not grant or not grant["active"] or grant["route_generation"] != job["route_generation"]
+            grant = _grant(db, job["provider"], job["external_id"], job["recipient_team"], job["recipient_agent"], job["sender_team"])
+            if (not grant or grant["route_generation"] != job["route_generation"]
                     or grant["grant_generation"] != job["grant_generation"]):
                 raise StateConflict("permission job's grant changed or requires reconciliation")
             if not event or event["kind"] != "permission_request":

@@ -380,6 +380,8 @@ class HookState:
     cron_deleter: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
     inbox_recipient_validator: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
     inbox_message_notifier: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None
+    # ops-826.5: routes SendInboxMessage to attached external agents (Dot) and lists them in search_team.
+    external_agent_router: Any = None
     # ops-826.4: secret the bot gave this route's Antigravity process for its OBS tool server
     # (control op agent_tool); replaced at every connect.
     acp_tool_token: str | None = None
