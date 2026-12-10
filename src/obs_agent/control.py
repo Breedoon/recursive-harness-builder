@@ -256,6 +256,11 @@ def send_request(op: str, caller: str, args: dict[str, Any], *, idempotency_key:
         token = token_path().read_text(encoding="utf-8").strip()
     except OSError as exc:
         return 2, {"ok": False, "error": f"cannot read control token ({exc}); is OBS running here?"}
+    # obs-76.3: the calling agent's own identity, from the env OBS gives every agent's shell, so the
+    # server can apply the R38 gate to a recording-marked agent's control calls too.
+    team, agent = os.environ.get("CLAUDE_CODE_TEAM_NAME", "").strip(), os.environ.get("CLAUDE_CODE_AGENT_NAME", "").strip()
+    if team and agent:
+        args = {**args, "_caller_team": team, "_caller_agent": agent}
     payload = {"op": op, "caller": caller, "args": args, "token": token}
     if idempotency_key:
         payload["idempotency_key"] = idempotency_key

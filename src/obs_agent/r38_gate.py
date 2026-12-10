@@ -146,6 +146,10 @@ class R38Store:
     def route_key(chat_id: int, thread_id: int | None) -> str:
         return f"{int(chat_id)}:{'' if thread_id is None else int(thread_id)}"
 
+    @staticmethod
+    def session_key(session_id: str) -> str:
+        return f"session:{str(session_id).strip()}"
+
     def _load(self) -> None:
         try:
             self._mtime_ns = self.marks_path.stat().st_mtime_ns
@@ -207,7 +211,11 @@ class R38Store:
             if new != current:
                 self._marks[key] = {"mode": new, "reason": reason, "at": round(time.time(), 3)}
                 if not self.degraded:  # never overwrite an unreadable file and lose the marks in it
-                    self._save()
+                    try:
+                        self._save()
+                    except OSError:
+                        # Kept in memory: this process still gates; delivery must not break on a disk error.
+                        logger.error("[r38] could not save marks; mark kept in memory only", exc_info=True)
                 logger.info("[r38] marked route=%s mode=%s reason=%s", key, new, reason)
         return new
 

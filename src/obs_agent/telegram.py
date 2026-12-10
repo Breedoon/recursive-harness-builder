@@ -2417,7 +2417,24 @@ class TelegramBot:
 
     def _r38_mark(self, route: TelegramRoute, mode: str, *, reason: str) -> None:
         store = self._r38_store()
-        store.mark(store.route_key(route.chat_id, route.thread_id), mode, reason=reason)
+        mode = store.mark(store.route_key(route.chat_id, route.thread_id), mode, reason=reason)
+        state = self._get_state(route, create=False)
+        if state is not None and state.session_id:
+            store.mark(store.session_key(state.session_id), mode, reason=reason)
+
+    def _r38_note_session(self, state: TelegramSessionState) -> None:
+        """Remember every session id a marked route uses, so a later session_source fork of
+        an old session is still marked after the route moved on (review B1)."""
+        session_id = state.session_id
+        if not session_id:
+            return
+        try:
+            mode = self._r38_mode(state.route)
+            if mode is not None:
+                store = self._r38_store()
+                store.mark(store.session_key(session_id), mode, reason="session of a marked route")
+        except Exception:
+            logger.error("[r38] could not record a marked route's session id", exc_info=True)
 
     def _r38_outbound(
         self,
@@ -2464,7 +2481,9 @@ class TelegramBot:
         requested = _r38.parse_mode(env.pop(_r38.ENV_MARKER, None)) if env else None
         mode = _r38.stricter(requested, self._r38_mode(parent_state.route))
         if source_session_id and source_session_id != parent_state.session_id:
+            store = self._r38_store()
             mode = _r38.stricter(mode, self._r38_mode(self._route_by_session_id.get(source_session_id)))
+            mode = _r38.stricter(mode, store.mode(store.session_key(source_session_id)))
         if mode is not None and not _r38.is_local_model(child_model):
             raise RuntimeError(
                 f"R38: this agent would read or inherit Daniel's recordings (marked {mode!r} by "
@@ -4024,6 +4043,7 @@ class TelegramBot:
         hook_state.inbox_message_notifier = self._make_inbox_message_notifier(route)
         hook_state.external_agent_router = _ExternalAgentRouterProxy(self)
         hook_state.inbox_content_gate = self._make_inbox_content_gate(route)
+        hook_state.inbox_read_gate = self._make_inbox_read_gate(route)
         hook_state.stop_event_notifier = self._make_stop_event_notifier(route)
         hook_state.context_snapshot_provider = self._make_context_snapshot_provider(route)
         hook_state.team_status_provider = self._make_team_status_provider(route)
@@ -4059,6 +4079,7 @@ class TelegramBot:
     def _bind_state_session(self, state: TelegramSessionState) -> None:
         session_id = state.session_id
         if session_id:
+            self._r38_note_session(state)
             self._route_by_session_id[session_id] = state.route
             self._upsert_route_inbox_target(state)
             self._persist_state_for_route(state.route)
@@ -4075,6 +4096,7 @@ class TelegramBot:
         record = self._find_task_by_child_route(state.route)
         if record is None or record.child_session_id == session_id:
             return
+        self._r38_note_session(state)
         previous = record.child_session_id
         record.child_session_id = session_id
         self._persist_task_handle_record(record)
@@ -4155,6 +4177,22 @@ class TelegramBot:
             return "recipient has no current route binding"
         return message or "recipient wake failed"
 
+    def _make_inbox_read_gate(self, route: TelegramRoute):
+        def _gate(payload: dict[str, Any]) -> str | None:
+            if self._r38_route_is_local(route):
+                return None
+            team_name = str(payload.get("team_name") or "").strip()
+            agent = str(payload.get("agent") or "").strip()
+            target = self._control_agent_state(team_name, agent) if team_name and agent else None
+            if target is not None and self._r38_mode(target.route) is not None:
+                return (
+                    "R38: that agent reads Daniel's recordings and its inbox may hold what derives from "
+                    "them, so only a local model may read it"
+                )
+            return None
+
+        return _gate
+
     def _make_inbox_content_gate(self, route: TelegramRoute):
         def _gate(payload: dict[str, Any]) -> dict[str, Any]:
             content = payload.get("content")
@@ -4167,17 +4205,21 @@ class TelegramBot:
             if team_name and recipient and not recipient.startswith("external:"):
                 target_state = self._control_agent_state(team_name, recipient)
                 target = target_state.route if target_state is not None else None
-            sender = str(payload.get("sender") or "")
+            # The sender label is free text the agent chooses; a marked agent sends under its own
+            # OBS identity only (review B4), and logs carry only that.
+            own_state = self._get_state(route, create=False)
+            projection = self._state_inbox_projection(own_state, allow_jsonl_lookup=False) if own_state is not None else None
+            sender = (projection[1] if projection and projection[1] else None) or f"r38-route-{route.chat_id}-{route.thread_id}"
             label = f"{team_name}/{recipient}"
             gated_content, applied = self._r38_outbound(
                 source=route, recipient=target, text=content, surface="inbox",
                 sender=sender, recipient_label=label,
             )
             if not applied:
-                return {"content": content, "summary": summary}
+                return {"content": content, "summary": summary, "sender": sender}
             # The summary is the sender's own words too; the recipient sees only the status word.
             status = (gated_content or "").split("\n", 1)[0].split(".", 1)[0].strip()
-            return {"content": gated_content, "summary": status[:40] or None}
+            return {"content": gated_content, "summary": status[:40] or None, "sender": sender}
 
         return _gate
 
@@ -7677,11 +7719,23 @@ class TelegramBot:
         from obs_agent.control import tool_result_to_control
 
         label = f"external:{caller}"
+        # obs-76.3: obs-agentctl forwards the calling agent's identity; a recording-marked
+        # agent's control calls get the same R38 gate as its tools.
+        caller_team = str(args.pop("_caller_team", "") or "").strip()
+        caller_agent = str(args.pop("_caller_agent", "") or "").strip()
+        caller_state = self._control_agent_state(caller_team, caller_agent) if caller_team and caller_agent else None
+        caller_r38 = self._r38_mode(caller_state.route) if caller_state is not None else None
+        if caller_r38 is not None and op in ("launch", "new_tree"):
+            return {"ok": False, "error": (
+                "R38: this agent is marked as reading Daniel's recordings; launch children with AgentTask, "
+                "which keeps them local and gated. Nothing was launched.")}
         if op == "message":
             hook_state = HookState()
             sentinel = TelegramRoute(chat_id=0, thread_id=None)
             hook_state.inbox_recipient_validator = self._make_inbox_recipient_validator(sentinel)
             hook_state.inbox_message_notifier = self._make_inbox_message_notifier(sentinel)
+            if caller_r38 is not None:
+                hook_state.inbox_content_gate = self._make_inbox_content_gate(caller_state.route)
             tools = self._control_tools(hook_state=hook_state, session_id=None)
             result = await tools["SendInboxMessage"]({
                 "team_name": str(args["team_name"]).strip(),
@@ -7916,6 +7970,11 @@ class TelegramBot:
                 env = json.loads(env)
             except json.JSONDecodeError as exc:
                 return {"ok": False, "error": f"env must be a JSON object: {exc}"}
+        if isinstance(env, dict) and _r38.ENV_MARKER in env:
+            # obs-76.3: a new root has no parent for the gate to protect; readers are AgentTask children.
+            return {"ok": False, "error": (
+                f"R38: {_r38.ENV_MARKER} is not supported on a new tree; launch the reader with AgentTask "
+                "from a parent instead. Nothing was launched.")}
         chat = args.get("chat")
         if chat is None:
             chat = args.get("chat_id")
@@ -8860,6 +8919,7 @@ class TelegramBot:
         if current_id == session_id:
             return
 
+        self._r38_note_session(state)  # the session being left stays marked (obs-76.3)
         old_manager = state.session_manager
         state.session_manager = SessionManager(config=self._config, hook_state=state.hook_state)
         state.session_manager.client_slot_acquirer = self._make_cli_slot_acquirer(state)
@@ -8874,6 +8934,7 @@ class TelegramBot:
         if session_id:
             state.session_manager.set_session_id(session_id)
             self._route_by_session_id[session_id] = state.route
+            self._r38_note_session(state)
 
         if current_id:
             self._route_by_session_id.pop(current_id, None)
@@ -14154,6 +14215,22 @@ class TelegramBot:
             return self._task_not_found_result(task_id)
         task_label = "ForkTask" if record.is_fork else "AgentTask"
         caller_r38 = self._r38_mode(route)
+        resume_env = args.get("env") if isinstance(args.get("env"), dict) else {}
+        try:
+            requested_r38 = _r38.parse_mode(resume_env.get(_r38.ENV_MARKER))
+        except ValueError as exc:
+            return {"content": [{"type": "text", "text": f"{task_label} failed: {exc}"}], "is_error": True}
+        if requested_r38 is not None:
+            # obs-76.3: a launcher may mark an existing local agent it resumes as a reader.
+            if not self._r38_route_is_local(record.child_route):
+                return {
+                    "content": [{"type": "text", "text": (
+                        f"{task_label} failed: R38: a recording reader must run on a local model, and "
+                        "this agent does not. Nothing was sent."
+                    )}],
+                    "is_error": True,
+                }
+            self._r38_mark(record.child_route, requested_r38, reason=f"resume marker from {route.chat_id}:{route.thread_id}")
         if caller_r38 is not None and record.child_route != route:
             # obs-76.3: the resume prompt is this marked agent's words.
             if not self._r38_route_is_local(record.child_route):
@@ -14188,6 +14265,8 @@ class TelegramBot:
             ).strip()
             or record.description
         )
+        if caller_r38 is not None:
+            description = record.description  # obs-76.3: no new name from a marked resumer
         team_name = str(args.get("team_name") or "").strip() or record.team_name
         agent_name = (
             str(args.get("agent_name") or "").strip()
@@ -14534,6 +14613,11 @@ class TelegramBot:
             or args.get("name")
             or ""
         ).strip() or None
+        if self._r38_mode(route) is not None:
+            # obs-76.3: names a recording-marked launcher chooses reach hosted agents through
+            # lineage, search_team and task output; its children get neutral ones.
+            description = f"R38 worker {uuid.uuid4().hex[:6]}"
+            agent_name = None
         prompt = str(args["prompt"])
         # timeout_ms and max_turns disabled — all agents run without limits.
         timeout_ms = None

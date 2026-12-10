@@ -579,3 +579,24 @@ class TestScopedStop:
                              "--team", TEAM, "--agent", "c", "--expected-task-id", "task",
                              "--expected-launch-parent-message-id", "900"]) == 0
         assert seen["op"] == "stop" and seen["args"]["expected_launch_parent_message_id"] == 900
+
+
+@pytest.fixture(autouse=True)
+def _no_agent_identity(monkeypatch):
+    """obs-76.3: the client forwards the calling agent's identity; tests run without one unless they set it."""
+    monkeypatch.delenv("CLAUDE_CODE_TEAM_NAME", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_AGENT_NAME", raising=False)
+
+
+class TestCallerIdentityForwarding:
+    async def test_agent_identity_is_forwarded(self, ctl_dir, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CODE_TEAM_NAME", TEAM)
+        monkeypatch.setenv("CLAUDE_CODE_AGENT_NAME", "abcdef0123-reader")
+        dispatch = AsyncMock(return_value={"ok": True, "text": "sent"})
+
+        async def run():
+            await _client("message", "cron", {"team_name": TEAM, "recipient": "a", "content": "x"})
+        await _with_server(dispatch, run)
+        dispatch.assert_awaited_once_with("message", "cron", {
+            "team_name": TEAM, "recipient": "a", "content": "x",
+            "_caller_team": TEAM, "_caller_agent": "abcdef0123-reader"})

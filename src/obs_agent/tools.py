@@ -1594,7 +1594,7 @@ def create_obs_tools(
 
         def _r38_gate(target: str) -> str | None:
             """obs-76.3: rewrite content/summary for the recipient; an error text when the gate failed."""
-            nonlocal content, summary
+            nonlocal content, summary, sender
             gate = hook_state.inbox_content_gate if hook_state is not None else None
             if gate is None:
                 return None
@@ -1606,6 +1606,7 @@ def create_obs_tools(
                 return "Cannot use SendInboxMessage: the R38 gate could not check this message; nothing was sent"
             content = str(gated.get("content") or "")
             summary = gated.get("summary")
+            sender = str(gated.get("sender") or sender)
             return None
 
         external_router = getattr(hook_state, "external_agent_router", None) if hook_state is not None else None
@@ -1888,6 +1889,16 @@ def create_obs_tools(
             return _error_result("Cannot use ReadInbox: limit must be an integer")
         if limit <= 0:
             return _error_result("Cannot use ReadInbox: limit must be positive")
+        own = bootstrap is not None and agent == bootstrap.agent_name and team_name == bootstrap.root_team_key
+        read_gate = hook_state.inbox_read_gate if hook_state is not None else None
+        if not own and read_gate is not None:
+            try:
+                refusal = read_gate({"team_name": team_name, "agent": agent})
+            except Exception as exc:
+                logger.error("ReadInbox R38 gate failed: %s", type(exc).__name__)
+                refusal = "the R38 gate could not check this inbox"
+            if refusal:
+                return _error_result(f"Cannot use ReadInbox: {refusal}")
 
         inbox_path = (
             Path.home()

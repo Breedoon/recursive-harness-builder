@@ -265,3 +265,89 @@ async def test_send_inbox_message_gate(config, tmp_path, monkeypatch):
     hook_state.inbox_content_gate = bot._make_inbox_content_gate(TelegramRoute(chat_id=-100777, thread_id=99))
     await send(hosted_name, f"plain {SENTINEL}", "plain")
     assert SENTINEL in json.loads((inbox_dir / f"{hosted_name}.json").read_text())[-1]["text"]
+
+
+# ------------------------------------------------------------------ review fixes (B1-B5)
+
+
+def test_b1_fork_of_an_old_marked_session_is_marked(config):
+    bot, _ = _setup(config, parent_model=HOSTED)
+    child = bot._get_state(CHILD, create=False)
+    child.session_manager.set_session_id("sid-old")
+    bot._r38_note_session(child)
+    child.session_manager.set_session_id("sid-new")
+    bot._route_by_session_id.pop("sid-old", None)
+    parent = bot._get_state(PARENT, create=False)
+    mode, _ = bot._r38_launch_mode(parent_state=parent, child_model=LOCAL, env_override=None,
+                                   source_session_id="sid-old")
+    assert mode == "status"
+    # And it survives a restart of the store.
+    assert r38.R38Store(bot._state_dir()).mode("session:sid-old") == "status"
+
+
+@pytest.mark.asyncio
+async def test_b2_control_ops_from_a_marked_agent(config, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    bot, record = _setup(config, parent_model=HOSTED)
+    child = bot._get_state(CHILD, create=False)
+    hosted_name = "abcdef0123-hosted-boss"
+    targets = {record.agent_name: child, hosted_name: bot._get_state(PARENT, create=False)}
+    monkeypatch.setattr(bot, "_control_agent_state", lambda t, a: targets.get(a) if t == record.team_name else None)
+
+    async def _notified(**_k):
+        return None
+
+    monkeypatch.setattr(bot, "_recipient_delivery_status", lambda **k: {"deliverable": True})
+    monkeypatch.setattr(bot, "_recipient_cache_readiness", lambda **k: None)
+    monkeypatch.setattr(bot, "_handle_inbox_message_notification", _notified)
+    ident = {"_caller_team": record.team_name, "_caller_agent": record.agent_name}
+    out = await bot._control_dispatch("message", "script", {
+        "team_name": record.team_name, "recipient": hosted_name, "content": f"Done\n{SENTINEL}", **ident})
+    inbox = tmp_path / ".claude" / "teams" / record.team_name / "inboxes" / f"{hosted_name}.json"
+    assert "SENTINEL" not in inbox.read_text() and "R38 gate" in inbox.read_text(), out
+    for op in ("launch", "new_tree"):
+        refused = await bot._control_dispatch(op, "script", {"prompt": "x", **ident})
+        assert refused["ok"] is False and "R38" in refused["error"]
+    refused = await bot._control_new_tree(caller="script", args={
+        "title": "t", "prompt": "x", "env": json.dumps({r38.ENV_MARKER: "status"})})
+    assert refused["ok"] is False and "R38" in refused["error"]
+
+
+def test_b3_hosted_agent_cannot_read_a_marked_inbox(config, monkeypatch):
+    bot, record = _setup(config, parent_model=HOSTED)
+    child = bot._get_state(CHILD, create=False)
+    monkeypatch.setattr(bot, "_control_agent_state", lambda t, a: child if a == record.agent_name else None)
+    hosted_gate = bot._make_inbox_read_gate(PARENT)
+    assert "R38" in hosted_gate({"team_name": record.team_name, "agent": record.agent_name})
+    assert hosted_gate({"team_name": record.team_name, "agent": "abcdef0123-other"}) is None
+    bot._get_state(PARENT, create=False).session_manager.model_override = LOCAL
+    assert bot._make_inbox_read_gate(PARENT)({"team_name": record.team_name, "agent": record.agent_name}) is None
+
+
+def test_b4_marked_sender_label_is_its_own_identity(config, monkeypatch):
+    bot, record = _setup(config, parent_model=HOSTED)
+    monkeypatch.setattr(bot, "_state_inbox_projection", lambda state, **k: (record.team_name, record.agent_name))
+    gate = bot._make_inbox_content_gate(CHILD)
+    out = gate({"team_name": record.team_name, "recipient": "abcdef0123-x", "sender": f"label {SENTINEL}",
+                "content": "Done", "summary": "s"})
+    assert out["sender"] == record.agent_name and out["content"] == "Done"
+
+
+@pytest.mark.asyncio
+async def test_b5_resume_marker(config):
+    bot, record = _setup(config, parent_model=HOSTED, mark=None)
+    running = asyncio.create_task(asyncio.sleep(30))
+    bot._fork_task_tasks[record.task_id] = running  # returns "already running" after the R38 step
+    try:
+        args = {"prompt": "again", "env": {r38.ENV_MARKER: "status"}}
+        await bot._resume_fork_task(route=PARENT, state=bot._get_state(PARENT, create=False),
+                                    args=args, task_id=record.task_id)
+        assert bot._r38_mode(CHILD) == "status"
+        bot._get_state(CHILD, create=False).session_manager.model_override = HOSTED
+        bot._r38_store().clear(bot._r38_store().route_key(CHILD.chat_id, CHILD.thread_id))
+        out = await bot._resume_fork_task(route=PARENT, state=bot._get_state(PARENT, create=False),
+                                          args=args, task_id=record.task_id)
+        assert out.get("is_error") and "R38" in out["content"][0]["text"]
+        assert bot._r38_mode(CHILD) is None
+    finally:
+        running.cancel()
