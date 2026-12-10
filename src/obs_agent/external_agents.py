@@ -82,8 +82,9 @@ MANIFESTS: Mapping[str, CapabilityManifest] = MappingProxyType({
     ),
     "antigravity-flash": _manifest(
         "antigravity-flash", AgentTier.CHAT_ONLY,
-        send=("supported", "OBS route of the headless agy CLI"), wake=("supported", "the same OBS route"),
-        reply=("supported", "its answer in its own topic"),
+        send=("supported", "OBS route of the headless agy CLI"),
+        wake=("unknown", "an inbox message to an idle Flash route is not tested"),
+        reply=("unknown", "it answers in its own topic; a reply to the asking agent is not tested"),
         resume=("unsupported", "session.py refuses resume for the headless CLI"),
         fork=("unsupported", NO_FORK), stop=("unknown", "not tested"),
         native_tools=("unsupported", "reasoning-only route"), obs_tools=("unsupported", "no tool server on this route"),

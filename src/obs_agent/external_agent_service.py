@@ -285,6 +285,9 @@ class ExternalAgentService:
         if operation == "collect" and state in {"pending", "accepted"}:
             return {"state": "accepted", "message_id": message_id}
         allowed = {"accepted", "awaiting-input", "completed", "interrupted", "failed"}
+        if operation == "send" and state == "busy":
+            self.store.transition(lease, message_id, expected="sending", target="queued")
+            return {"state": "busy", "message_id": message_id}
         if operation == "send" and state == "failed-before-send":
             self.store.transition(lease, message_id, expected="sending", target=state, result=encoded)
         elif state in allowed:

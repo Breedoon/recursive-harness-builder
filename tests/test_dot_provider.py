@@ -77,7 +77,7 @@ def test_simulated_dot_job_reaches_durable_reply_outbox(tmp_path, rig):
         service = ExternalAgentService(store, {"dot": provider})
         assert asyncio.run(service.run_once(binding.identity))["state"] == "accepted"
         assert asyncio.run(service.run_once(binding.identity))["state"] == "completed"
-        assert store.delivery("reply:msg1")["content"] == "answer\n"
+        assert store.delivery("reply:msg1")["content"] == "answer"
         assert store.job("msg1")["provider_ack_state"] == "none"  # the helper cleared the marker at collect
         assert asyncio.run(service.run_once(binding.identity))["state"] == "idle-or-blocked"
     finally:
@@ -93,9 +93,9 @@ def test_send_once_then_collect_own_turn(rig):
     assert len(runner.calls) == 1
     result = asyncio.run(provider.collect(binding, message, emit))
     assert result.state == "completed"
-    assert result.payload == {"text": "answer\n", "owner_message_id_stable": True}
+    assert result.payload["text"] == "answer" and result.payload["owner_message_id_stable"] is True
     # Collecting again (e.g. after a crash before the journal noted it) reads the receipt, not the UI.
-    assert asyncio.run(provider.collect(binding, message, emit)).payload["text"] == "answer\n"
+    assert asyncio.run(provider.collect(binding, message, emit)).payload["text"] == "answer"
     assert len(runner.calls) == 2
 
 
@@ -123,7 +123,7 @@ def test_answer_without_the_jobs_nonce_never_completes(rig):
     asyncio.run(provider.send(binding, message, emit))
     runner.mode = "no-nonce"
     result = asyncio.run(provider.collect(binding, message, emit))
-    assert (result.state, result.payload["reason"]) == ("unknown", "correlation-or-cleanup-unconfirmed")
+    assert (result.state, result.payload["reason"]) == ("unknown", "correlation-unconfirmed")
 
 
 def test_mismatched_response_hash_never_completes(rig):
@@ -146,7 +146,7 @@ def test_correlated_progress_is_an_event_not_a_final_reply(rig):
     assert events[0].payload == {"text": "Need input"}
 
 
-def test_send_refused_by_pending_turn_is_failed_before_send(rig):
+def test_send_refused_by_pending_turn_is_busy_and_retryable(rig):
     provider, runner, binding, message, events, emit = rig
 
     async def refusing(argv, stdin):
@@ -156,7 +156,9 @@ def test_send_refused_by_pending_turn_is_failed_before_send(rig):
         return 1
     provider.runner = refusing
     result = asyncio.run(provider.send(binding, message, emit))
-    assert (result.state, result.payload["error"]) == ("failed-before-send", "dot-turn-pending")
+    assert (result.state, result.payload["error"]) == ("busy", "dot-turn-pending")
+    provider.runner = runner  # nothing was typed, so a later attempt may send the job
+    assert asyncio.run(provider.send(binding, message, emit)).state == "accepted"
 
 
 def test_command_matches_the_deployed_helper_cli(rig):
@@ -175,3 +177,35 @@ def test_prompt_is_sent_in_the_form_dots_editor_reads_back(rig):
     prompt = runner.calls[-1][1]
     assert "\n\n" not in prompt and all(line == line.lstrip() for line in prompt.splitlines())
     assert prompt.startswith("First paragraph.\n- indented item\nlast\nEnd your final answer")
+
+
+def test_collect_rejects_a_receipt_for_a_swapped_marker(rig, tmp_path):
+    """The marker is swapped between the precheck and the helper's collect (another clear + send)."""
+    provider, runner, binding, message, events, emit = rig
+    asyncio.run(provider.send(binding, message, emit))
+
+    async def swapping(argv, stdin):
+        (tmp_path / "pending.json").write_text(json.dumps({"owner": "other", "prompt": "theirs"}))
+        return await runner(argv, stdin)
+    provider.runner = swapping
+    result = asyncio.run(provider.collect(binding, message, emit))
+    assert (result.state, result.payload["reason"]) == ("unknown", "correlation-unconfirmed")
+
+
+def test_busy_mutex_during_collect_is_still_pending(rig):
+    provider, runner, binding, message, events, emit = rig
+    asyncio.run(provider.send(binding, message, emit))
+
+    async def busy(argv, stdin):
+        Path(argv[argv.index("--receipt-file") + 1]).write_text(json.dumps(
+            {"result": "blocked", "error": "mutex-busy", "send_called": False}))
+        return 1
+    provider.runner = busy
+    assert asyncio.run(provider.collect(binding, message, emit)).state == "pending"
+
+
+def test_pending_file_is_passed_to_the_helper(rig, tmp_path):
+    provider, runner, binding, message, events, emit = rig
+    asyncio.run(provider.send(binding, message, emit))
+    argv = runner.calls[0][0]
+    assert argv[argv.index("--pending-file") + 1] == str(tmp_path / "pending.json")

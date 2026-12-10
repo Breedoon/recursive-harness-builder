@@ -601,6 +601,8 @@ class ExternalAgentStore:
     def transition(self, lease: ChannelLease, message_id: str, *, expected: str, target: str, result: str | None = None) -> None:
         allowed = {("sending", "accepted"), ("sending", "awaiting-input"), ("sending", "completed"),
                    ("sending", "interrupted"), ("sending", "failed"), ("sending", "send-unknown"), ("sending", "failed-before-send"),
+                   # The provider proved nothing was typed and the refusal only meant "not now".
+                   ("sending", "queued"),
                    ("accepted", "awaiting-input"), ("accepted", "completed"), ("accepted", "interrupted"), ("accepted", "failed"), ("accepted", "send-unknown"),
                    ("awaiting-input", "accepted"), ("awaiting-input", "send-unknown"),
                    # Repair only: an uncertain job resolved from verified provider evidence, never by resending.

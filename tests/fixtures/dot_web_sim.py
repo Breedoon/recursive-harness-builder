@@ -45,6 +45,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=90)
     parser.add_argument("--stable-seconds", type=float, default=2)
     parser.add_argument("--receipt-file")
+    parser.add_argument("--pending-file")
     sub = parser.add_subparsers(dest="operation", required=True)
     send = sub.add_parser("send")
     send.add_argument("--stdin", action="store_true", required=True)
@@ -58,12 +59,18 @@ def main() -> int:
     args = parser.parse_args()
 
     root = Path(os.environ["DOT_SIM_DIR"])
-    pending = Path(os.environ["DOT_SIM_PENDING"])
+    pending = Path(args.pending_file or os.environ["DOT_SIM_PENDING"])
     thread_path = root / "thread.json"
     receipt = {"schema": "dot-web/1", "operation": args.operation, "send_called": False}
     code = 1
     lock = open(root / "account.lock", "a+")
-    fcntl.flock(lock, fcntl.LOCK_EX)  # the one account mutex, held for the whole step
+    try:  # the one account mutex, held for the whole step; like the real one, it never waits
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        receipt.update(result="blocked", error="mutex-busy")
+        if args.receipt_file:
+            Path(args.receipt_file).write_text(json.dumps(receipt))
+        return 1
     try:
         thread = json.loads(thread_path.read_text()) if thread_path.exists() else []
 

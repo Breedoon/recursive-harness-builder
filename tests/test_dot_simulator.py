@@ -123,12 +123,15 @@ def test_other_dot_web_writers_cannot_interleave(rig):
     assert len(rig.sends()) == 1
     code, results = rig.worker("--steps", "1", "--deliver")
     assert states(results)[:2] == ["completed", "inbox-persisted"]
-    # ... and while the sitter's turn is pending, the adapter refuses before sending.
+    # ... and while the sitter's turn is pending, the adapter waits without sending, then sends once it closes.
     assert rig.direct_send("sitter question")[0] == 0
     rig.enqueue("m2", "team-a", "asker", "second adapter question")
     code, results = rig.worker("--steps", "1")
-    assert states(results) == ["failed-before-send"]
-    assert len(rig.sends()) == 2  # m1 and the sitter, never m2
+    assert states(results) == ["busy"] and rig.job("m2")["state"] == "queued"
+    assert len(rig.sends()) == 2  # m1 and the sitter, not m2
+    (rig.sim / "dot-pending.json").unlink()  # the sitter collected its turn
+    code, results = rig.worker("--steps", "1")
+    assert states(results) == ["accepted"] and len(rig.sends()) == 3
 
 
 # 2. Each reply returns to the job that asked ------------------------------
@@ -145,6 +148,7 @@ def test_replies_return_to_their_originating_jobs(rig):
     assert (alice[0]["message_id"], alice[0]["correlation_id"]) == ("a1", "corr-a1")
     assert (bob[0]["message_id"], bob[0]["correlation_id"]) == ("b1", "corr-b1")
     assert "Question from team A" in alice[0]["text"] and "team B" not in alice[0]["text"]
+    assert "OBS-DOT-" not in alice[0]["text"]  # the correlation marker is not part of the reply
     assert "Question from team B" in bob[0]["text"] and "team A" not in bob[0]["text"]
     assert alice[0]["from"] == bob[0]["from"] == "dot"  # the one Dot, under its own identity
     assert len(rig.sends()) == 2
@@ -259,3 +263,18 @@ def test_an_external_manifest_cannot_declare_fork():
     declared = {name: "unknown" for name in CAPABILITIES} | {"fork": "supported"}
     with pytest.raises(ValueError):
         CapabilityManifest("x", AgentTier.TOOL_ENABLED, declared, {name: "" for name in CAPABILITIES})
+
+
+def test_a_busy_account_mutex_never_fails_or_duplicates_a_job(rig):
+    import fcntl
+    rig.enqueue("m1", "team-a", "alice", "Question")
+    with open(rig.sim / "account.lock", "a+") as held:  # another ChatGPT/Dot step is running
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert states(rig.worker("--steps", "1")[1]) == ["busy"]
+        assert rig.job("m1")["state"] == "queued" and rig.sends() == []
+    assert states(rig.worker("--steps", "1")[1]) == ["accepted"]
+    with open(rig.sim / "account.lock", "a+") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert states(rig.worker("--steps", "1")[1]) == ["accepted"]  # collect just waits
+    code, results = rig.worker("--steps", "1", "--deliver")
+    assert states(results)[:2] == ["completed", "inbox-persisted"] and len(rig.sends()) == 1

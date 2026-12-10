@@ -24,6 +24,9 @@ Runner = Callable[[list[str], str | None], Awaitable[int]]
 DEFAULT_HELPER = Path("/workspace/runtime/bin/dot-web")
 DEFAULT_PENDING = Path("/workspace/runtime/state/chatgpt-web/dot-pending.json")
 COLLECT_PENDING = 76  # helper exit code: the turn has not finished yet
+# Refusals before anything is typed that only mean "not now": another ChatGPT/Dot step holds the
+# account mutex, or another writer's Dot turn is still open.
+RETRYABLE_BEFORE_SEND = {"mutex-busy", "dot-turn-pending"}
 
 
 def _hash(value: str) -> str:
@@ -41,7 +44,7 @@ def editor_text(text: str) -> str:
     (``prompt-readback-mismatch``), and Dot's editor drops blank lines and leading
     spaces, so a prompt with either is never sent (live, 2026-12-10).
     """
-    return "\n".join(line.lstrip() for line in text.splitlines() if line.strip())
+    return "\n".join(line.strip() for line in text.splitlines() if line.strip())
 
 
 def _private_write(path: Path, text: str) -> None:
@@ -89,7 +92,8 @@ class DotProvider:
     def _command(self, binding: AgentBinding, receipt: Path, operation: str, *args: str, timeout: float = 90) -> list[str]:
         prefix = [self.python, str(self.helper)] if self.python else [str(self.helper)]
         return [*prefix, "--owner", self.owner or "obs-dot:" + binding.agent, "--timeout", str(timeout),
-                "--stable-seconds", "5", "--receipt-file", str(receipt), operation, *args]
+                "--stable-seconds", "5", "--receipt-file", str(receipt), "--pending-file", str(self.pending_file),
+                operation, *args]
 
     async def capabilities(self, binding: AgentBinding) -> dict[str, str]:
         return dict(MANIFESTS["dot"].capabilities)
@@ -121,6 +125,12 @@ class DotProvider:
         result = self._receipt(receipt)
         if code != 0 or not result or result.get("result") != "sent-pending" or not result.get("send_called"):
             if result and result.get("send_called") is False:
+                if result.get("error") in RETRYABLE_BEFORE_SEND:
+                    # Nothing was typed: forget this attempt so the job can be sent later.
+                    for leftover in job.glob("*"):
+                        leftover.unlink()
+                    job.rmdir()
+                    return ProviderResult("busy", {"error": result["error"]})
                 return ProviderResult("failed-before-send", {"error": result.get("error", "send-failed")})
             return ProviderResult("unknown", {"reason": "send-unconfirmed"})
         acceptance = result.get("send_acceptance", {})
@@ -138,16 +148,21 @@ class DotProvider:
         # nonce in the answer. Dot's message ids are not: the owner message's data-message-id seen at send
         # acceptance differs from the one at completion (live, 2026-12-10), so it is evidence only.
         completion = result.get("completion", {})
+        # Window cleanup is the helper's hygiene, reported in its receipt; it does not make a verified
+        # answer to this turn less ours.
         if (result.get("pending_turn", {}).get("sha256") != marker or not result.get("pending_cleared")
-                or not completion.get("nonce_matched") or not result.get("cleanup", {}).get("complete")):
-            return ProviderResult("unknown", {"reason": "correlation-or-cleanup-unconfirmed"})
+                or not completion.get("nonce_matched")):
+            return ProviderResult("unknown", {"reason": "correlation-unconfirmed"})
         try:
             text = (job / "response.txt").read_text(encoding="utf-8")
         except OSError:
             return ProviderResult("unknown", {"reason": "response-missing"})
         if _hash(text) != result.get("response", {}).get("sha256"):
             return ProviderResult("unknown", {"reason": "response-hash-mismatch"})
-        return ProviderResult("completed", {"text": text, "owner_message_id_stable":
+        nonce = (self._receipt(job / "intent.json") or {}).get("nonce")
+        reply = "\n".join(line for line in text.splitlines() if not nonce or line.strip() != nonce).strip()
+        return ProviderResult("completed", {"text": reply or text, "response_sha256": result["response"]["sha256"],
+                                            "owner_message_id_stable":
                                             completion.get("prompt_message_sha256") == self._owner(job)})
 
     async def collect(self, binding: AgentBinding, message: AgentMessage, emit: EventSink) -> ProviderResult:
@@ -178,7 +193,7 @@ class DotProvider:
             progress_path = result.get("progress", {}).get("path")
             if isinstance(progress_path, str):
                 path = Path(progress_path)
-                if path.parent != job or not path.name.startswith("response.txt.progress-"):
+                if path.resolve().parent != job.resolve() or not path.name.startswith("response.txt.progress-"):
                     return ProviderResult("unknown", {"reason": "invalid-progress-path"})
                 progress = self._receipt(path)
                 intent = self._receipt(job / "intent.json")
@@ -193,6 +208,8 @@ class DotProvider:
                     await emit(ProviderEvent("progress", message.message_id, message.correlation_id,
                                              {"text": reply["text"]}, event_id))
             return ProviderResult("pending", {"progress_seen": bool(progress_path)})
+        if code != 0 and result and result.get("error") == "mutex-busy":
+            return ProviderResult("pending", {"reason": "mutex-busy"})
         if code != 0:
             return ProviderResult("unknown", {"reason": "collection-unconfirmed", "error": (result or {}).get("error")})
         return self._completed(job, result, marker) or ProviderResult("unknown", {"reason": "collection-unconfirmed"})
