@@ -364,7 +364,6 @@ class HookState:
     # ended that way, so the runner continues instead of finishing.
     soft_queue_delivery: bool = False
     soft_queue_boundary: bool = False
-    outstanding_tool_ids: set[str] = field(default_factory=set)
     # Set whenever input is queued; blocking OBS tools (AgentTaskOutput) and the
     # runner's background wait return early on it.
     inbound_queued: asyncio.Event = field(default_factory=asyncio.Event)
@@ -412,10 +411,6 @@ class HookState:
         self.message_queue.put_nowait(message)
         self.inbound_queued.set()
 
-    def soft_boundary_due(self) -> bool:
-        """True when queued input should end the current tool wave's turn."""
-        return not self.outstanding_tool_ids and self.soft_input_waiting()
-
     def soft_input_waiting(self) -> bool:
         """True when queued input is waiting for the next tool boundary."""
         if not (self.soft_queue_delivery and self.queue_delivery_enabled()):
@@ -457,7 +452,6 @@ class HookState:
         self.stop_latched_at = None
         self.post_stop_messages = []
         self.soft_queue_boundary = False
-        self.outstanding_tool_ids.clear()
         self.inbound_queued.clear()
         self.interrupt_notice_pending = False
         self.pause_queue_delivery = False
@@ -1132,31 +1126,19 @@ def create_hook_matchers(
     pre_tool_pipeline = _pipeline([interrupt_check, immutable_check, tool_state_check], "PreToolUse")
     post_tool_pipeline = _pipeline([tool_state_check], "PostToolUse")
 
-    async def pre_tool(hook_input, tool_use_id, context):
-        if tool_use_id:
-            state.outstanding_tool_ids.add(tool_use_id)
-        try:
-            result = await pre_tool_pipeline(hook_input, tool_use_id, context)
-        except BaseException:
-            state.outstanding_tool_ids.discard(tool_use_id)
-            raise
-        if (result.get("continue_") is False
-                or (result.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny"):
-            state.outstanding_tool_ids.discard(tool_use_id)
-        return result
-
     async def post_tool(hook_input, tool_use_id, context):
-        tracked = tool_use_id in state.outstanding_tool_ids
-        try:
-            if hook_input.get("hook_event_name") == "PostToolUse":
-                result = await post_tool_pipeline(hook_input, tool_use_id, context)
-            else:  # PostToolUseFailure: the tool ended with an error
-                if state.current_tool_use_id == tool_use_id:
-                    state.current_tool_use_id = None
-                result = {}
-        finally:
-            state.outstanding_tool_ids.discard(tool_use_id)
-        if tracked and result.get("continue_") is not False and state.soft_boundary_due():
+        # Any tool end may close the turn: after continue:false the CLI still
+        # finishes every tool of the wave (no tool_use is left without its
+        # result) and only then ends the turn. No per-tool bookkeeping, so a
+        # tool denied outside OBS (settings hook, permission rule) cannot
+        # leave the boundary switched off (review-1 B1).
+        if hook_input.get("hook_event_name") == "PostToolUse":
+            result = await post_tool_pipeline(hook_input, tool_use_id, context)
+        else:  # PostToolUseFailure: the tool ended with an error
+            if state.current_tool_use_id == tool_use_id:
+                state.current_tool_use_id = None
+            result = {}
+        if result.get("continue_") is not False and state.soft_input_waiting():
             state.soft_queue_boundary = True
             _log.info("[inbound_soft_boundary] session_id=%s tool_use_id=%s queued=%d",
                       state.session_id, tool_use_id, state.message_queue.qsize())
@@ -1175,7 +1157,7 @@ def create_hook_matchers(
             HookMatcher(matcher=None, hooks=[pre_compact_callback]),
         ],
         "PreToolUse": [
-            HookMatcher(matcher=None, hooks=[pre_tool if soft else pre_tool_pipeline]),
+            HookMatcher(matcher=None, hooks=[pre_tool_pipeline]),
         ],
         "PostToolUse": [
             HookMatcher(matcher=None, hooks=[post_tool if soft else post_tool_pipeline]),

@@ -61,23 +61,19 @@ class TestSoftBoundaryHook:
         assert result.get("continue_") is not False
         assert soft_state.soft_queue_boundary is False
 
-    async def test_waits_for_the_last_tool_of_a_parallel_wave(self, config, soft_state):
+    async def test_tool_denied_outside_obs_does_not_switch_the_boundary_off(self, config, soft_state):
+        """review-1 B1: a settings hook can deny a tool; the CLI then fires no PostToolUse for it."""
         pre, post, _ = _hooks(config, soft_state)
-        await pre(_tool("PreToolUse", "a"), "a", None)
-        await pre(_tool("PreToolUse", "b"), "b", None)
+        await pre(_tool("PreToolUse", "denied"), "denied", None)  # no PostToolUse follows
+        await pre(_tool("PreToolUse", "t2"), "t2", None)
         soft_state.enqueue(QueuedMessage("hi", 10))
-        first = await post(_tool("PostToolUse", "a"), "a", None)
-        assert first.get("continue_") is not False
-        second = await post(_tool("PostToolUse", "b"), "b", None)
-        assert second.get("continue_") is False
+        result = await post(_tool("PostToolUse", "t2"), "t2", None)
+        assert result.get("continue_") is False
 
-    async def test_failed_tool_closes_the_wave_too(self, config, soft_state):
-        pre, post, failure = _hooks(config, soft_state)
-        await pre(_tool("PreToolUse", "a"), "a", None)
-        await pre(_tool("PreToolUse", "b"), "b", None)
+    async def test_failed_tool_ends_the_turn_too(self, config, soft_state):
+        _, _, failure = _hooks(config, soft_state)
         soft_state.enqueue(QueuedMessage("hi", 10))
-        await failure(_tool("PostToolUseFailure", "a"), "a", None)
-        result = await post(_tool("PostToolUse", "b"), "b", None)
+        result = await failure(_tool("PostToolUseFailure", "a"), "a", None)
         assert result.get("continue_") is False
 
     async def test_reply_to_a_message_waits_for_the_turn_end(self, config, soft_state):
@@ -333,8 +329,8 @@ class TestTelegramAdapter:
         bot = _bot(config)
         state = bot._get_state(TelegramRoute(chat_id=67890, thread_id=9), topic_title="w")
         bot._bot_for_state = lambda _state: MagicMock()
-        state.hold_queued_notices = True
         state.pending_messages = [QueuedMessage("(System notification: teammate)")]
+        bot._hold_kept_notices(state, state.pending_messages)
         run = AsyncMock()
         monkeypatch.setattr(bot, "_run_and_send", run)
         monkeypatch.setattr(bot, "_poll_team_worker_inbox_wakes", AsyncMock())
@@ -345,6 +341,22 @@ class TestTelegramAdapter:
         assert len(state.pending_messages) == 1  # kept
 
         state.hook_state.enqueue(QueuedMessage("Daniel: carry on", 90))
+        await bot._poll_background_queues_once()
+        assert state.route in bot._background_delivery_tasks
+        await bot._background_delivery_tasks[state.route]
+        run.assert_awaited_once()
+
+    async def test_a_notice_after_the_stop_still_wakes_the_agent(self, config, monkeypatch):
+        """review-1 B2: only notices kept at the stop wait; later ones wake the agent."""
+        bot = _bot(config)
+        state = bot._get_state(TelegramRoute(chat_id=67890, thread_id=10), topic_title="w")
+        bot._bot_for_state = lambda _state: MagicMock()
+        state.pending_messages = [QueuedMessage("(System notification: kept)")]
+        bot._hold_kept_notices(state, state.pending_messages)
+        run = AsyncMock()
+        monkeypatch.setattr(bot, "_run_and_send", run)
+        monkeypatch.setattr(bot, "_poll_team_worker_inbox_wakes", AsyncMock())
+        state.hook_state.enqueue(QueuedMessage("(System notification: new child result)"))
         await bot._poll_background_queues_once()
         assert state.route in bot._background_delivery_tasks
         await bot._background_delivery_tasks[state.route]

@@ -2053,7 +2053,7 @@ class TestBackgroundPoller:
             )
 
         assert state.pending_messages == [QueuedMessage(text="queued-after-stop")]
-        assert state.hold_queued_notices is True
+        assert state.held_notice_ids == {id(state.pending_messages[0])}  # an id-less notice waits
 
     async def test_run_and_send_completion_summary_reports_interrupt_kept_count(self, config):
         bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)

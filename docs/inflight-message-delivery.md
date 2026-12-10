@@ -27,8 +27,22 @@ removed from the queue. A successful hook receipt did not prove message delivery
 - ConversationRunner submits queued input through the existing ordinary
   `client.query()` path. That input is part of normal JSONL conversation history,
   so parent, fork, and resume reconstruct the same normalized historical content.
-- Delivery occurs **at a turn boundary**, not mid-tool. Long running turns can
-  delay corrections until they finish; `/stop` remains the interruption path.
+- Delivery occurs **at the next tool boundary** (vault-b22t, 2026-12-10). On a
+  Telegram route the PostToolUse / PostToolUseFailure hook returns
+  `continue: false` whenever plain queued input waits. The CLI still finishes
+  every tool of the wave, then ends its turn; the hook neither consumes the
+  queue nor returns `additionalContext`. The runner sees `soft_queue_boundary`,
+  skips terminal-completion recording and silent-response recovery, and submits
+  the queued input through the ordinary `client.query()` path ("Address them,
+  then continue your task"), so it is ordinary JSONL history. Soft
+  continuations are not capped by `max_queue_continuations`. A Telegram reply
+  to a message from before the running turn still waits for the turn end
+  (the adapter may fork that message); a reply to the turn's own trigger or
+  later messages is plain input. Antigravity (Gemini) routes run no OBS tool
+  hooks and keep turn-end delivery.
+- Blocking `AgentTaskOutput` returns early (`not_ready`, "new input is queued")
+  when such input arrives for a Claude CLI caller, and the runner's
+  background-fork wait also wakes on queued input.
 - A queued batch becomes runner-owned before any query/preflight await and remains
   in `remaining_pending` on unaccepted query failure or cancellation. Adapters
   recover ownership before releasing the route, explicitly closing the runner if
@@ -38,9 +52,14 @@ removed from the queue. A successful hook receipt did not prove message delivery
   that already-submitted batch a second time. Repeated independent messages with
   identical text remain separate; there is no text-based deduplication.
 - Pause/interrupt flags prevent automatic continuation, including a pause arriving
-  during reconnect or a background-fork wait. Explicit Telegram `/stop` keeps its
-  existing policy: discard canceled queued work and report the count, not silently
-  resume it. Ordinary failure/shutdown cancellation retains unaccepted work.
+  during reconnect or a background-fork wait. A stop (`/stop`, AgentTaskStop)
+  ends the turn but keeps queued input (vault-b22t; the old policy discarded it
+  and reported "N queued messages discarded"). A person's kept message starts
+  the next turn; teammate/system notices kept at the stop wait for the next turn
+  instead of starting one (`TelegramSessionState.held_notice_ids`), while
+  anything arriving after the stop wakes the agent as before. A latched task
+  stop still delivers nothing until explicit new input. Ordinary
+  failure/shutdown cancellation retains unaccepted work.
   When the latest queued message targets a reply, the batch and its metadata stay
   pending for the adapter's existing latest-message routing policy.
 - The continuation limit and background wait policy remain bounded. Remaining

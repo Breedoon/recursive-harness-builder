@@ -346,9 +346,15 @@ class TelegramSessionState:
     session_manager: SessionManager
     pending_messages: list[QueuedMessage] = field(default_factory=list)
     # vault-b22t: after a stop, queued input is kept. A person's queued
-    # message starts the next turn; teammate and system notices wait for the
-    # next turn instead of starting one on their own.
-    hold_queued_notices: bool = False
+    # message starts the next turn; teammate and system notices kept at the
+    # stop wait for the next turn instead of starting one on their own. Only
+    # those items are held (by identity): anything that arrives later wakes
+    # the agent as before (review-1 B2).
+    held_notice_ids: set[int] = field(default_factory=set)
+    # Telegram id of the message that started the running turn: a reply to it
+    # or to anything posted after it is about this turn, so it is handed over
+    # at the next tool like plain input rather than routed at the turn's end.
+    turn_floor_message_id: int | None = None
     busy: bool = False
     last_bot: object | None = None
     topic_title: str | None = None
@@ -2405,8 +2411,9 @@ class TelegramBot:
                     telegram_message_id=item.telegram_message_id,
                     reply_to_message_id=item.reply_to_message_id,
                 )
-                # vault-b22t: input still queued for a busy turn, or kept after
-                # its stop, is carried too, not only the route's pending list.
+                # vault-b22t: input still queued for a busy turn is carried too,
+                # not only the route's pending list. Idle and stopped routes are
+                # not snapshotted at all (known gap; see vault-b22t follow-ups).
                 for item in (coerce_queued_message(raw) for raw in [
                     *state.pending_messages,
                     *list(getattr(state.hook_state.message_queue, "_queue", ())),
@@ -6930,8 +6937,7 @@ class TelegramBot:
             # turn's runner takes the queue back itself when the turn ends.
             state.pending_messages.extend(_drain_queue(hook_state.message_queue))
         kept = hook_state.message_queue.qsize() + len(state.pending_messages)
-        if kept:
-            state.hold_queued_notices = True
+        self._hold_kept_notices(state, state.pending_messages)
         state.inbox_wake_pending = False  # a wake queued before the stop
         self._mark_stop_requested(state, stamp=stamp)
         logger.info(
@@ -11113,8 +11119,7 @@ class TelegramBot:
                 # vault-b22t: a stop ends the turn, never the queued input.
                 first_store = interrupt_discarded_count is None
                 interrupt_discarded_count = len(remaining)
-                if remaining:
-                    state.hold_queued_notices = True
+                self._hold_kept_notices(state, remaining)
                 if remaining and first_store:
                     logger.info(
                         "[run_and_send] Keeping %d queued message(s) after /stop route=%s",
@@ -11153,7 +11158,12 @@ class TelegramBot:
         state.last_bot = bot
         state.hook_state.interrupt_flag = False
         state.hook_state.interrupt_requested = False
-        state.hold_queued_notices = False  # this turn takes the kept queue
+        state.held_notice_ids.clear()  # this turn takes the kept queue
+        state.turn_floor_message_id = (
+            trigger_message.telegram_message_id
+            if trigger_message is not None and isinstance(trigger_message.telegram_message_id, int)
+            else None
+        )
         # A latched task stop (obs-2) survives turn starts: a turn that starts
         # without explicit new input stays marked stopped and cannot reconnect.
         state.hook_state.stop_requested_at = state.hook_state.stop_latched_at
@@ -11803,6 +11813,11 @@ class TelegramBot:
                           and getattr(update.effective_user, "is_bot", None) is False),
         )
         if lock.locked() or state.busy:
+            floor = state.turn_floor_message_id
+            if (incoming.reply_to_message_id is not None and floor is not None
+                    and incoming.reply_to_message_id >= floor):
+                # vault-b22t: a reply to this turn's own messages is plain input.
+                incoming = _dc_replace(incoming, reply_to_message_id=None)
             state.hook_state.enqueue(incoming)
             if incoming.direct_human:
                 # A turn of this route still waiting on the live-CLI cap starts now.
@@ -11951,7 +11966,7 @@ class TelegramBot:
                 continue
             if self._get_route_lock(state.route).locked():
                 continue
-            if state.hold_queued_notices and not self._has_queued_human(state):
+            if not self._has_wake_worthy_queue(state):
                 continue
             backoff = self._auto_delivery_backoff.get(state.route)
             if backoff is not None and time.monotonic() < backoff[1]:
@@ -11964,9 +11979,34 @@ class TelegramBot:
             )
 
     @staticmethod
-    def _has_queued_human(state: TelegramSessionState) -> bool:
+    def _runs_cli_tool_hooks(state: TelegramSessionState) -> bool:
+        """Only a Claude CLI session runs OBS's PostToolUse hook (not Antigravity/Gemini)."""
+        try:
+            from obs_agent.agy_client import is_agy_model
+
+            model = state.session_manager.effective_model
+            return not (isinstance(model, str) and is_agy_model(model))
+        except Exception:
+            return True
+
+    @staticmethod
+    def _hold_kept_notices(state: TelegramSessionState, kept: list) -> None:
+        state.held_notice_ids.update(
+            id(item) for item in kept if not getattr(item, "is_human", False)
+        )
+
+    @staticmethod
+    def _is_wake_worthy(state: TelegramSessionState, items: list) -> bool:
+        """A person's message, or anything not held back at a stop, starts a turn."""
+        if not state.held_notice_ids:
+            return bool(items)
+        return any(getattr(item, "is_human", False) or id(item) not in state.held_notice_ids
+                   for item in items)
+
+    @classmethod
+    def _has_wake_worthy_queue(cls, state: TelegramSessionState) -> bool:
         queued = list(getattr(state.hook_state.message_queue, "_queue", ()))
-        return any(getattr(item, "is_human", False) for item in [*state.pending_messages, *queued])
+        return cls._is_wake_worthy(state, [*state.pending_messages, *queued])
 
     def _on_background_delivery_done(self, route: TelegramRoute, task: asyncio.Task) -> None:
         if self._background_delivery_tasks.get(route) is task:
@@ -11990,9 +12030,7 @@ class TelegramBot:
             queued = _drain_queue(state.hook_state.message_queue)
             if not queued and not state.pending_messages:
                 return
-            if state.hold_queued_notices and not any(
-                item.is_human for item in [*state.pending_messages, *queued]
-            ):
+            if not self._is_wake_worthy(state, [*state.pending_messages, *queued]):
                 state.pending_messages.extend(queued)
                 return
             logger.info(
@@ -14787,7 +14825,8 @@ class TelegramBot:
                 caller = self._get_state(route, create=False)
                 caller_hooks = caller.hook_state if caller is not None else None
                 incoming: asyncio.Task | None = None
-                if caller_hooks is not None and caller_hooks.soft_queue_delivery:
+                if (caller_hooks is not None and caller_hooks.soft_queue_delivery
+                        and self._runs_cli_tool_hooks(caller)):
                     if caller_hooks.message_queue.empty():
                         caller_hooks.inbound_queued.clear()
                     else:

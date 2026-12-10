@@ -812,7 +812,6 @@ class ConversationRunner:
     async def _submit(self, prompt: str) -> None:
         """Send one ordinary query; a new query starts a new tool wave."""
         self._hook_state.soft_queue_boundary = False
-        self._hook_state.outstanding_tool_ids.clear()
         await self._client.query(prompt)
 
     def _queue_delivery_enabled(self) -> bool:
@@ -918,6 +917,8 @@ class ConversationRunner:
                 # specific message waits for the turn's end (hooks.soft_input_waiting).
                 group, remainder = first_routing_group(batch)
                 if group[0].reply_to_message_id is not None:
+                    # Only after a drain-and-refill race; the adapter routes it.
+                    state.soft_queue_boundary = False
                     self._pending_messages.extend(batch)
                     break
             else:
@@ -930,6 +931,9 @@ class ConversationRunner:
                 state.message_queue.put_nowait(item)
             if not soft:
                 continuation_count += 1
+            else:
+                logger.info("[inbound_soft_boundary] continuing with %d queued item(s) session_id=%s",
+                            len(group), self._session_mgr.session_id)
 
             continuation_prompt = (
                 "\n".join(f"[Queued message from user]: {m.text}" for m in group)
@@ -1002,17 +1006,18 @@ class ConversationRunner:
             if bg_remaining[-1].reply_to_message_id is not None:
                 break
 
+            human = any(m.is_human for m in bg_remaining)
             bg_prompt = (
                 "\n".join(f"[Queued message from user]: {m.text}" for m in bg_remaining)
                 + (
                     "\n\n(User sent these while you were working. Address them, then continue your task.)"
-                    if soft else
+                    if soft or human else
                     "\n\n(Background fork results arrived. Process and summarize them.)"
                 )
             )
 
             self._session_mgr.set_turn_foreground(
-                soft and all(message.direct_human for message in bg_remaining))
+                (soft or human) and all(message.direct_human for message in bg_remaining))
             if not await self._query_or_reconnect(bg_prompt):
                 break
             del self._pending_messages[:len(bg_remaining)]

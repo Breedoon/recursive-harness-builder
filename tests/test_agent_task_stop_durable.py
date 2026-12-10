@@ -142,7 +142,7 @@ async def test_stop_keeps_queued_work_and_drops_pending_wakes(config, monkeypatc
     # The running turn's runner takes its queue back when the turn ends.
     assert [m.text for m in state.hook_state.message_queue._queue] == ["queued before stop"]
     assert [m.text for m in state.pending_messages] == ["pending before stop"]
-    assert state.hold_queued_notices is True
+    assert {id(m) for m in state.pending_messages} == state.held_notice_ids
     assert state.inbox_wake_pending is False
     assert rec.wake_requested is False
 
@@ -342,7 +342,9 @@ async def test_teammate_message_during_stopped_turn_follows_the_kept_queue(confi
 
     texts = [m.text for m in state.pending_messages]
     assert len(texts) == 2 and texts[0] == "leftover" and "after stop" in texts[1]
-    assert state.hold_queued_notices is True
+    # The notice that came after the stop is new input: it wakes the agent.
+    assert bot._has_wake_worthy_queue(state)
+    assert id(state.pending_messages[1]) not in state.held_notice_ids
     assert state.hook_state.stop_latched_at is None
     assert state.hook_state.post_stop_messages == []
 
