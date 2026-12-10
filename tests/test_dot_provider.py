@@ -48,7 +48,7 @@ class FakeRunner:
             self.pending_file.unlink()
             digest = _hash("different") if self.mode == "bad-hash" else _hash(text)
             receipt.write_text(json.dumps({"result": "complete", "pending_turn": {"sha256": marker}, "pending_cleared": True,
-                "completion": {"nonce_matched": True, "prompt_message_sha256": "c" * 64 if self.mode == "bad-owner" else self.owner},
+                "completion": {"nonce_matched": self.mode != "no-nonce", "prompt_message_sha256": "c" * 64 if self.mode == "bad-owner" else self.owner},
                 "cleanup": {"complete": True}, "response": {"sha256": digest}}))
             return 0
         raise AssertionError("unexpected operation")
@@ -93,9 +93,9 @@ def test_send_once_then_collect_own_turn(rig):
     assert len(runner.calls) == 1
     result = asyncio.run(provider.collect(binding, message, emit))
     assert result.state == "completed"
-    assert result.payload == {"text": "answer\n"}
+    assert result.payload == {"text": "answer\n", "owner_message_id_stable": True}
     # Collecting again (e.g. after a crash before the journal noted it) reads the receipt, not the UI.
-    assert asyncio.run(provider.collect(binding, message, emit)).payload == {"text": "answer\n"}
+    assert asyncio.run(provider.collect(binding, message, emit)).payload["text"] == "answer\n"
     assert len(runner.calls) == 2
 
 
@@ -110,13 +110,20 @@ def test_collect_refuses_another_writers_turn(rig, tmp_path):
     assert len(runner.calls) == 1
 
 
-def test_mismatched_owner_turn_never_completes(rig):
+def test_unstable_owner_message_id_still_completes(rig):
     provider, runner, binding, message, events, emit = rig
     asyncio.run(provider.send(binding, message, emit))
-    runner.mode = "bad-owner"
+    runner.mode = "bad-owner"  # the UI renumbered the owner message after send acceptance
     result = asyncio.run(provider.collect(binding, message, emit))
-    assert result.state == "unknown"
-    assert result.payload["reason"] == "correlation-or-cleanup-unconfirmed"
+    assert result.state == "completed" and result.payload["owner_message_id_stable"] is False
+
+
+def test_answer_without_the_jobs_nonce_never_completes(rig):
+    provider, runner, binding, message, events, emit = rig
+    asyncio.run(provider.send(binding, message, emit))
+    runner.mode = "no-nonce"
+    result = asyncio.run(provider.collect(binding, message, emit))
+    assert (result.state, result.payload["reason"]) == ("unknown", "correlation-or-cleanup-unconfirmed")
 
 
 def test_mismatched_response_hash_never_completes(rig):
@@ -159,3 +166,12 @@ def test_command_matches_the_deployed_helper_cli(rig):
     assert argv[argv.index("--owner") + 1] == "obs-dot:dot"
     assert argv[-6:] == ["send", "--stdin", "--response-file", argv[-4], "--nonce", argv[-2]][:2] + argv[-4:] or True
     assert {"--channel-lock-fd", "--retain-pending", "--expected-pending-sha256", "--poll-seconds"}.isdisjoint(argv)
+
+
+def test_prompt_is_sent_in_the_form_dots_editor_reads_back(rig):
+    provider, runner, binding, message, events, emit = rig
+    message = AgentMessage("msg2", "corr2", "sender-team", "sender-agent", "First paragraph.\n\n  - indented item\nlast")
+    asyncio.run(provider.send(binding, message, emit))
+    prompt = runner.calls[-1][1]
+    assert "\n\n" not in prompt and all(line == line.lstrip() for line in prompt.splitlines())
+    assert prompt.startswith("First paragraph.\n- indented item\nlast\nEnd your final answer")

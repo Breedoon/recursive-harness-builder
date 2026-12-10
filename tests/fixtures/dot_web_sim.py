@@ -78,6 +78,10 @@ def main() -> int:
                 receipt.update(result="blocked", error="dot-turn-pending")
                 return 1
             prompt = sys.stdin.read()
+            # Dot's editor drops blank lines and leading spaces; the real helper then refuses to send.
+            if prompt != "\n".join(line.lstrip() for line in prompt.splitlines() if line.strip()):
+                receipt.update(result="blocked", error="prompt-readback-mismatch")
+                return 1
             time.sleep(float(os.environ.get("DOT_SIM_SEND_SLEEP", "0")))
             baseline = [m["id"] for m in thread]
             message = {"id": uuid.uuid4().hex, "role": "user", "text": prompt, "order": len(thread)}
@@ -100,6 +104,10 @@ def main() -> int:
                 return 1
             owner = [m for m in thread if m["role"] == "user" and m["text"] == outstanding["prompt"]
                      and m["id"] not in outstanding["baseline_ids"]][-1]
+            # Like the real UI, the owner message's id changes after the send is acknowledged.
+            if not owner.get("renumbered"):
+                owner["id"], owner["renumbered"] = uuid.uuid4().hex, True
+                save()
             seen = int((root / "collects").read_text()) + 1 if (root / "collects").exists() else 1
             (root / "collects").write_text(str(seen))
             answers = [m for m in thread if m["role"] == "assistant" and m["order"] > owner["order"]]

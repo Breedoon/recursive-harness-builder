@@ -134,7 +134,7 @@ def test_other_dot_web_writers_cannot_interleave(rig):
 # 2. Each reply returns to the job that asked ------------------------------
 
 def test_replies_return_to_their_originating_jobs(rig):
-    rig.enqueue("a1", "team-a", "alice", "Question from team A")
+    rig.enqueue("a1", "team-a", "alice", "Question from team A\n\n  with a second paragraph")
     rig.enqueue("b1", "team-b", "bob", "Question from team B")
     code, results = rig.worker("--steps", "4", "--deliver")
     assert code == 0
@@ -159,6 +159,8 @@ def test_an_answer_to_another_turn_is_never_delivered(rig):
     assert rig.direct_send("sitter question")[0] == 0
     code, results = rig.worker("--steps", "1", "--deliver")
     assert states(results)[0] == "send-unknown"
+    code, results = rig.worker("--steps", "0", "--reconcile-job", "a1", "--deliver")
+    assert states(results)[0] == "send-unknown"  # repair does not take the other turn's answer either
     assert rig.inbox("team-a", "alice") == []
     assert marker["owner"] == "obs-dot:dot"
 
@@ -173,6 +175,21 @@ def test_crash_after_ui_send_never_resends(rig):
     assert states(results)[:3] == ["idle-or-blocked"] * 3
     assert rig.job("m1")["state"] == "send-unknown"  # reported for repair, not retried
     assert len(rig.sends()) == 1
+    # Repair reads Dot's answer to that same turn and delivers it once; still one send.
+    code, results = rig.worker("--steps", "1", "--reconcile-job", "m1", "--deliver")
+    assert states(results) == ["completed", "idle-or-blocked", "inbox-persisted", "idle-or-blocked"]
+    assert len(rig.sends()) == 1 and len(rig.inbox("team-a", "alice")) == 1
+
+
+def test_an_uncertain_job_blocks_the_channel_until_reconciled(rig):
+    rig.enqueue("m1", "team-a", "alice", "Question")
+    rig.worker("--steps", "1", "--crash", "after-send")
+    rig.enqueue("m2", "team-b", "bob", "Next question")
+    assert states(rig.worker("--steps", "2")[1]) == ["idle-or-blocked"] * 2  # m2 waits behind the unknown turn
+    rig.worker("--steps", "0", "--reconcile-job", "m1")
+    code, results = rig.worker("--steps", "2", "--deliver")
+    assert states(results)[:2] == ["accepted", "completed"]
+    assert len(rig.sends()) == 2 and len(rig.inbox("team-b", "bob")) == 1
 
 
 def test_helper_dying_mid_send_never_resends(rig):
@@ -181,6 +198,9 @@ def test_helper_dying_mid_send_never_resends(rig):
     assert states(results) == ["send-unknown"] and len(rig.sends()) == 1
     code, results = rig.worker("--steps", "2")
     assert states(results) == ["idle-or-blocked"] * 2 and len(rig.sends()) == 1
+    # No pending marker was written, so there is no answer to recover: reconciliation leaves it unknown.
+    code, results = rig.worker("--steps", "0", "--reconcile-job", "m1")
+    assert states(results) == ["send-unknown"] and len(rig.sends()) == 1
 
 
 def test_restart_between_send_and_answer_collects_without_resending(tmp_path):

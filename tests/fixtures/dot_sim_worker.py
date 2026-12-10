@@ -57,6 +57,7 @@ async def main() -> None:
     parser.add_argument("--steps", type=int, default=1)
     parser.add_argument("--deliver", action="store_true")
     parser.add_argument("--reconcile", action="store_true")
+    parser.add_argument("--reconcile-job")
     args = parser.parse_args()
 
     store = ExternalAgentStore(Path(args.journal))
@@ -73,6 +74,8 @@ async def main() -> None:
         return {"delivered": True}
 
     transport = NativeInboxTransport(inbox_path(Path(args.inbox_root)), check_wake, notify)
+    if args.reconcile_job:
+        print(json.dumps(await service.reconcile_unknown(DOT, args.reconcile_job)), flush=True)
     for _ in range(args.steps):
         try:
             result = await service.run_once(DOT)

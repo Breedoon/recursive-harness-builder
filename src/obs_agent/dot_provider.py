@@ -34,6 +34,16 @@ def _is_sha(value: object) -> bool:
     return isinstance(value, str) and len(value) == 64
 
 
+def editor_text(text: str) -> str:
+    """The text as Dot's composer holds it: no blank lines, no leading indentation.
+
+    The helper refuses to send unless the composer reads back exactly the prompt
+    (``prompt-readback-mismatch``), and Dot's editor drops blank lines and leading
+    spaces, so a prompt with either is never sent (live, 2026-12-10).
+    """
+    return "\n".join(line.lstrip() for line in text.splitlines() if line.strip())
+
+
 def _private_write(path: Path, text: str) -> None:
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -62,7 +72,7 @@ async def _run(command: list[str], input_text: str | None) -> int:
 class DotProvider:
     def __init__(self, helper: Path = DEFAULT_HELPER, state_root: Path | None = None, *,
                  pending_file: Path = DEFAULT_PENDING, python: str | None = None,
-                 runner: Runner = _run, collect_timeout: float = 30):
+                 runner: Runner = _run, collect_timeout: float = 30, owner: str | None = None):
         if state_root is None:
             raise ValueError("a private state root is required")
         self.helper = Path(helper)
@@ -71,13 +81,14 @@ class DotProvider:
         self.python = python
         self.runner = runner
         self.collect_timeout = collect_timeout
+        self.owner = owner  # the mutex owner label; the calling agent's own name when it has one
 
     def _job(self, message: AgentMessage) -> Path:
         return self.root / _hash(message.message_id)
 
     def _command(self, binding: AgentBinding, receipt: Path, operation: str, *args: str, timeout: float = 90) -> list[str]:
         prefix = [self.python, str(self.helper)] if self.python else [str(self.helper)]
-        return [*prefix, "--owner", "obs-dot:" + binding.agent, "--timeout", str(timeout),
+        return [*prefix, "--owner", self.owner or "obs-dot:" + binding.agent, "--timeout", str(timeout),
                 "--stable-seconds", "5", "--receipt-file", str(receipt), operation, *args]
 
     async def capabilities(self, binding: AgentBinding) -> dict[str, str]:
@@ -101,7 +112,7 @@ class DotProvider:
             # An earlier process may already have clicked send for this job.
             return ProviderResult("unknown", {"reason": "existing-send-intent"})
         nonce = "OBS-DOT-" + _hash(message.message_id)[:32].upper()
-        prompt = (message.content + "\n\nEnd your final answer with this exact correlation marker on its own line: " + nonce)
+        prompt = editor_text(message.content + "\nEnd your final answer with this exact correlation marker on its own line: " + nonce)
         _private_write(job / "intent.json", json.dumps({"message_id": message.message_id,
             "correlation_id": message.correlation_id, "prompt_sha256": _hash(prompt), "nonce": nonce}))
         receipt = job / "send.json"
@@ -119,14 +130,16 @@ class DotProvider:
             return ProviderResult("unknown", {"reason": "pending-marker-missing"})
         return ProviderResult("accepted", {"pending_sha256": result["pending_turn"]["sha256"]})
 
-    def _completed(self, job: Path, result: dict | None, marker: str, owner: str) -> ProviderResult | None:
+    def _completed(self, job: Path, result: dict | None, marker: str) -> ProviderResult | None:
         """The verified reply from a finished collect receipt, or None when the receipt is not one."""
         if not result or result.get("result") != "complete":
             return None
+        # The turn is bound by our own pending marker (exact prompt, nonce, baseline) and the job's unique
+        # nonce in the answer. Dot's message ids are not: the owner message's data-message-id seen at send
+        # acceptance differs from the one at completion (live, 2026-12-10), so it is evidence only.
         completion = result.get("completion", {})
         if (result.get("pending_turn", {}).get("sha256") != marker or not result.get("pending_cleared")
-                or not completion.get("nonce_matched") or completion.get("prompt_message_sha256") != owner
-                or not result.get("cleanup", {}).get("complete")):
+                or not completion.get("nonce_matched") or not result.get("cleanup", {}).get("complete")):
             return ProviderResult("unknown", {"reason": "correlation-or-cleanup-unconfirmed"})
         try:
             text = (job / "response.txt").read_text(encoding="utf-8")
@@ -134,19 +147,19 @@ class DotProvider:
             return ProviderResult("unknown", {"reason": "response-missing"})
         if _hash(text) != result.get("response", {}).get("sha256"):
             return ProviderResult("unknown", {"reason": "response-hash-mismatch"})
-        return ProviderResult("completed", {"text": text})
+        return ProviderResult("completed", {"text": text, "owner_message_id_stable":
+                                            completion.get("prompt_message_sha256") == self._owner(job)})
 
     async def collect(self, binding: AgentBinding, message: AgentMessage, emit: EventSink) -> ProviderResult:
         job = self._job(message)
         sent = self._receipt(job / "send.json") or {}
         marker = sent.get("pending_turn", {}).get("sha256")
-        owner = sent.get("send_acceptance", {}).get("prompt_message_sha256")
-        if not _is_sha(marker) or not _is_sha(owner):
+        if not _is_sha(marker):
             return ProviderResult("unknown", {"reason": "send-receipt-missing"})
         # A collect that finished before a crash already cleared the shared marker; recover it, never re-collect.
         earlier_receipts = sorted(job.glob("collect-*.json"))
         for earlier in earlier_receipts:
-            recovered = self._completed(job, self._receipt(earlier), marker, owner)
+            recovered = self._completed(job, self._receipt(earlier), marker)
             if recovered is not None:
                 return recovered
         try:
@@ -171,7 +184,7 @@ class DotProvider:
                 intent = self._receipt(job / "intent.json")
                 if (not progress or not intent or not progress.get("nonterminal")
                         or progress.get("prompt_sha256") != intent.get("prompt_sha256")
-                        or progress.get("nonce") != intent.get("nonce") or progress.get("owner_message_sha256") != owner):
+                        or progress.get("nonce") != intent.get("nonce")):
                     return ProviderResult("unknown", {"reason": "uncorrelated-progress"})
                 for reply in progress.get("replies", []):
                     if not isinstance(reply, dict) or not isinstance(reply.get("message_sha256"), str) or not isinstance(reply.get("text"), str):
@@ -182,7 +195,10 @@ class DotProvider:
             return ProviderResult("pending", {"progress_seen": bool(progress_path)})
         if code != 0:
             return ProviderResult("unknown", {"reason": "collection-unconfirmed", "error": (result or {}).get("error")})
-        return self._completed(job, result, marker, owner) or ProviderResult("unknown", {"reason": "collection-unconfirmed"})
+        return self._completed(job, result, marker) or ProviderResult("unknown", {"reason": "collection-unconfirmed"})
+
+    def _owner(self, job: Path) -> str | None:
+        return ((self._receipt(job / "send.json") or {}).get("send_acceptance") or {}).get("prompt_message_sha256")
 
     async def interrupt(self, binding: AgentBinding, message_id: str) -> ProviderResult:
         return ProviderResult("unsupported", {"reason": "Dot UI stop is not yet verified"})

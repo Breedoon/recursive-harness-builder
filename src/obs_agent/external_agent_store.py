@@ -602,7 +602,9 @@ class ExternalAgentStore:
         allowed = {("sending", "accepted"), ("sending", "awaiting-input"), ("sending", "completed"),
                    ("sending", "interrupted"), ("sending", "failed"), ("sending", "send-unknown"), ("sending", "failed-before-send"),
                    ("accepted", "awaiting-input"), ("accepted", "completed"), ("accepted", "interrupted"), ("accepted", "failed"), ("accepted", "send-unknown"),
-                   ("awaiting-input", "accepted"), ("awaiting-input", "send-unknown")}
+                   ("awaiting-input", "accepted"), ("awaiting-input", "send-unknown"),
+                   # Repair only: an uncertain job resolved from verified provider evidence, never by resending.
+                   ("send-unknown", "completed"), ("send-unknown", "failed")}
         if (expected, target) not in allowed:
             raise ValueError("unsupported state transition")
         with self._transaction() as db:

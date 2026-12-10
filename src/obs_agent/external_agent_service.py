@@ -154,6 +154,39 @@ class ExternalAgentService:
             return {"state": result.state, "request_id": request_id}
         return {"state": "unknown", "request_id": request_id}
 
+    async def reconcile_unknown(self, identity: ProviderIdentity, message_id: str) -> dict[str, Any]:
+        """Resolve one send-unknown job from the provider's own evidence of that turn; never resend it.
+
+        Only a verified, correlated answer completes the job (queueing its reply to the original sender);
+        anything else leaves it send-unknown for a person or repair agent.
+        """
+        provider = self.providers[identity.provider]
+        with self.store.channel(identity) as lease:
+            row = self.store.job(message_id)
+            if not row or (row["provider"], row["external_id"]) != (identity.provider, identity.external_id) or row["state"] != "send-unknown":
+                raise StateConflict("job is not an uncertain turn on this provider")
+            physical = self.store.physical_binding(identity)
+            binding = AgentBinding(identity, row["recipient_team"], row["recipient_agent"], physical.session_id,
+                                   physical.requested_model, row["route_generation"], physical.requested_effort)
+            message = AgentMessage(row["message_id"], row["correlation_id"], row["sender_team"],
+                                   row["sender_agent"], row["content"], row["continuation_of"])
+
+            async def emit(event: ProviderEvent) -> None:
+                if event.message_id != message.message_id or event.correlation_id != message.correlation_id or not event.event_id:
+                    raise StateConflict("provider event is not bound to this message")
+                self.store.record_event(event.message_id, event_id=event.event_id,
+                    correlation_id=event.correlation_id, kind=event.kind, payload=event.payload)
+            try:
+                result = await provider.collect(binding, message, emit)
+            except Exception as exc:
+                return {"state": "send-unknown", "message_id": message_id, "error_type": type(exc).__name__}
+            if isinstance(result, ProviderResult) and result.state == "completed":
+                self.store.transition(lease, message_id, expected="send-unknown", target="completed",
+                                      result=json.dumps(result.payload, ensure_ascii=False, sort_keys=True))
+                return {"state": "completed", "message_id": message_id, "reconciled": True}
+            return {"state": "send-unknown", "message_id": message_id,
+                    "provider_state": getattr(result, "state", None), "reason": getattr(result, "payload", {}).get("reason")}
+
     async def run_once(self, identity: ProviderIdentity) -> dict[str, Any]:
         provider = self.providers[identity.provider]
         with self.store.channel(identity) as lease, ExitStack() as stack:
