@@ -2418,10 +2418,12 @@ class TelegramBot:
         return mode
 
     def _r38_log_text(self, route: TelegramRoute | None, text: str | None, limit: int) -> str:
-        """Text for an OBS log line: a marked route's words never reach the log (review-2 B1)."""
+        """Text for an OBS log line. No local-model agent's words reach the log, marked or not:
+        local agents read Daniel's recordings, and hosted agents read this log (obs-76.3; trunk
+        2026-12-10 19:19Z). Hosted agents' text is logged as before."""
         text = text or ""
         try:
-            marked = self._r38_mode(route) is not None
+            marked = self._r38_route_is_local(route) or self._r38_mode(route) is not None
         except Exception:
             marked = True
         return f"<r38: {len(text)} chars withheld>" if marked else text[:limit]

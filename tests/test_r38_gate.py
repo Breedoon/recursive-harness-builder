@@ -360,7 +360,10 @@ def test_v2_log_text_withholds_marked_routes(config):
     bot, _ = _setup(config, parent_model=HOSTED)
     assert SENTINEL not in bot._r38_log_text(CHILD, f"x {SENTINEL}", 160)
     assert bot._r38_log_text(CHILD, "abc", 2).startswith("<r38: 3 chars")
-    assert bot._r38_log_text(PARENT, "abcdef", 3) == "abc"
+    assert bot._r38_log_text(PARENT, "abcdef", 3) == "abc"  # hosted, unmarked
+    bot._r38_store().clear(bot._r38_store().route_key(CHILD.chat_id, CHILD.thread_id))
+    assert bot._r38_mode(CHILD) is None
+    assert SENTINEL not in bot._r38_log_text(CHILD, SENTINEL, 160)  # local, unmarked: also withheld
 
 
 def test_v2_read_gate_uses_task_record_when_state_not_loaded(config, monkeypatch):
