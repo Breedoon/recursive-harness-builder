@@ -36,6 +36,15 @@ ACP_MODELS = {"gemini-4-hydrogen"}
 _THOUGHT_LEVELS = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh", "auto": "high"}
 _PRIVACY_GUARD = "Projects/Personal Projects/Agentic/Agent Operations/scripts/ops/recording_privacy.py"
 _RPC_TIMEOUT = 120.0
+_TURN_SILENCE = 1800.0  # no message at all from Antigravity for this long ends the turn as stalled
+_CANCEL_GRACE = 30.0
+# The CLI runs with HOME set to its login home, so these reach the login however they are spelled.
+_LOGIN_MARKERS = (".gemini", ".config/antigravity", "antigravity-oauth-token", "credential-user-scope",
+                  "$HOME", "${HOME}", "~/", "~\"", "~'", " ~ ")
+
+
+class AcpProcessGone(RuntimeError):
+    """The Antigravity process is gone; OBS may reconnect and resume (unlike AgyError)."""
 
 
 def is_acp_model(model: str) -> bool:
@@ -71,8 +80,8 @@ class PermissionPolicy:
     def decide(self, tool_call: dict[str, Any]) -> str | None:
         """Return a refusal reason, or None to allow."""
         text = json.dumps(tool_call, ensure_ascii=False)
-        if str(self.login) in text or "antigravity-oauth-token" in text or "credential-user-scope" in text:
-            return "the Antigravity login is off limits"
+        if str(self.login) in text or any(marker in text for marker in _LOGIN_MARKERS) or text.rstrip('"').endswith("~"):
+            return "the Antigravity login is off limits (paths through ~, $HOME, .gemini or .config/antigravity are refused)"
         kind = str(tool_call.get("kind") or "")
         name = str(tool_call.get("name") or "")
         raw = tool_call.get("rawInput") or tool_call.get("args") or {}
@@ -92,6 +101,13 @@ class PermissionPolicy:
                     reason = self._guard("Read", {"file_path": path}, str(self.workspace))
                 if reason:
                     return reason
+            return None
+        # Edits, deletes, moves and anything else: every path it names, as a read would be judged,
+        # so nothing personal can be moved or copied into the workspace (where reads never ask).
+        for path in paths + _paths_in(raw):
+            reason = self._guard("Read", {"file_path": path}, str(self.workspace))
+            if reason:
+                return reason
         return None
 
     def _guard(self, tool: str, tool_input: dict[str, Any], cwd: str) -> str | None:
@@ -106,6 +122,16 @@ class PermissionPolicy:
         if done.returncode == 0:
             return None
         return (done.stderr.strip().splitlines() or ["refused by the recording-privacy guard"])[0][:300]
+
+
+def _paths_in(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value] if value.startswith("/") else []
+    if isinstance(value, dict):
+        return [p for v in value.values() for p in _paths_in(v)]
+    if isinstance(value, list):
+        return [p for v in value for p in _paths_in(v)]
+    return []
 
 
 def _quote(path: str) -> str:
@@ -142,16 +168,18 @@ class AcpAgyClient:
         self._first_response = True
         self.dropped_updates = 0
         self._noted = False
+        self._cancelled = False
+        self._cancel_watch: asyncio.Task | None = None
 
     # -- wire ---------------------------------------------------------------
     async def _send(self, value: dict[str, Any]) -> None:
         if self.process is None or self.process.stdin is None or self.process.returncode is not None:
-            raise AgyError("Antigravity session is not running")
+            raise AcpProcessGone("Antigravity session is not running")
         try:
             self.process.stdin.write((json.dumps(value) + "\n").encode())
             await self.process.stdin.drain()
         except (OSError, RuntimeError) as exc:
-            raise AgyError("Antigravity input stream failed") from exc
+            raise AcpProcessGone("Antigravity input stream failed") from exc
 
     async def _request_start(self, method: str, params: dict[str, Any]) -> tuple[int, asyncio.Future]:
         self._seq += 1
@@ -198,7 +226,7 @@ class AcpAgyClient:
                 elif "id" in message:
                     await self._send({"jsonrpc": "2.0", "id": message["id"],
                                       "error": {"code": -32601, "message": "not offered by OBS"}})
-        except AgyError:
+        except (AgyError, AcpProcessGone):
             logger.warning("[acp] reply to Antigravity failed; reader stopping")
         finally:
             closed = {"error": {"message": "Antigravity exited"}}
@@ -273,8 +301,12 @@ class AcpAgyClient:
             raise AgyError(f"Antigravity did not confirm {category} {value}")
 
     async def query(self, prompt: str) -> None:
-        if self.session_id is None or self._turn is not None:
-            raise AgyError("Antigravity session is not ready for a new turn")
+        if self.session_id is None:
+            raise AgyError("Antigravity session is not connected")
+        if self._turn is not None:
+            # A previous turn is still open (e.g. a cancel not yet honoured): reconnecting and
+            # resuming is the clean way on.
+            raise AcpProcessGone("Antigravity is still finishing the previous turn")
         note = (f"OBS provider note: you are an OBS agent on Gemini 4 through Antigravity, with your own file "
                 f"and shell tools. Your workspace is {self.workspace}; the vault is {self.vault}. OBS answers "
                 "tool permission prompts: reads of Daniel's recordings and anything derived from them are "
@@ -287,6 +319,7 @@ class AcpAgyClient:
 
     async def query_raw(self, text: str) -> None:
         self._denied = []
+        self._cancelled = False
         self._seq += 1
         rid = self._seq
         future = asyncio.get_running_loop().create_future()
@@ -310,7 +343,11 @@ class AcpAgyClient:
         refused: list[str] = []
         follow_ups = 0
         while True:
-            kind, payload = await turn.get()
+            try:
+                kind, payload = await asyncio.wait_for(turn.get(), _TURN_SILENCE)
+            except asyncio.TimeoutError:
+                await self.disconnect()
+                raise AcpProcessGone(f"Antigravity sent nothing for {_TURN_SILENCE:.0f}s; turn abandoned") from None
             if kind == "update":
                 if payload.get("sessionUpdate") == "agent_message_chunk":
                     content = payload.get("content") or {}
@@ -320,8 +357,10 @@ class AcpAgyClient:
             stop = (payload.get("result") or {}).get("stopReason")
             # Antigravity ends its turn when a permission is refused. Tell it why and let it
             # carry on without that action, within the same OBS turn (twice at most).
-            if self._denied and stop == "end_turn" and not payload.get("error") and follow_ups < 2:
+            if (self._denied and stop == "end_turn" and not payload.get("error") and follow_ups < 2
+                    and not self._cancelled):
                 follow_ups += 1
+                chunks.append("\n\n")
                 refused.extend(self._denied)
                 notice = ("(OBS: these actions were refused and will stay refused: " + "; ".join(self._denied)
                           + ". Continue the task without them and give your answer.)")
@@ -352,12 +391,25 @@ class AcpAgyClient:
         )
 
     async def interrupt(self) -> None:
+        """Ask Antigravity to cancel; if the turn has not ended within the grace, stop the process."""
         if self.session_id is not None and self._turn is not None:
-            with contextlib.suppress(AgyError):
+            self._cancelled = True
+            try:
                 await self._send({"jsonrpc": "2.0", "method": "session/cancel",
                                   "params": {"sessionId": self.session_id}})
+            except AcpProcessGone:
+                await self.disconnect()
                 return
+            if self._cancel_watch is None or self._cancel_watch.done():
+                self._cancel_watch = asyncio.create_task(self._escalate_cancel(self._turn))
+            return
         await self.disconnect()
+
+    async def _escalate_cancel(self, turn: asyncio.Queue | None) -> None:
+        await asyncio.sleep(_CANCEL_GRACE)
+        if turn is not None and self._turn is turn:
+            logger.warning("[acp] cancel not honoured in %.0fs; stopping Antigravity", _CANCEL_GRACE)
+            await self.disconnect()
 
     async def disconnect(self) -> None:
         process, self.process = self.process, None
