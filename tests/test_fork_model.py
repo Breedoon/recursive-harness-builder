@@ -170,3 +170,47 @@ async def test_alias_fork_on_own_head_inherits_effort(config, tmp_path):
     assert kw["model"] == "claude-opus-5-5" and kw["effort"] == "auto"
     with pytest.raises(fm.ForkModelError, match="family claude.*family gpt"):
         await _launch(bot, launcher, _jsonl(tmp_path / "o2.jsonl", "claude-opus-5-5"), model="sol")
+
+
+def test_unclassifiable_model_fails_closed():
+    claude = _SOURCES["claude"]
+    for name in ("local", "some-new-model", "deepseek-v4.1-flash-1017"):
+        with pytest.raises(fm.ForkModelError, match="family"):
+            fm.choose(name, claude, source_label="s")
+    odd = fm.SourceModel("mystery-model-1", None, "jsonl")
+    assert fm.choose("mystery-model-1", odd, source_label="s") == ("mystery-model-1", True)
+    assert fm.choose(None, odd, source_label="s") == ("mystery-model-1", True)
+    with pytest.raises(fm.ForkModelError, match="family unknown"):
+        fm.choose("sol", odd, source_label="s")
+    with pytest.raises(fm.ForkModelError, match="family unknown"):
+        fm.choose("opus", odd, source_label="s")
+
+
+# Hand-written family of every alias: an independent oracle, not computed by the code under test.
+# A new alias fails test_oracle_covers_every_alias until its family is written here.
+_ORACLE = {
+    "claude": ("claude", "claude-fable", "claude-haiku", "claude-opus", "claude-sonnet", "fable", "haiku",
+               "mythos", "opus", "sonnet"),
+    "gpt": ("astra", "chatgpt", "gpt", "gpt-mini", "gpt-pro", "gpt-sol", "luna", "openai", "sol", "terra"),
+    "gemini": ("gemini", "gemini-4", "gemini-flash", "gemini-pro", "hydrogen"),
+    "local": ("deepseek", "ds", "glm", "glm-5.3-flash", "glm-5.3-flash-uncensored", "glm-flash", "local-qwen",
+              "qwen", "qwen-27b", "qwen-flash-next", "qwen-fn", "qwen3.8-27b", "qwen3.8-flash-next",
+              "qwen3.8-flash-next-abliterated"),
+}
+_ORACLE_OF = {alias: family for family, aliases in _ORACLE.items() for alias in aliases}
+
+
+def test_oracle_covers_every_alias():
+    assert sorted(_ORACLE_OF) == sorted(MODEL_RESOLUTION)
+
+
+@pytest.mark.parametrize("source_family", sorted(_SOURCES))
+@pytest.mark.parametrize("alias", sorted(_ORACLE_OF))
+def test_alias_against_independent_oracle(alias, source_family):
+    src = _SOURCES[source_family]
+    for requested in (alias, alias.upper(), f"{alias}[200k]", f"{alias.upper()}[1M]"):
+        if _ORACLE_OF[alias] != source_family:
+            with pytest.raises(fm.ForkModelError, match=f"family {source_family}"):
+                fm.choose(requested, src, source_label="s")
+        else:
+            fm.choose(requested, src, source_label="s")

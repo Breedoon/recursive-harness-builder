@@ -77,6 +77,8 @@ def _family(model: str) -> str | None:
     family = model_family(model)
     if family is None and "gemini" in model.lower():
         return "gemini"
+    if family is None and "deepseek" in model.lower():
+        return "local"
     return family
 
 
@@ -105,18 +107,26 @@ def choose(requested: str | None, source: SourceModel, *, source_label: str) -> 
         source_resolved = resolve_model(source.model)
     except ValueError:
         source_resolved = source.model
+    req_clean, req_ctx = _split(resolved)
+    src_clean, src_ctx = _split(source_resolved)
+    if req_clean.lower() == src_clean.lower() and (req_ctx is None or req_ctx == src_ctx):
+        return source.model, True
+    shown = raw if raw == resolved else f"{raw} ({resolved})"
     source_family = _family(source_resolved)
     requested_family = _family(resolved)
-    if source_family and requested_family and source_family != requested_family:
-        shown = raw if raw == resolved else f"{raw} ({resolved})"
+    if source_family is None or requested_family is None:
+        # Fail closed: a model whose family is unknown could be another provider's (obs-116 review).
+        raise ForkModelError(
+            f"cannot fork {source_label} (model {source.model}, family {source_family or 'unknown'}) onto "
+            f"model {shown} (family {requested_family or 'unknown'}): OBS cannot tell whether they share a "
+            "provider, so the copied history and its prompt cache may not carry over. Omit model (the fork "
+            "then runs on the source's model), or use fork=false for a fresh session on another model."
+        )
+    if source_family != requested_family:
         raise ForkModelError(
             f"cannot fork {source_label} (model {source.model}, family {source_family}) onto "
             f"model {shown} (family {requested_family}): the copied history and its prompt cache "
             "belong to the source provider. Omit model (the fork then runs on the source's model), "
             "or use fork=false for a fresh session on another model."
         )
-    req_clean, req_ctx = _split(resolved)
-    src_clean, src_ctx = _split(source_resolved)
-    if req_clean.lower() == src_clean.lower() and (req_ctx is None or req_ctx == src_ctx):
-        return source.model, True
     return resolved, False
