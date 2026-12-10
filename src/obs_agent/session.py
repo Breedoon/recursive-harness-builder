@@ -869,8 +869,9 @@ class SessionManager:
                 options=options, scrub_auth_env=scrub_auth_env, stopped=stopped,
             )
         finally:
-            # Reached only after a failed or stopped start has killed and reaped its
-            # CLI (_abort_connecting_client), so the cap never undercounts a live one.
+            # Reached after a failed or stopped start has killed its CLI and waited up
+            # to _CONNECT_ABORT_WAIT_SECONDS for it (_abort_connecting_client); only a
+            # CLI stuck past that (e.g. uninterruptible sleep) can outlive its slot.
             if release_slot is not None:
                 release_slot()
 
@@ -923,7 +924,7 @@ class SessionManager:
                 logger.warning("[connect_abort] starting CLI did not exit within %.0fs", _CONNECT_ABORT_WAIT_SECONDS)
         try:
             await asyncio.wait_for(client.disconnect(), timeout=_CONNECT_ABORT_WAIT_SECONDS)
-        except BaseException:
+        except Exception:
             logger.debug("Error during failed client cleanup", exc_info=True)
 
     async def _connect_client_attempts(

@@ -31,6 +31,7 @@ class FakeSessionManager:
 class FakeHookState:
     def __init__(self, *, execution_active: bool = False) -> None:
         self.execution_active = execution_active
+        self.stop_requested_at = None
 
 
 class FakeRunningTask:
@@ -509,6 +510,28 @@ async def test_cap_full_of_working_agents_makes_new_start_wait_not_fail(bot, mon
     bot._states_by_route[busy_route].busy = False  # its turn ends
     release = await asyncio.wait_for(waiter, 1)
     release()
+
+
+@pytest.mark.asyncio
+async def test_a_start_stopped_while_waiting_at_the_cap_takes_no_slot(bot, monkeypatch):
+    """vault-twd7d.3: a stop during the cap wait ends the wait without reserving a slot."""
+    import obs_agent.telegram as tg
+    from obs_agent.session import SessionConnectStopped
+
+    monkeypatch.setattr(tg, "_CLI_CAP_WAIT_SECONDS", 0.01)
+    bot._config.claude_live_process_cap = 1
+    _idle_route(bot, 1, idle_for=600, busy=True)
+    starting = _state(_route(2), FakeSessionManager(connected=False))
+    bot._states_by_route[starting.route] = starting
+
+    waiter = asyncio.create_task(bot._acquire_cli_slot(starting))
+    await asyncio.sleep(0.05)
+    assert not waiter.done()
+    starting.hook_state.stop_requested_at = 99.0
+    with pytest.raises(SessionConnectStopped):
+        await asyncio.wait_for(waiter, 1)
+    assert bot._cli_slots_pending == 0 and bot._cli_overflow_pending == 0
+    assert not bot._cli_waiters
 
 
 @pytest.mark.asyncio

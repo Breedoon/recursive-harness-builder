@@ -14322,7 +14322,7 @@ class TelegramBot:
         record.wake_source_summary = None
         record.wake_source_content = None
         record.emit_parent_callback = True
-        record.notify_parent_on_completion = args.get("notify_parent_on_completion", True)
+        record.notify_parent_on_completion = self._coerce_fork_flag(args.get("notify_parent_on_completion"))
         # The resumer gets the callback of this run; nothing else is owed.
         record.callback_owed = False
         self._register_team_worker_record(record)
@@ -14786,7 +14786,7 @@ class TelegramBot:
             launch_tool_name=launch_tool_name,
             team_name=team_name,
             agent_name=agent_name,
-            notify_parent_on_completion=args.get("notify_parent_on_completion", True),
+            notify_parent_on_completion=self._coerce_fork_flag(args.get("notify_parent_on_completion")),
         )
         self._fork_tasks_by_id[task_id] = record
         self._fork_task_by_child_route[child_route] = task_id
