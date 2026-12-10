@@ -112,3 +112,42 @@ async def test_antigravity_agent_tools_permissions_and_restart(lane):
     # CLI-identity check sees each build end.
     for build in lane.events.find("session_build", agent=parent, after=restart_mark):
         await lane.wait("turn_end", agent=parent, after=build, timeout=_TURN)
+
+
+async def test_antigravity_agent_uses_obs_tools(lane):
+    """5. The Gemini agent uses OBS's own tools through its tool server: SendInboxMessage goes
+    out from the agent itself, and search_team answers with its real parent."""
+    nonce = _nonce()
+    topic = await lane.new_topic()
+    ready = await lane.turn(topic, f"Reply with exactly READY-{nonce}; do not call tools.")
+    team, parent = ready.end["team"], ready.end["agent_name"]
+    mark = lane.events.mark()
+    outbox = f"/workspace/runtime/state/obs-control/external-replies/{_CALLER}.jsonl"
+    prompt = (
+        "Isolated E2E fixture. Use the OBS tools on the MCP server named obs, not shell commands, for both steps: "
+        f"1) call SendInboxMessage exactly once with recipient \"external:{_CALLER}\", team_name \"{team}\" "
+        f"and content \"PONG-{nonce}\"; 2) call search_team with mode \"parent\". "
+        f"Then reply with one line: TOOLS-{nonce} <the parent's agent_name from search_team>."
+    )
+    launched = await lane.control(
+        "--json", "--as", _CALLER, "launch", "--parent-team", team, "--parent", parent,
+        "--name", f"Antigravity tools {nonce}", "--fresh", "--model", "gemini-4-hydrogen",
+        "--effort", "high", "--prompt", prompt, timeout=300,
+    )
+    assert launched["rc"] == 0, launched
+    response = json.loads(launched["stdout"])
+    assert response["ok"], response
+    fields = {key.strip(): value.strip() for line in response["text"].splitlines()
+              for key, sep, value in [line.partition(":")] if sep}
+    child = fields["agent_name"]
+
+    end = await lane.wait("turn_end", agent=child, after=mark, timeout=_TURN)
+    assert end.get("failed") is False, end
+    assert end.get("cli_runtime") == "antigravity-acp", end
+    read = await lane.exec("cat", outbox)
+    rows = [json.loads(line) for line in (read.get("stdout") or "").splitlines() if line.strip()]
+    sent = [row for row in rows if f"PONG-{nonce}" in json.dumps(row)]
+    assert len(sent) == 1, rows[-5:]
+    assert sent[0].get("from") == child or child in json.dumps(sent[0]), sent[0]
+    text = await _bot_text(lane, int(end["topic_id"]), None)
+    assert f"TOOLS-{nonce}" in text and parent in text, text[-3000:]
