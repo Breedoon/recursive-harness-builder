@@ -264,7 +264,20 @@ def cli_path(state: Any) -> str | None:
 
 
 def cli_runtime(state: Any) -> str:
-    """``cc-2.1.59`` for bundled, else ``cli:<basename>`` of the selected path."""
+    """``cc-2.1.59`` for bundled, else ``cli:<basename>`` of the selected path.
+
+    Antigravity sessions run no Claude CLI: ``antigravity-acp`` (Gemini 4) or
+    ``antigravity-cli`` (Gemini 3.8 Flash), so a turn end never claims a Claude runtime it did not use.
+    """
+    try:
+        from obs_agent.acp_client import is_acp_model
+        from obs_agent.agy_client import is_agy_model
+
+        model = getattr(getattr(state, "session_manager", None), "effective_model", None)
+        if isinstance(model, str) and is_agy_model(model):
+            return "antigravity-acp" if is_acp_model(model) else "antigravity-cli"
+    except Exception:
+        pass
     path = cli_path(state)
     return f"cli:{os.path.basename(path)}" if path else _bundled_runtime()
 
