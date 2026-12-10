@@ -382,6 +382,9 @@ class HookState:
     inbox_message_notifier: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None
     # ops-826.5: routes SendInboxMessage to attached external agents (Dot) and lists them in search_team.
     external_agent_router: Any = None
+    # obs-76.3: R38 gate for this route's outgoing inbox text; synchronous, returns
+    # {"content", "summary"} as the recipient may receive them.
+    inbox_content_gate: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     # ops-826.4: secret the bot gave this route's Antigravity process for its OBS tool server
     # (control op agent_tool); replaced at every connect.
     acp_tool_token: str | None = None

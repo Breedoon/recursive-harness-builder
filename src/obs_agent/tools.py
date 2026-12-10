@@ -1592,6 +1592,22 @@ def create_obs_tools(
         except ValueError:
             return _error_result("Cannot use SendInboxMessage: allow_cold_wake must be true or false")
 
+        def _r38_gate(target: str) -> str | None:
+            """obs-76.3: rewrite content/summary for the recipient; an error text when the gate failed."""
+            nonlocal content, summary
+            gate = hook_state.inbox_content_gate if hook_state is not None else None
+            if gate is None:
+                return None
+            try:
+                gated = gate({"team_name": team_name, "recipient": target, "sender": sender,
+                              "content": content, "summary": summary})
+            except Exception as exc:
+                logger.error("SendInboxMessage R38 gate failed: %s", type(exc).__name__)
+                return "Cannot use SendInboxMessage: the R38 gate could not check this message; nothing was sent"
+            content = str(gated.get("content") or "")
+            summary = gated.get("summary")
+            return None
+
         external_router = getattr(hook_state, "external_agent_router", None) if hook_state is not None else None
         external_binding = external_router.route(team_name, recipient) if external_router is not None else None
         if external_binding is not None:
@@ -1599,6 +1615,9 @@ def create_obs_tools(
             # bootstrap identity, never the model-supplied sender label.
             if bootstrap is None or not bootstrap.root_team_key or not bootstrap.agent_name:
                 return _error_result(f"Cannot use SendInboxMessage: {recipient} accepts messages from OBS agents only")
+            gate_error = _r38_gate(recipient)
+            if gate_error:
+                return _error_result(gate_error)
             queued = external_router.enqueue(external_binding, sender_team=bootstrap.root_team_key.strip(),
                                              sender_agent=bootstrap.agent_name, content=content)
             return {
@@ -1608,6 +1627,9 @@ def create_obs_tools(
             }
 
         if recipient.startswith(_EXTERNAL_SENDER_PREFIX):
+            gate_error = _r38_gate(recipient)
+            if gate_error:
+                return _error_result(gate_error)
             # obs-12: messages from scripts (obs-agentctl message) arrive "from external:NAME".
             # External callers have no route, so a reply used to fail with "recipient has no
             # current route binding". Append it to the caller's outbox instead; no agent path
@@ -1682,6 +1704,9 @@ def create_obs_tools(
                 },
                 "is_error": True,
             }
+        gate_error = _r38_gate(resolved_recipient)
+        if gate_error:
+            return _error_result(gate_error)
         inbox_path.parent.mkdir(parents=True, exist_ok=True)
         lock = _inbox_lock(inbox_path)
         async with lock:

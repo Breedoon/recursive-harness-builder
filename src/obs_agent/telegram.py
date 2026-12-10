@@ -87,6 +87,7 @@ from obs_agent import cache_gate as _cache_gate
 from obs_agent import freeze_guard as _freeze_guard
 from obs_agent import credit_limit as _credit_limit
 from obs_agent import fork_model as _fork_model
+from obs_agent import r38_gate as _r38
 from obs_agent.telegram_ingest import TelegramInboundNormalizer
 from obs_agent.telegram_state_store import TelegramStateStore
 from obs_agent.telegram_userbot import TelegramUserbotProvisioner
@@ -2389,6 +2390,89 @@ class TelegramBot:
     def _state_model_name(self, state: TelegramSessionState) -> str:
         return str(state.session_manager.model_override or self._config.model or "")
 
+    # ------------------------------------------------------------------
+    # R38 gate (obs-76.3): words of a route that reads Daniel's recordings
+    # reach a non-local model only as a status shape. See r38_gate.py.
+
+    def _r38_store(self) -> "_r38.R38Store":
+        store = getattr(self, "_r38_store_obj", None)
+        if store is None:
+            store = _r38.R38Store(self._state_dir())
+            self._r38_store_obj = store
+        return store
+
+    def _r38_route_is_local(self, route: TelegramRoute | None) -> bool:
+        """By the route's actual model; a route OBS does not hold counts as hosted."""
+        state = self._get_state(route, create=False) if route is not None else None
+        return state is not None and _r38.is_local_model(self._state_model_name(state))
+
+    def _r38_mode(self, route: TelegramRoute | None) -> str | None:
+        if route is None:
+            return None
+        store = self._r38_store()
+        mode = store.mode(store.route_key(route.chat_id, route.thread_id))
+        if mode is None and store.degraded and self._r38_route_is_local(route):
+            return _r38.MODE_STATUS
+        return mode
+
+    def _r38_mark(self, route: TelegramRoute, mode: str, *, reason: str) -> None:
+        store = self._r38_store()
+        store.mark(store.route_key(route.chat_id, route.thread_id), mode, reason=reason)
+
+    def _r38_outbound(
+        self,
+        *,
+        source: TelegramRoute | None,
+        recipient: TelegramRoute | None,
+        text: str | None,
+        surface: str,
+        sender: str,
+        recipient_label: str,
+    ) -> tuple[str | None, bool]:
+        """Text from ``source`` as ``recipient`` may receive it, and whether the gate applied.
+
+        Unmarked source: unchanged. Local recipient: unchanged, and the recipient is marked too,
+        since it now holds the words. Anything else: only the status shape passes."""
+        mode = self._r38_mode(source)
+        if mode is None:
+            return text, False
+        if recipient is not None and recipient == source:
+            return text, False
+        if self._r38_route_is_local(recipient):
+            if text:
+                self._r38_mark(recipient, mode, reason=f"received {surface} from {sender}")
+            return text, False
+        return (
+            self._r38_store().filter_outbound(
+                text, mode, surface=surface, sender=sender, recipient=recipient_label
+            ),
+            True,
+        )
+
+    def _r38_launch_mode(
+        self,
+        *,
+        parent_state: TelegramSessionState,
+        child_model: str,
+        env_override: dict[str, str] | None,
+        source_session_id: str | None,
+    ) -> tuple[str | None, dict[str, str] | None]:
+        """Mode the child inherits, with the launch marker removed from its env.
+
+        Raises before anything is created when a marked child would run on a hosted model."""
+        env = dict(env_override) if env_override else None
+        requested = _r38.parse_mode(env.pop(_r38.ENV_MARKER, None)) if env else None
+        mode = _r38.stricter(requested, self._r38_mode(parent_state.route))
+        if source_session_id and source_session_id != parent_state.session_id:
+            mode = _r38.stricter(mode, self._r38_mode(self._route_by_session_id.get(source_session_id)))
+        if mode is not None and not _r38.is_local_model(child_model):
+            raise RuntimeError(
+                f"R38: this agent would read or inherit Daniel's recordings (marked {mode!r} by "
+                f"{'the launch' if requested else 'its parent or fork source'}), so it must run on a "
+                f"local model; {child_model!r} is hosted. Nothing was launched."
+            )
+        return mode, (env or None)
+
     def _collect_maintenance_entries(self, *, allow_jsonl_lookup: bool = True) -> list[_maint.ResumeEntry]:
         """Snapshot every route that is mid-turn right now.
 
@@ -3939,6 +4023,7 @@ class TelegramBot:
         hook_state.inbox_recipient_validator = self._make_inbox_recipient_validator(route)
         hook_state.inbox_message_notifier = self._make_inbox_message_notifier(route)
         hook_state.external_agent_router = _ExternalAgentRouterProxy(self)
+        hook_state.inbox_content_gate = self._make_inbox_content_gate(route)
         hook_state.stop_event_notifier = self._make_stop_event_notifier(route)
         hook_state.context_snapshot_provider = self._make_context_snapshot_provider(route)
         hook_state.team_status_provider = self._make_team_status_provider(route)
@@ -4069,6 +4154,32 @@ class TelegramBot:
         if "child_state is none" in message.lower():
             return "recipient has no current route binding"
         return message or "recipient wake failed"
+
+    def _make_inbox_content_gate(self, route: TelegramRoute):
+        def _gate(payload: dict[str, Any]) -> dict[str, Any]:
+            content = payload.get("content")
+            summary = payload.get("summary")
+            if self._r38_mode(route) is None:
+                return {"content": content, "summary": summary}
+            team_name = str(payload.get("team_name") or "").strip()
+            recipient = str(payload.get("recipient") or "").strip()
+            target = None
+            if team_name and recipient and not recipient.startswith("external:"):
+                target_state = self._control_agent_state(team_name, recipient)
+                target = target_state.route if target_state is not None else None
+            sender = str(payload.get("sender") or "")
+            label = f"{team_name}/{recipient}"
+            gated_content, applied = self._r38_outbound(
+                source=route, recipient=target, text=content, surface="inbox",
+                sender=sender, recipient_label=label,
+            )
+            if not applied:
+                return {"content": content, "summary": summary}
+            # The summary is the sender's own words too; the recipient sees only the status word.
+            status = (gated_content or "").split("\n", 1)[0].split(".", 1)[0].strip()
+            return {"content": gated_content, "summary": status[:40] or None}
+
+        return _gate
 
     def _make_inbox_recipient_validator(self, route: TelegramRoute):
         async def _validate(payload: dict[str, Any]) -> dict[str, Any]:
@@ -7275,6 +7386,21 @@ class TelegramBot:
         return f"{task_noun} {status}"
 
     def _build_fork_task_notification_xml(self, record: _ForkTaskRecord) -> str:
+        result_text, r38_gated = self._r38_outbound(
+            source=record.child_route,
+            recipient=record.parent_route,
+            text=record.result_text or record.error or "",
+            surface="completion",
+            sender=record.agent_name or record.task_id,
+            recipient_label=f"parent {record.parent_route.chat_id}:{record.parent_route.thread_id}",
+        )
+        if r38_gated:
+            # The launcher's own label only: a topic title can come from the child's words.
+            task_noun = "Fork" if record.is_fork else "Agent task"
+            label = f' "{record.description}"' if record.description else ""
+            summary = f"{task_noun}{label} {self._record_status_label(record)}"
+        else:
+            summary = self._record_summary(record)
         lines = [
             "<task-notification>",
             f"  <task-id>{html.escape(record.task_id)}</task-id>",
@@ -7284,9 +7410,9 @@ class TelegramBot:
         lines.extend(
             [
                 f"  <status>{html.escape(self._record_status_for_notification(record))}</status>",
-                f"  <summary>{html.escape(self._record_summary(record))}</summary>",
+                f"  <summary>{html.escape(summary)}</summary>",
                 "  <result>",
-                html.escape(record.result_text or record.error or ""),
+                html.escape(result_text or ""),
                 "  </result>",
                 "  <usage>",
                 f"    <total_tokens>{record.usage_total_tokens or 0}</total_tokens>",
@@ -7296,7 +7422,7 @@ class TelegramBot:
                 "</task-notification>",
             ]
         )
-        output_file = self._record_output_file(record)
+        output_file = None if r38_gated else self._record_output_file(record)
         if output_file:
             lines.append(f"Full transcript available at: {output_file}")
         child_link = None
@@ -12569,6 +12695,12 @@ class TelegramBot:
         from obs_agent.effort import child_effort_override, build_effort_env, resolve_effort
 
         child_model = resolve_model(model) if model else parent_state.session_manager.effective_model
+        r38_mode, env_override = self._r38_launch_mode(
+            parent_state=parent_state,
+            child_model=child_model,
+            env_override=env_override,
+            source_session_id=source_session_id,
+        )
         from obs_agent.agy_client import AGY_MODELS, is_agy_model
 
         if is_agy_model(child_model):
@@ -12769,6 +12901,9 @@ class TelegramBot:
         )
 
         child_route = TelegramRoute(chat_id=parent_state.route.chat_id, thread_id=thread_id)
+        if r38_mode is not None:
+            # Before the child has a state or a session: nothing it says can predate its mark.
+            self._r38_mark(child_route, r38_mode, reason=f"launched by {parent_state.route.chat_id}:{parent_state.route.thread_id}")
         child_state = self._get_state(
             child_route,
             topic_title=topic_name,
@@ -14018,6 +14153,18 @@ class TelegramBot:
         if record is None:
             return self._task_not_found_result(task_id)
         task_label = "ForkTask" if record.is_fork else "AgentTask"
+        caller_r38 = self._r38_mode(route)
+        if caller_r38 is not None and record.child_route != route:
+            # obs-76.3: the resume prompt is this marked agent's words.
+            if not self._r38_route_is_local(record.child_route):
+                return {
+                    "content": [{"type": "text", "text": (
+                        f"{task_label} failed: R38 marks this agent as reading Daniel's recordings, "
+                        "and the agent it would resume does not run on a local model. Nothing was sent."
+                    )}],
+                    "is_error": True,
+                }
+            self._r38_mark(record.child_route, caller_r38, reason=f"resumed by {route.chat_id}:{route.thread_id}")
         existing_task = self._fork_task_tasks.get(task_id)
         if existing_task is not None and not existing_task.done():
             return {
@@ -14179,6 +14326,11 @@ class TelegramBot:
         The tree is not the caller's lineage child. The caller is recorded as its origin so
         report-back and attribution can reach it, and the prompt says who launched it.
         """
+        env_arg = args.get("env") if isinstance(args.get("env"), dict) else {}
+        if self._r38_mode(state.route) is not None or _r38.parse_mode(env_arg.get(_r38.ENV_MARKER)):
+            text = ("AgentTask new tree refused: R38 marks this agent or launch as reading Daniel's "
+                    "recordings, and a new tree has no parent for the gate. Launch a child with AgentTask instead.")
+            return {"content": [{"type": "text", "text": text}], "tool_use_result": {"error": text}, "is_error": True}
         projection = self._state_inbox_projection(state)
         origin_team, origin_agent = projection if projection is not None else (None, None)
         origin = {
@@ -14920,6 +15072,25 @@ class TelegramBot:
 
         task = self._fork_task_tasks.get(task_id)
         output_file = self._record_output_file(record)
+        # R38 (obs-76.3): a marked child's words reach a hosted caller only through
+        # _r38_outbound, never as a running snapshot, transcript path or raw error.
+        r38_gated = self._r38_mode(record.child_route) is not None and not (
+            route == record.child_route or self._r38_route_is_local(route)
+        )
+
+        def _r38_out(text: str | None) -> str | None:
+            gated_text, _ = self._r38_outbound(
+                source=record.child_route,
+                recipient=route,
+                text=text,
+                surface="agent_task_output",
+                sender=record.agent_name or record.task_id,
+                recipient_label=f"caller {route.chat_id}:{route.thread_id}",
+            )
+            return gated_text or None
+
+        if r38_gated:
+            output_file = None
         if task is not None and not task.done():
             if block:
                 # ops-1028.3: the launching parent blocked here may admit its child over
@@ -14978,7 +15149,12 @@ class TelegramBot:
                         else:
                             self._cli_parent_waits.pop(task_id, None)
             else:
-                running_output = (record.result_text or "").strip() or self._record_output_snapshot(record).strip() or None
+                if r38_gated:
+                    running_output = None
+                else:
+                    running_output = _r38_out(
+                        (record.result_text or "").strip() or self._record_output_snapshot(record).strip() or None
+                    )
                 return self._build_fork_task_output_result(
                     record=record,
                     retrieval_status="not_ready",
@@ -14998,6 +15174,7 @@ class TelegramBot:
             terminal_output = (record.error or record.result_text or "").strip() or None
         else:
             terminal_output = (record.result_text or "").strip() or None
+        terminal_output = _r38_out(terminal_output)
 
         retrieval_status = "completed" if terminal_status == "completed" else terminal_status
         return self._build_fork_task_output_result(
