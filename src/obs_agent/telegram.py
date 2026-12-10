@@ -622,6 +622,9 @@ class _DefaultScheduleTemplate:
 
 
 _AUTO_DELIVERY_BACKOFF_BASE_SECONDS = 30.0
+# vault-b22t.5: see initialize_runtime and _refresh_crash_snapshot.
+_STARTUP_DELIVERY_HOLD_SECONDS = 120.0
+_CRASH_REFRESH_COALESCE_SECONDS = 1.0
 _AUTO_DELIVERY_BACKOFF_MAX_SECONDS = 30 * 60.0
 
 
@@ -926,6 +929,10 @@ class TelegramBot:
         # Opt-in maintenance restart (see obs_agent.maintenance_restart).
         self._maintenance_resume_task: asyncio.Task | None = None
         self._maintenance_restart_requested = False
+        # vault-b22t.5: see initialize_runtime; 0 = no hold outside that path.
+        self._startup_hold_until = 0.0
+        self._startup_resume_done = False
+        self._crash_refresh_handle: asyncio.TimerHandle | None = None
         # Injectable for tests; default terminates the process group so
         # supervisord autorestarts OBS exactly like a plain restart.
         self._maintenance_exit_fn: Any = None
@@ -1074,6 +1081,11 @@ class TelegramBot:
             retention_days=self._config.telegram_state_retention_days
         )
         self._restore_state_from_store()
+        # vault-b22t.5: no idle delivery or inbox sweep until the restart's kept
+        # input is back on its routes (start_maintenance_resume), so the poller
+        # cannot announce or deliver it a second time. Fails open after the
+        # hold, in case the resume step is never reached in this runtime.
+        self._startup_hold_until = time.monotonic() + _STARTUP_DELIVERY_HOLD_SECONDS
         await self._ensure_transport_worker()
         await self._ensure_background_poller(None)
 
@@ -2748,11 +2760,23 @@ class TelegramBot:
         """
         if self._crash_snapshot_task is None or self._crash_snapshot_task.done():
             return
+        if self._crash_refresh_handle is not None:
+            return  # one write covers every change in the coalescing window
+        self._crash_refresh_handle = asyncio.get_running_loop().call_later(
+            _CRASH_REFRESH_COALESCE_SECONDS, self._write_refreshed_crash_snapshot, reason
+        )
+
+    def _write_refreshed_crash_snapshot(self, reason: str) -> None:
+        self._crash_refresh_handle = None
         if self._maintenance_restart_requested:
             return
+        started = time.monotonic()
         try:
             self.write_crash_snapshot()
-            logger.info("[crash_resume] snapshot refreshed reason=%s", reason)
+            logger.info(
+                "[crash_resume] snapshot refreshed reason=%s took_ms=%.1f",
+                reason, (time.monotonic() - started) * 1000,
+            )
         except Exception:
             logger.warning("[crash_resume] snapshot refresh failed reason=%s", reason, exc_info=True)
 
@@ -2910,6 +2934,9 @@ class TelegramBot:
         if delay_seconds > 0:
             # Let the confirmation message and the marker log line flush.
             await asyncio.sleep(delay_seconds)
+            # vault-b22t.5: a running turn may have taken queued input in the
+            # meantime; rewrite so the marker lists exactly what is still waiting.
+            _path, entries = self.write_maintenance_marker(source=source)
         self._maintenance_terminate()
         return len(entries)
 
@@ -2994,6 +3021,14 @@ class TelegramBot:
             await asyncio.sleep(interval)
 
     def start_maintenance_resume(self, *, include_crash: bool = True) -> asyncio.Task | None:
+        try:
+            return self._start_maintenance_resume(include_crash=include_crash)
+        finally:
+            # vault-b22t.5: kept input is back (or there was none); release the
+            # startup delivery hold.
+            self._startup_resume_done = True
+
+    def _start_maintenance_resume(self, *, include_crash: bool = True) -> asyncio.Task | None:
         """Consume a fresh maintenance marker or crash snapshot and resume its routes.
 
         Both files are renamed before anything acts on them (consume-before-act).
@@ -3036,6 +3071,12 @@ class TelegramBot:
             kept: list[_maint.ResumeEntry] = []
             for entry in crash.entries:
                 if entry.crash_resume_count >= limit:
+                    if entry.queued:
+                        # vault-b22t.5: not resumed, but its input is kept and
+                        # waits for the next turn (held), like input kept at a stop.
+                        crash.kept.append(_dc_replace(
+                            entry, queued=[_dc_replace(item, held=True) for item in entry.queued], latched=False,
+                        ))
                     logger.warning(
                         "[crash_resume] not resuming route chat=%s thread=%s session=%s: "
                         "crash-resumed %d times in a row (limit %d)",
@@ -7279,9 +7320,25 @@ class TelegramBot:
         maintenance snapshots.
         """
         self._superseded_resume_entries.pop(state.route, None)
-        if self._pending_resume_entries.pop(state.route, None) is not None:
+        cancelled = self._pending_resume_entries.pop(state.route, None)
+        if cancelled is not None:
             # obs-113: a stop also cancels a restart resume still waiting its turn.
             logger.warning("[maintenance_restart] pending resume cancelled by a stop route=%s", state.route)
+            if cancelled.queued:
+                # vault-b22t.5: the stop ends the resume, not its saved input,
+                # which is kept like any input queued at a stop.
+                saved = [
+                    QueuedMessage(
+                        text=item.text,
+                        telegram_message_id=item.telegram_message_id,
+                        reply_to_message_id=item.reply_to_message_id,
+                        direct_human=item.direct_human,
+                        inbox_key=tuple(item.inbox_key) if item.inbox_key else None,
+                    )
+                    for item in cancelled.queued
+                ]
+                state.pending_messages = saved + list(state.pending_messages)
+                self._hold_kept_notices(state, saved)
         if not (state.busy or state.hook_state.execution_active):
             return
         stamp = time.time() if stamp is None else stamp
@@ -12459,6 +12516,13 @@ class TelegramBot:
             # vault-b22t.5: the restart marker already carries this input; a
             # delivery started now would hand it over again after the restart.
             return
+        if not self._startup_resume_done and self._startup_hold_until:
+            if time.monotonic() < self._startup_hold_until:
+                return
+            self._startup_resume_done = True
+            logger.warning(
+                "[maintenance_restart] startup delivery hold expired before the resume step; delivering anyway"
+            )
         if self._inbox_wake_poll_task is None or self._inbox_wake_poll_task.done():
             # Inbox discovery may await a worker's Telegram wake marker. It must
             # not prevent completed-child queues on other routes being serviced.

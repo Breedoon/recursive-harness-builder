@@ -355,16 +355,25 @@ Tests: `tests/test_freeze_guard.py` runs the real vault tool against isolated st
    message again. No turn is started for it; it waits exactly as it would have
    without the restart (a person's message is delivered by the ordinary
    background delivery, held and latched input goes with the next input).
-   Delivered input leaves the route, so a later restart cannot carry it twice;
-   while a maintenance restart is pending no idle delivery starts. The crash
-   snapshot is rewritten at once when queued input is handed to the model
-   (`queue_delivered`) and when a turn ends with input kept
-   (`snapshot refreshed reason=…`), and its writer logs `kept_routes=N` on its
-   first write. Limits: input that reaches an idle, stopped route without a
-   turn end (a callback to a latched agent) is in the crash snapshot only at
-   the next 15 s write; a plain restart or a crash snapshot older than the
-   resume window still drops it, like the resume itself; an older daemon
-   (rollback) ignores `kept`.
+   Delivered input leaves the route, so a later restart cannot carry it twice.
+   Guards against a second copy: while a maintenance restart is pending no idle
+   delivery starts, and the marker is written again right before the exit, so
+   input a running turn took in the last second is not listed; after startup
+   the idle delivery and inbox poller wait until the resume step has put the
+   kept input back (fails open after 120 s, logged); the crash snapshot is
+   rewritten within 1 s (coalesced; `snapshot refreshed reason=… took_ms=…`)
+   when queued input is handed to the model (`queue_delivered`) or a turn ends
+   with input kept, and its writer logs `kept_routes=N` on its first write.
+   A route the crash-loop guard (step 9) does not resume keeps its queued
+   input, held for its next turn; a `/stop` on a route still waiting for its
+   resume keeps that resume's saved messages the same way. Limits: input that
+   reaches an idle, stopped route without a turn end (a callback to a latched
+   agent) is in the crash snapshot only at the next 15 s write, and a crash
+   within about a second of a delivery can still hand it over once more; a
+   snapshot taken while a `reset_session` run or an idle teammate wake is still
+   starting its turn can miss the input it carries; a plain restart or a
+   marker older than the resume window drops kept input, like the resume
+   itself; an older daemon (rollback) ignores `kept`.
 9. **Crash-loop guard:** a turn already crash-resumed
    `OBS_CRASH_RESUME_MAX_CONSECUTIVE` times in a row (default 2) is not resumed
    again, and the log says so. The count resets when the resumed turn ends.
