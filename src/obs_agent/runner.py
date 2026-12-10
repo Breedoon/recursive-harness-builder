@@ -37,7 +37,7 @@ from claude_agent_sdk import (
 from obs_agent.events import StatusEvent, summarize_tool_use
 from obs_agent.hooks import DEFAULT_COMPACTION_HANDOFF_PROMPT, HookState
 from obs_agent.metrics import log_result
-from obs_agent.queueing import QueuedMessage, coerce_queued_message, queued_texts
+from obs_agent.queueing import QueuedMessage, coerce_queued_message, first_routing_group, queued_texts
 from obs_agent.session import SessionManager
 
 if TYPE_CHECKING:
@@ -421,7 +421,10 @@ class ConversationRunner:
             if message_role == "assistant" and isinstance(raw_uuid, str) and raw_uuid:
                 self._last_assistant_uuid = raw_uuid
             if (_is_result_message(message) and getattr(message, "subtype", None) == "success"
-                    and not getattr(message, "is_error", False) and self._session_mgr.session_id):
+                    and not getattr(message, "is_error", False) and self._session_mgr.session_id
+                    # A soft queue boundary ends the CLI turn after a tool result,
+                    # not an answer: the last assistant row is a tool call.
+                    and not self._hook_state.soft_queue_boundary):
                 from obs_agent.jsonl_replay import record_terminal_completion
                 record_terminal_completion(session_id=self._session_mgr.session_id,
                                            cwd=self._config.vault_path,
@@ -529,7 +532,7 @@ class ConversationRunner:
                 except Exception:
                     logger.error("Fresh session also failed", exc_info=True)
                     raise exc from None
-            await self._client.query(f"(System: {retry_prompt})")
+            await self._submit(f"(System: {retry_prompt})")
             self._sync_session_id_from_client()
             async for event in self._stream_response():
                 yield event
@@ -539,7 +542,7 @@ class ConversationRunner:
         if not self._queue_delivery_enabled():
             return False
         try:
-            await self._client.query(prompt)
+            await self._submit(prompt)
             self._sync_session_id_from_client()
         except Exception as exc:
             if not _is_recoverable(exc):
@@ -560,7 +563,7 @@ class ConversationRunner:
                     raise exc from None
             if not self._queue_delivery_enabled():
                 return False
-            await self._client.query(prompt)
+            await self._submit(prompt)
             self._sync_session_id_from_client()
         return True
 
@@ -580,7 +583,7 @@ class ConversationRunner:
             retry_query = original_prompt
         self._client = await self._session_mgr.get_client()
         self._sync_session_id_from_client()
-        await self._client.query(retry_query)
+        await self._submit(retry_query)
         self._sync_session_id_from_client()
         return "forked" if recovered is not None else "reconnected"
 
@@ -672,12 +675,12 @@ class ConversationRunner:
                 return
             prompt = f"(System: {_LOCAL_RESUME_PROMPT.format(error=(last_error or '')[:300])})"
             try:
-                await self._client.query(prompt)
+                await self._submit(prompt)
             except Exception as exc:
                 if not _is_recoverable(exc):
                     raise
                 self._client = await self._session_mgr.reconnect()
-                await self._client.query(prompt)
+                await self._submit(prompt)
             self._sync_session_id_from_client()
 
     async def _stream_with_silent_recovery_once(
@@ -708,6 +711,12 @@ class ConversationRunner:
 
             if self._hook_state.stop_requested_at is not None:
                 return  # stopped turn: no silent-response recovery either
+
+            result = self._last_result_message
+            if (self._hook_state.soft_queue_boundary and getattr(result, "subtype", None) == "success"
+                    and not getattr(result, "is_error", False)):
+                return  # ended at a tool boundary for queued input; the runner continues
+            self._hook_state.soft_queue_boundary = False
 
             silent_completion = self._last_result_message is not None or not saw_status_event
             if saw_visible_text or not silent_completion:
@@ -768,7 +777,7 @@ class ConversationRunner:
         self._client = await self._session_mgr.reconnect()
         self._sync_session_id_from_client()
         handoff_query = f"(System: {prompt})"
-        await self._client.query(handoff_query)
+        await self._submit(handoff_query)
         self._sync_session_id_from_client()
         async for event in self._stream_with_silent_recovery(
             original_prompt=handoff_query,
@@ -800,12 +809,14 @@ class ConversationRunner:
         self._session_mgr.touch()
         yield DoneEvent()
 
+    async def _submit(self, prompt: str) -> None:
+        """Send one ordinary query; a new query starts a new tool wave."""
+        self._hook_state.soft_queue_boundary = False
+        self._hook_state.outstanding_tool_ids.clear()
+        await self._client.query(prompt)
+
     def _queue_delivery_enabled(self) -> bool:
-        return not (
-            self._hook_state.pause_queue_delivery
-            or self._hook_state.interrupt_requested
-            or self._hook_state.interrupt_flag
-        )
+        return self._hook_state.queue_delivery_enabled()
 
     async def _run_turn(self, user_message: str) -> AsyncIterator[RunnerEvent]:
         # 1. Keep ownership until the canonical initial query is accepted.
@@ -850,7 +861,7 @@ class ConversationRunner:
         actual_message = self._session_mgr.prepare_user_message(actual_message)
 
         try:
-            await self._client.query(actual_message)
+            await self._submit(actual_message)
             self._sync_session_id_from_client()
         except Exception as exc:
             if not _is_recoverable(exc):
@@ -861,7 +872,7 @@ class ConversationRunner:
             self._sync_session_id_from_client()
             if had_pending and not self._queue_delivery_enabled():
                 return
-            await self._client.query(actual_message)
+            await self._submit(actual_message)
             self._sync_session_id_from_client()
 
         if had_pending:
@@ -885,35 +896,59 @@ class ConversationRunner:
             log_result(self._last_message, label="conversation")
             self._refresh_last_result_data()
 
-        # 4. Continuation loop: process queued messages inline
+        # 4. Continuation loop: queued input, including input that ended the
+        # CLI turn at a tool boundary (soft_queue_boundary, vault-b22t). Soft
+        # continuations do not count toward max_queue_continuations: each one
+        # needs real queued input and resumes the agent's own work.
         continuation_count = 0
-        while (
-            continuation_count < self._config.max_queue_continuations
-            and self._queue_delivery_enabled()
-            and not self._pending_messages
-        ):
-            remaining = _drain_queue(self._hook_state.message_queue)
-            if not remaining:
+        state = self._hook_state
+        while self._queue_delivery_enabled() and not self._pending_messages:
+            soft = state.soft_queue_boundary
+            if not soft and continuation_count >= self._config.max_queue_continuations:
                 break
-            self._pending_messages.extend(remaining)
-            if remaining[-1].reply_to_message_id is not None:
+            batch = _drain_queue(state.message_queue)
+            if not batch:
+                if soft:
+                    # Ended for input that is no longer queued (taken by a stop
+                    # or reset); nothing to continue with.
+                    state.soft_queue_boundary = False
                 break
-            continuation_count += 1
+            if soft:
+                # Hand over the plain messages at the head; a reply to a
+                # specific message waits for the turn's end (hooks.soft_input_waiting).
+                group, remainder = first_routing_group(batch)
+                if group[0].reply_to_message_id is not None:
+                    self._pending_messages.extend(batch)
+                    break
+            else:
+                group, remainder = batch, []
+                if batch[-1].reply_to_message_id is not None:
+                    self._pending_messages.extend(batch)
+                    break
+            self._pending_messages.extend(group)
+            for item in remainder:
+                state.message_queue.put_nowait(item)
+            if not soft:
+                continuation_count += 1
 
             continuation_prompt = (
-                "\n".join(f"[Queued message from user]: {m.text}" for m in remaining)
-                + "\n\n(User sent these while you were responding. Address them briefly.)"
+                "\n".join(f"[Queued message from user]: {m.text}" for m in group)
+                + (
+                    "\n\n(User sent these while you were working. Address them, then continue your task.)"
+                    if soft else
+                    "\n\n(User sent these while you were responding. Address them briefly.)"
+                )
             )
 
-            self._session_mgr.set_turn_foreground(all(message.direct_human for message in remaining))
+            self._session_mgr.set_turn_foreground(all(message.direct_human for message in group))
             if not await self._query_or_reconnect(continuation_prompt):
                 break
-            del self._pending_messages[:len(remaining)]
+            del self._pending_messages[:len(group)]
             yield StatusEvent(
                 type="queue_delivered",
                 summary="queued message delivered",
-                count=len(remaining),
-                messages=queued_texts(remaining),
+                count=len(group),
+                messages=queued_texts(group),
             )
 
             async for event in self._stream_with_silent_recovery(
@@ -926,27 +961,39 @@ class ConversationRunner:
 
         # 5. Background fork wait loop
         while (
-            self._hook_state.background_tasks
+            (self._hook_state.background_tasks or self._hook_state.soft_queue_boundary)
             and self._queue_delivery_enabled()
             and not self._pending_messages
         ):
             tasks = set(self._hook_state.background_tasks)
-            if not tasks:
+            soft = self._hook_state.soft_queue_boundary
+            if not tasks and not soft:
                 break
-            try:
-                done, _ = await asyncio.wait(
-                    tasks,
-                    timeout=self._config.bg_fork_timeout,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-            except ValueError:
-                break
-            if not done:
-                break
+            if not soft:
+                # vault-b22t: queued input also ends the wait, not only a finished fork.
+                if self._hook_state.message_queue.empty():
+                    self._hook_state.inbound_queued.clear()
+                else:
+                    self._hook_state.inbound_queued.set()
+                incoming = asyncio.create_task(self._hook_state.inbound_queued.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        tasks | {incoming},
+                        timeout=self._config.bg_fork_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                except ValueError:
+                    break
+                finally:
+                    incoming.cancel()
+                if not done:
+                    break
 
-            await asyncio.sleep(0.1)
-            if not self._queue_delivery_enabled():
-                break
+                await asyncio.sleep(0.1)
+                if not self._queue_delivery_enabled():
+                    break
+            # A continuation below that ends at another tool boundary loops back here.
+            self._hook_state.soft_queue_boundary = False
 
             bg_remaining = _drain_queue(self._hook_state.message_queue)
             if not bg_remaining:
@@ -957,10 +1004,15 @@ class ConversationRunner:
 
             bg_prompt = (
                 "\n".join(f"[Queued message from user]: {m.text}" for m in bg_remaining)
-                + "\n\n(Background fork results arrived. Process and summarize them.)"
+                + (
+                    "\n\n(User sent these while you were working. Address them, then continue your task.)"
+                    if soft else
+                    "\n\n(Background fork results arrived. Process and summarize them.)"
+                )
             )
 
-            self._session_mgr.set_turn_foreground(False)
+            self._session_mgr.set_turn_foreground(
+                soft and all(message.direct_human for message in bg_remaining))
             if not await self._query_or_reconnect(bg_prompt):
                 break
             del self._pending_messages[:len(bg_remaining)]

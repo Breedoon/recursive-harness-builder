@@ -355,6 +355,19 @@ class HookState:
     # are new input, so they survive the stop's leftover-batch discard and are
     # handed back to the route when the turn ends (obs-2).
     post_stop_messages: list = field(default_factory=list)
+    # vault-b22t: queued input reaches a busy agent at its next tool boundary.
+    # When soft_queue_delivery is on, the PostToolUse hook that closes a tool
+    # wave ends the CLI turn (continue: false) while plain queued input waits;
+    # the runner then submits that input as an ordinary query, so it is in the
+    # JSONL like any user message (never hook additionalContext; see
+    # docs/inflight-message-delivery.md). soft_queue_boundary marks a turn
+    # ended that way, so the runner continues instead of finishing.
+    soft_queue_delivery: bool = False
+    soft_queue_boundary: bool = False
+    outstanding_tool_ids: set[str] = field(default_factory=set)
+    # Set whenever input is queued; blocking OBS tools (AgentTaskOutput) and the
+    # runner's background wait return early on it.
+    inbound_queued: asyncio.Event = field(default_factory=asyncio.Event)
     interrupt_notice_pending: bool = False
     pause_queue_delivery: bool = False
     session_id: str | None = None
@@ -391,6 +404,30 @@ class HookState:
     compaction_handoff_prompt: str | None = None
     compaction_intercept_info: dict[str, Any] | None = None
 
+    def queue_delivery_enabled(self) -> bool:
+        return not (self.pause_queue_delivery or self.interrupt_requested or self.interrupt_flag
+                    or self.stop_requested_at is not None)
+
+    def enqueue(self, message: QueuedMessage | str) -> None:
+        self.message_queue.put_nowait(message)
+        self.inbound_queued.set()
+
+    def soft_boundary_due(self) -> bool:
+        """True when queued input should end the current tool wave's turn."""
+        return not self.outstanding_tool_ids and self.soft_input_waiting()
+
+    def soft_input_waiting(self) -> bool:
+        """True when queued input is waiting for the next tool boundary."""
+        if not (self.soft_queue_delivery and self.queue_delivery_enabled()):
+            return False
+        queued = list(getattr(self.message_queue, "_queue", ()))
+        if not queued:
+            return False
+        # A reply to a specific message is routed by the adapter at the turn's
+        # end (it may fork that message), so it does not cut the turn short.
+        first = queued[0]
+        return getattr(first, "reply_to_message_id", None) is None
+
     def reset(self) -> None:
         """Clear all queued state for a fresh session.
 
@@ -419,6 +456,9 @@ class HookState:
         self.stop_requested_at = None
         self.stop_latched_at = None
         self.post_stop_messages = []
+        self.soft_queue_boundary = False
+        self.outstanding_tool_ids.clear()
+        self.inbound_queued.clear()
         self.interrupt_notice_pending = False
         self.pause_queue_delivery = False
         self.session_id = None
@@ -1091,6 +1131,39 @@ def create_hook_matchers(
 
     pre_tool_pipeline = _pipeline([interrupt_check, immutable_check, tool_state_check], "PreToolUse")
     post_tool_pipeline = _pipeline([tool_state_check], "PostToolUse")
+
+    async def pre_tool(hook_input, tool_use_id, context):
+        if tool_use_id:
+            state.outstanding_tool_ids.add(tool_use_id)
+        try:
+            result = await pre_tool_pipeline(hook_input, tool_use_id, context)
+        except BaseException:
+            state.outstanding_tool_ids.discard(tool_use_id)
+            raise
+        if (result.get("continue_") is False
+                or (result.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny"):
+            state.outstanding_tool_ids.discard(tool_use_id)
+        return result
+
+    async def post_tool(hook_input, tool_use_id, context):
+        tracked = tool_use_id in state.outstanding_tool_ids
+        try:
+            if hook_input.get("hook_event_name") == "PostToolUse":
+                result = await post_tool_pipeline(hook_input, tool_use_id, context)
+            else:  # PostToolUseFailure: the tool ended with an error
+                if state.current_tool_use_id == tool_use_id:
+                    state.current_tool_use_id = None
+                result = {}
+        finally:
+            state.outstanding_tool_ids.discard(tool_use_id)
+        if tracked and result.get("continue_") is not False and state.soft_boundary_due():
+            state.soft_queue_boundary = True
+            _log.info("[inbound_soft_boundary] session_id=%s tool_use_id=%s queued=%d",
+                      state.session_id, tool_use_id, state.message_queue.qsize())
+            return {**result, "continue_": False, "stopReason": "queued input"}
+        return result
+
+    soft = state.soft_queue_delivery
     notification_pipeline = _pipeline([notification_check], "Notification")
     stop_pipeline = _pipeline([stop_check], "Stop")
     pre_compact_callback = _make_pre_compact_callback(
@@ -1102,11 +1175,12 @@ def create_hook_matchers(
             HookMatcher(matcher=None, hooks=[pre_compact_callback]),
         ],
         "PreToolUse": [
-            HookMatcher(matcher=None, hooks=[pre_tool_pipeline]),
+            HookMatcher(matcher=None, hooks=[pre_tool if soft else pre_tool_pipeline]),
         ],
         "PostToolUse": [
-            HookMatcher(matcher=None, hooks=[post_tool_pipeline]),
+            HookMatcher(matcher=None, hooks=[post_tool if soft else post_tool_pipeline]),
         ],
+        **({"PostToolUseFailure": [HookMatcher(matcher=None, hooks=[post_tool])]} if soft else {}),
         "Notification": [
             HookMatcher(matcher=None, hooks=[notification_pipeline]),
         ],

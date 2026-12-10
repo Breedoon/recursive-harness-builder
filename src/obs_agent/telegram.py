@@ -345,6 +345,10 @@ class TelegramSessionState:
     hook_state: HookState
     session_manager: SessionManager
     pending_messages: list[QueuedMessage] = field(default_factory=list)
+    # vault-b22t: after a stop, queued input is kept. A person's queued
+    # message starts the next turn; teammate and system notices wait for the
+    # next turn instead of starting one on their own.
+    hold_queued_notices: bool = False
     busy: bool = False
     last_bot: object | None = None
     topic_title: str | None = None
@@ -2401,7 +2405,13 @@ class TelegramBot:
                     telegram_message_id=item.telegram_message_id,
                     reply_to_message_id=item.reply_to_message_id,
                 )
-                for item in (coerce_queued_message(raw) for raw in state.pending_messages)
+                # vault-b22t: input still queued for a busy turn, or kept after
+                # its stop, is carried too, not only the route's pending list.
+                for item in (coerce_queued_message(raw) for raw in [
+                    *state.pending_messages,
+                    *list(getattr(state.hook_state.message_queue, "_queue", ())),
+                    *state.hook_state.post_stop_messages,
+                ])
                 if (item.text or "").strip()
             ]
             entries.append(
@@ -2821,7 +2831,7 @@ class TelegramBot:
                 )
         # callback_owed stays set: if the child is woken through its record, its
         # finished result still goes to this parent once (vault-u3b.35).
-        parent_state.hook_state.message_queue.put_nowait(self._build_fork_task_callback_payload(record))
+        parent_state.hook_state.enqueue(self._build_fork_task_callback_payload(record))
         self._persist_task_handle_record(record)
 
     async def _run_maintenance_resume(self, marker: _maint.ResumeMarker, *, kind: str = "maintenance") -> None:
@@ -3879,7 +3889,8 @@ class TelegramBot:
         *,
         topic_title: str | None = None,
     ) -> TelegramSessionState:
-        hook_state = HookState()
+        # vault-b22t: queued input reaches the agent at its next tool boundary.
+        hook_state = HookState(soft_queue_delivery=True)
         state = TelegramSessionState(
             route=route,
             hook_state=hook_state,
@@ -6900,8 +6911,8 @@ class TelegramBot:
         """Stop a task's route durably (obs-2): AgentTaskStop and task-scoped stops.
 
         Unlike a plain turn stop, the latch outlives the running turn. Queued
-        work that was waiting when the stop landed is discarded (the /stop
-        policy), later queued items are not auto-delivered, the route is left
+        work is kept (vault-b22t) but not auto-delivered while latched; it
+        goes with the next explicit input. The route is left
         out of restart snapshots and the running turn, if any, gets the stop
         mark and kill escalation. Explicit new input clears the latch
         (``_clear_stop_latch``): agents stay idle, not dead.
@@ -6914,15 +6925,20 @@ class TelegramBot:
         if active:
             # Discard the runner's leftover batch at turn end, like /stop.
             hook_state.interrupt_requested = True
-        discarded = len(_drain_queue(hook_state.message_queue)) + len(state.pending_messages)
-        state.pending_messages = []
+        if not active:
+            # An idle route's queue goes first in its next turn. A running
+            # turn's runner takes the queue back itself when the turn ends.
+            state.pending_messages.extend(_drain_queue(hook_state.message_queue))
+        kept = hook_state.message_queue.qsize() + len(state.pending_messages)
+        if kept:
+            state.hold_queued_notices = True
         state.inbox_wake_pending = False  # a wake queued before the stop
         self._mark_stop_requested(state, stamp=stamp)
         logger.info(
-            "[task_stop] latched route=%s active=%s discarded_queued=%d",
+            "[task_stop] latched route=%s active=%s kept_queued=%d",
             state.route,
             active,
-            discarded,
+            kept,
         )
 
     @staticmethod
@@ -8078,7 +8094,7 @@ class TelegramBot:
             "stuck on a tool or hook. It still holds its route. Check it with AgentTaskOutput, "
             "message it, or stop it with AgentTaskStop and relaunch."
         )
-        parent_state.hook_state.message_queue.put_nowait(
+        parent_state.hook_state.enqueue(
             "\n".join(
                 [
                     "<task-notification>",
@@ -8576,7 +8592,7 @@ class TelegramBot:
         if interrupt_discarded_count is not None:
             if interrupt_discarded_count > 0:
                 lines.append(
-                    f"interrupted; {interrupt_discarded_count} queued messages discarded"
+                    f"interrupted; {interrupt_discarded_count} queued messages kept for the next turn"
                 )
             else:
                 lines.append("interrupted")
@@ -11094,15 +11110,15 @@ class TelegramBot:
             nonlocal interrupt_discarded_count
             remaining = runner.remaining_pending
             if state.hook_state.interrupt_requested:
+                # vault-b22t: a stop ends the turn, never the queued input.
                 interrupt_discarded_count = len(remaining)
                 if remaining:
+                    state.hold_queued_notices = True
                     logger.info(
-                        "[run_and_send] Dropping %d pending queued message(s) after /stop route=%s",
+                        "[run_and_send] Keeping %d queued message(s) after /stop route=%s",
                         len(remaining),
                         state.route,
                     )
-                state.pending_messages = []
-                return
             state.pending_messages = remaining
 
         turn_items: list[TextEvent | StatusEvent] = []
@@ -11135,6 +11151,7 @@ class TelegramBot:
         state.last_bot = bot
         state.hook_state.interrupt_flag = False
         state.hook_state.interrupt_requested = False
+        state.hold_queued_notices = False  # this turn takes the kept queue
         # A latched task stop (obs-2) survives turn starts: a turn that starts
         # without explicit new input stays marked stopped and cannot reconnect.
         state.hook_state.stop_requested_at = state.hook_state.stop_latched_at
@@ -11784,7 +11801,7 @@ class TelegramBot:
                           and getattr(update.effective_user, "is_bot", None) is False),
         )
         if lock.locked() or state.busy:
-            state.hook_state.message_queue.put_nowait(incoming)
+            state.hook_state.enqueue(incoming)
             if incoming.direct_human:
                 # A turn of this route still waiting on the live-CLI cap starts now.
                 state.session_manager.turn_direct_human = True
@@ -11932,6 +11949,8 @@ class TelegramBot:
                 continue
             if self._get_route_lock(state.route).locked():
                 continue
+            if state.hold_queued_notices and not self._has_queued_human(state):
+                continue
             backoff = self._auto_delivery_backoff.get(state.route)
             if backoff is not None and time.monotonic() < backoff[1]:
                 continue
@@ -11941,6 +11960,11 @@ class TelegramBot:
             task.add_done_callback(
                 lambda done, route=state.route: self._on_background_delivery_done(route, done)
             )
+
+    @staticmethod
+    def _has_queued_human(state: TelegramSessionState) -> bool:
+        queued = list(getattr(state.hook_state.message_queue, "_queue", ()))
+        return any(getattr(item, "is_human", False) for item in [*state.pending_messages, *queued])
 
     def _on_background_delivery_done(self, route: TelegramRoute, task: asyncio.Task) -> None:
         if self._background_delivery_tasks.get(route) is task:
@@ -11963,6 +11987,11 @@ class TelegramBot:
                 return
             queued = _drain_queue(state.hook_state.message_queue)
             if not queued and not state.pending_messages:
+                return
+            if state.hold_queued_notices and not any(
+                item.is_human for item in [*state.pending_messages, *queued]
+            ):
+                state.pending_messages.extend(queued)
                 return
             logger.info(
                 "Auto-delivering queued updates route=%s queued=%d pending=%d",
@@ -13054,7 +13083,7 @@ class TelegramBot:
             # this later notice out of that discard.
             state.hook_state.post_stop_messages.append(notice)
             return
-        state.hook_state.message_queue.put_nowait(notice)
+        state.hook_state.enqueue(notice)
 
     @staticmethod
     def _team_inbox_path(team_name: str, agent_name: str) -> Path:
@@ -14632,7 +14661,7 @@ class TelegramBot:
             except Exception:
                 logger.exception("Failed to send parent completion marker for ForkTask task_id=%s", task_id)
             finally:
-                parent_state.hook_state.message_queue.put_nowait(
+                parent_state.hook_state.enqueue(
                     self._build_fork_task_callback_payload(record)
                 )
 
@@ -14748,16 +14777,51 @@ class TelegramBot:
                 # ops-1028.3: the launching parent blocked here may admit its child over
                 # the CLI cap; any other caller waits like everyone else.
                 parent_waiting = route == record.parent_route and route != record.child_route
+                wait_started = time.monotonic()
                 if parent_waiting:
                     self._cli_parent_waits[task_id] = self._cli_parent_waits.get(task_id, 0) + 1
+                # vault-b22t: input queued for the caller ends the wait early, so
+                # the caller's next tool boundary can hand it over.
+                caller = self._get_state(route, create=False)
+                caller_hooks = caller.hook_state if caller is not None else None
+                incoming: asyncio.Task | None = None
+                if caller_hooks is not None and caller_hooks.soft_queue_delivery:
+                    if caller_hooks.message_queue.empty():
+                        caller_hooks.inbound_queued.clear()
+                    else:
+                        caller_hooks.inbound_queued.set()
+                    incoming = asyncio.create_task(caller_hooks.inbound_queued.wait())
+                    logger.info("[agent_task_output_wait] waiting route=%s task_id=%s", route, task_id)
                 try:
-                    await asyncio.wait_for(asyncio.shield(task), timeout / 1000.0)
-                except asyncio.TimeoutError:
-                    return {
-                        "content": [{"type": "text", "text": "<retrieval_status>timeout</retrieval_status>"}],
-                        "tool_use_result": {"retrieval_status": "timeout", "task": None},
-                    }
+                    done, _ = await asyncio.wait(
+                        {task, incoming} if incoming is not None else {task},
+                        timeout=timeout / 1000.0,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if task not in done:
+                        if incoming is not None and incoming in done and caller_hooks.soft_input_waiting():
+                            logger.info("[agent_task_output_wait] input queued route=%s task_id=%s", route, task_id)
+                            return {
+                                "content": [{"type": "text", "text": (
+                                    "<retrieval_status>not_ready</retrieval_status>\n"
+                                    "Returned early: new input is queued for you; it follows this result."
+                                )}],
+                                "tool_use_result": {"retrieval_status": "not_ready", "task": None},
+                            }
+                        if incoming is not None and incoming in done:
+                            # Queued input that waits for the turn's end (a reply);
+                            # keep waiting for the rest of the timeout as before.
+                            remaining_s = max(timeout / 1000.0 - (time.monotonic() - wait_started), 0.0)
+                            done, _ = await asyncio.wait({task}, timeout=remaining_s)
+                        if task not in done:
+                            return {
+                                "content": [{"type": "text", "text": "<retrieval_status>timeout</retrieval_status>"}],
+                                "tool_use_result": {"retrieval_status": "timeout", "task": None},
+                            }
+                    task.result()  # a failed or cancelled child raises here, as before
                 finally:
+                    if incoming is not None:
+                        incoming.cancel()
                     if parent_waiting:
                         remaining = self._cli_parent_waits.get(task_id, 1) - 1
                         if remaining > 0:

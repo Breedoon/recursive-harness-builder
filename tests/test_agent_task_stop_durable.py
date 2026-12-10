@@ -126,7 +126,8 @@ async def test_repeat_stop_of_idle_terminal_record_stays_idempotent(config, monk
 
 
 @pytest.mark.asyncio
-async def test_stop_discards_queued_work_and_pending_wakes(config, monkeypatch):
+async def test_stop_keeps_queued_work_and_drops_pending_wakes(config, monkeypatch):
+    """vault-b22t: a stop ends the turn, never the queued input (it waits for the next turn)."""
     monkeypatch.setenv("OBS_STOP_KILL_GRACE_SECONDS", "0")
     bot = _bot(config)
     state, _client = _child(bot, 64, busy=True)
@@ -138,8 +139,10 @@ async def test_stop_discards_queued_work_and_pending_wakes(config, monkeypatch):
     _register(bot, monkeypatch, rec, running=True)
     payload = await _stop(bot, rec)
     assert payload["status"] == "stopping"
-    assert state.hook_state.message_queue.empty()
-    assert state.pending_messages == []
+    # The running turn's runner takes its queue back when the turn ends.
+    assert [m.text for m in state.hook_state.message_queue._queue] == ["queued before stop"]
+    assert [m.text for m in state.pending_messages] == ["pending before stop"]
+    assert state.hold_queued_notices is True
     assert state.inbox_wake_pending is False
     assert rec.wake_requested is False
 
@@ -308,8 +311,8 @@ async def test_latched_stop_escalates_to_kill_when_turn_ignores_interrupt(config
 
 
 @pytest.mark.asyncio
-async def test_teammate_message_during_stopped_turn_survives_the_discard(config, monkeypatch):
-    """A notice that lands while the stopped turn winds down is new input, not leftover."""
+async def test_teammate_message_during_stopped_turn_follows_the_kept_queue(config, monkeypatch):
+    """A notice that lands while the stopped turn winds down comes after the kept leftover (vault-b22t)."""
     monkeypatch.setenv("OBS_STOP_KILL_GRACE_SECONDS", "0")
     bot = _bot(config)
     state, _client = _child(bot, 72, busy=False)
@@ -338,7 +341,8 @@ async def test_teammate_message_during_stopped_turn_survives_the_discard(config,
         await bot._run_and_send(state=state, user_text="turn", bot=fake_bot)
 
     texts = [m.text for m in state.pending_messages]
-    assert len(texts) == 1 and "after stop" in texts[0]
+    assert len(texts) == 2 and texts[0] == "leftover" and "after stop" in texts[1]
+    assert state.hold_queued_notices is True
     assert state.hook_state.stop_latched_at is None
     assert state.hook_state.post_stop_messages == []
 

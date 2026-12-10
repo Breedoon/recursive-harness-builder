@@ -14,6 +14,11 @@ class QueuedMessage:
     reply_to_message_id: int | None = None
     direct_human: bool = False
 
+    @property
+    def is_human(self) -> bool:
+        """A Telegram message from a person, as opposed to a teammate or system notice."""
+        return self.telegram_message_id is not None
+
 
 def coerce_queued_message(item: QueuedMessage | str) -> QueuedMessage:
     """Normalize legacy string queue items into ``QueuedMessage`` objects."""
@@ -21,6 +26,17 @@ def coerce_queued_message(item: QueuedMessage | str) -> QueuedMessage:
     if isinstance(item, QueuedMessage):
         return item
     return QueuedMessage(text=str(item))
+
+
+def first_routing_group(items: list[QueuedMessage]) -> tuple[list[QueuedMessage], list[QueuedMessage]]:
+    """Take one contiguous batch without coalescing different reply targets."""
+    if not items:
+        return [], []
+    target = items[0].reply_to_message_id
+    for index, item in enumerate(items[1:], 1):
+        if item.reply_to_message_id != target:
+            return items[:index], items[index:]
+    return items, []
 
 
 def queued_texts(items: list[QueuedMessage | str]) -> list[str]:
