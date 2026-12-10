@@ -5438,7 +5438,18 @@ class TelegramBot:
                 # unreadable file fails this fire without discarding the session.
                 composed_schedule_prompt = self._compose_schedule_prompt(record)
                 if record.reset_session:
+                    # vault-b22t / obs-16: a reset ends the session, never the
+                    # input queued for it; it becomes the fresh session's first
+                    # input. Its reply targets belong to the old session.
+                    carried = [
+                        _dc_replace(item, reply_to_message_id=None)
+                        for item in [*state.pending_messages, *_drain_queue(state.hook_state.message_queue)]
+                    ]
                     await self._reset_route_state(state)
+                    state.pending_messages = carried
+                    if carried:
+                        logger.info("[route_reset] carried %d queued item(s) into the fresh session route=%s",
+                                    len(carried), state.route)
                     state.last_bot = bot
                 try:
                     await self._send_system_message(

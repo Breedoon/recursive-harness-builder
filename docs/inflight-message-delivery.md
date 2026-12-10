@@ -58,7 +58,9 @@ removed from the queue. A successful hook receipt did not prove message delivery
   the next turn; teammate/system notices kept at the stop wait for the next turn
   instead of starting one (`TelegramSessionState.held_notice_ids`), while
   anything arriving after the stop wakes the agent as before. A latched task
-  stop still delivers nothing until explicit new input. Ordinary
+  stop still delivers nothing until explicit new input. A `reset_session`
+  schedule fire carries queued input into the fresh session as its first input
+  (obs-16), with reply targets dropped. Ordinary
   failure/shutdown cancellation retains unaccepted work.
   When the latest queued message targets a reply, the batch and its metadata stay
   pending for the adapter's existing latest-message routing policy.

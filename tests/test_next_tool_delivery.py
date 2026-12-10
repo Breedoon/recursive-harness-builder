@@ -8,7 +8,7 @@ input as an ordinary query and carries on, and a stop keeps queued input.
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from claude_agent_sdk import TextBlock
@@ -361,3 +361,26 @@ class TestTelegramAdapter:
         assert state.route in bot._background_delivery_tasks
         await bot._background_delivery_tasks[state.route]
         run.assert_awaited_once()
+
+
+class TestResetSessionKeepsQueuedInput:
+    async def test_reset_schedule_carries_queued_input_into_the_fresh_session(self, config):
+        """obs-16: a reset_session fire must not discard a queued message."""
+        from tests.test_schedule_prompt_file import _bot as _sbot, _fire, _record
+
+        bot, route = _sbot(config, 9301)
+        state = bot._get_state(route)
+        state.pending_messages = [QueuedMessage("pending one", 31)]
+        state.hook_state.enqueue(QueuedMessage("queued reply", 32, 7))
+        record = _record(route, prompt="wake", reset_session=True)
+        bot._register_topic_schedule(record)
+        async def fake_reset(target):  # what _reset_route_state does to the queues
+            target.pending_messages.clear()
+            target.hook_state.reset()
+
+        with patch.object(bot, "_reset_route_state", new=AsyncMock(side_effect=fake_reset)) as reset_mock:
+            ran, run_mock, _ = await _fire(bot, record)
+        reset_mock.assert_awaited_once()
+        run_mock.assert_awaited_once()
+        assert [m.text for m in state.pending_messages] == ["pending one", "queued reply"]
+        assert all(m.reply_to_message_id is None for m in state.pending_messages)
