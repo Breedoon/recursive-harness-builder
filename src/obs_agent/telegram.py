@@ -486,6 +486,9 @@ class _ForkTaskRecord:
     wake_source_sender: str | None = None
     wake_source_summary: str | None = None
     wake_source_content: str | None = None
+    # Route of the lineage parent whose inbox message is waiting to wake this
+    # worker; that run's completion goes back to it. In memory only.
+    wake_source_route: TelegramRoute | None = None
     emit_parent_callback: bool = True
     notify_parent_on_completion: bool = True
     # Restored after a maintenance restart or crash while mid-turn and not yet
@@ -13738,6 +13741,7 @@ class TelegramBot:
         sender: str | None,
         summary: str | None,
         content: str | None,
+        reply_route: TelegramRoute | None = None,
     ) -> None:
         team_name = (record.team_name or "").strip()
         agent_name = (record.agent_name or "").strip()
@@ -13794,9 +13798,32 @@ class TelegramBot:
         # is delivered at most once.
         owed_callback = record.callback_owed and self._owed_callback_deliverable(record)
         record.callback_owed = False
+        reply_state = (
+            self._get_state(reply_route, create=False)
+            if reply_route is not None and reply_route != record.child_route
+            else None
+        )
+        if reply_state is not None and reply_state.hook_state.stop_requested_at is not None:
+            reply_state = None
         if owed_callback:
             logger.warning(
                 "[restore] delivering owed parent callback on wake task_id=%s parent=%s",
+                record.task_id,
+                record.parent_route,
+            )
+        elif reply_state is not None:
+            # A lineage parent that messaged this idle worker (a re-check, a
+            # second round) ends its turn to wait, so this run's completion goes
+            # back to it as a fresh launch's would. Without this the parent was
+            # never woken (2026-12-10 breakage).
+            record.parent_route = reply_state.route
+            reply_session_id = (reply_state.session_id or "").strip() or None
+            record.parent_session_id_at_launch = reply_session_id or record.parent_session_id_at_launch
+            record.parent_source_uuid = (
+                self._session_heads.get(reply_session_id or "") or record.parent_source_uuid
+            )
+            logger.info(
+                "[team_wake] completion will call back the waking parent task_id=%s parent=%s",
                 record.task_id,
                 record.parent_route,
             )
@@ -13822,7 +13849,11 @@ class TelegramBot:
         record.child_completion_message_id = None
         record.tool_use_id = None
         record.launch_tool_name = "AgentTask"
-        if not owed_callback:
+        if reply_state is not None:
+            # The wake notice is in the child's topic; the parent's marker has
+            # no message of its own to reply to, so it gets a synthetic generation.
+            record.launch_parent_message_id = self._run_generation(None)
+        elif not owed_callback:
             # An owed callback replies to the parent's original launch message.
             record.launch_parent_message_id = self._run_generation(wake_message_id)
         record.launch_child_message_id = wake_message_id
@@ -13831,7 +13862,8 @@ class TelegramBot:
         record.wake_source_sender = None
         record.wake_source_summary = None
         record.wake_source_content = None
-        record.emit_parent_callback = owed_callback
+        record.wake_source_route = None
+        record.emit_parent_callback = owed_callback or reply_state is not None
         self._register_team_worker_record(record)
         await self._schedule_fork_task(
             task_id=record.task_id,
@@ -13988,6 +14020,48 @@ class TelegramBot:
         )
         return True
 
+    def _lineage_parent_wake_route(
+        self,
+        *,
+        team_name: str,
+        recipient: str,
+        sender: str | None,
+        sender_team: str | None,
+        sender_route: TelegramRoute | None,
+    ) -> TelegramRoute | None:
+        """The route of the recipient's lineage parent when that parent sent the message.
+
+        Only the parent qualifies, so a peer's or a child's message never makes
+        the recipient's completion wake them (no ping-pong). ``sender_route`` is
+        the calling route of a direct send; a label naming the parent from
+        another route does not count.
+        """
+        sender_name = (sender or "").strip()
+        if not sender_name or sender_name == recipient:
+            return None
+        if sender_team and sender_team != team_name:
+            return None
+        try:
+            meta = self._load_team_projection_metadata(team_name).get(recipient) or {}
+        except Exception:
+            logger.debug("lineage parent lookup failed team=%s agent=%s", team_name, recipient, exc_info=True)
+            return None
+        if str(meta.get("parent_agent_name") or "").strip() != sender_name:
+            return None
+        resolved: TelegramRoute | None = None
+        parent_record = self._resolve_team_worker_record(team_name=team_name, agent_name=sender_name)
+        if parent_record is not None:
+            resolved = parent_record.child_route
+        else:
+            parent_state = self._resolve_route_inbox_target(team_name=team_name, agent_name=sender_name)
+            if parent_state is not None:
+                resolved = parent_state.route
+        if sender_route is not None:
+            if resolved is not None and resolved != sender_route:
+                return None
+            return sender_route
+        return resolved
+
     async def _handle_inbox_message_notification(
         self,
         *,
@@ -14015,6 +14089,7 @@ class TelegramBot:
         # recipient's, so the recipient can reply. Display only; dedup above
         # uses the raw sender.
         sender_team = str(payload.get("sender_team") or "").strip() or None
+        raw_sender = sender
         if sender and sender_team and sender_team != team_name:
             sender = f"{sender} (team {sender_team})"
 
@@ -14126,6 +14201,13 @@ class TelegramBot:
                 record.wake_source_sender = sender
                 record.wake_source_summary = summary
                 record.wake_source_content = content
+                record.wake_source_route = self._lineage_parent_wake_route(
+                    team_name=team_name,
+                    recipient=recipient,
+                    sender=raw_sender,
+                    sender_team=sender_team,
+                    sender_route=sender_route if payload.get("_direct_send") else None,
+                )
                 self._persist_task_handle_record(record)
             _mark_direct_send_notified()
             return {"delivered": True}
@@ -14160,6 +14242,13 @@ class TelegramBot:
                 sender=sender,
                 summary=summary,
                 content=content,
+                reply_route=self._lineage_parent_wake_route(
+                    team_name=team_name,
+                    recipient=recipient,
+                    sender=raw_sender,
+                    sender_team=sender_team,
+                    sender_route=sender_route if payload.get("_direct_send") else None,
+                ),
             )
             wake_scheduled = True
             _mark_direct_send_notified()
@@ -14321,6 +14410,7 @@ class TelegramBot:
         record.wake_source_sender = None
         record.wake_source_summary = None
         record.wake_source_content = None
+        record.wake_source_route = None
         record.emit_parent_callback = True
         record.notify_parent_on_completion = self._coerce_fork_flag(args.get("notify_parent_on_completion"))
         # The resumer gets the callback of this run; nothing else is owed.
@@ -15139,6 +15229,7 @@ class TelegramBot:
                 sender=record.wake_source_sender,
                 summary=record.wake_source_summary,
                 content=record.wake_source_content,
+                reply_route=record.wake_source_route,
             )
             wake_scheduled = True
         except Exception:
@@ -15329,6 +15420,7 @@ class TelegramBot:
             record.wake_source_sender = None
             record.wake_source_summary = None
             record.wake_source_content = None
+            record.wake_source_route = None
             record.terminal_request = "stopped"
             record.status = "stopped"
             record.completed_at = time.time()
