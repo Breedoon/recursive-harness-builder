@@ -23,7 +23,7 @@ import re
 import shlex
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _dc_replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -867,6 +867,12 @@ class TelegramBot:
         self._crash_snapshot_disabled = False
         # Consecutive crash resumes per route; guards against crash loops.
         self._crash_resume_counts: dict[TelegramRoute, int] = {}
+        # obs-113: resume entries of the current maintenance/crash/shutdown
+        # resume that have not started yet. Every later marker, crash snapshot
+        # and shutdown checkpoint carries them, so a second restart while they
+        # wait does not drop them. Any turn that starts on the route ends the
+        # entry (_run_and_send), as does its own resume attempt.
+        self._pending_resume_entries: dict[TelegramRoute, _maint.ResumeEntry] = {}
         # /stop escalation (vault-u3b.65): kill a CLI that ignores the interrupt.
         self._stop_escalation_tasks: set[asyncio.Task] = set()
         self._background_delivery_tasks: dict[TelegramRoute, asyncio.Task] = {}
@@ -2303,6 +2309,8 @@ class TelegramBot:
         for task_id, run in self._fork_task_tasks.items():
             if not run.done():
                 task_ids.add(task_id)
+        # obs-113: a child still waiting to resume has not answered its parent.
+        task_ids.update(entry.task_id for entry in self._pending_resume_entries.values() if entry.task_id)
         return sorted(
             task_id
             for task_id in task_ids
@@ -2407,7 +2415,26 @@ class TelegramBot:
                     inflight_prompt=inflight_prompt or None,
                 )
             )
+        entries.extend(self._pending_resume_snapshot({(e.chat_id, e.thread_id) for e in entries}))
         return entries
+
+    def _pending_resume_snapshot(self, collected: set[tuple[int, int | None]]) -> list[_maint.ResumeEntry]:
+        """obs-113: resume entries still waiting their turn, minus stopped routes."""
+        carried: list[_maint.ResumeEntry] = []
+        for route, entry in list(self._pending_resume_entries.items()):
+            if (route.chat_id, route.thread_id) in collected:
+                continue
+            task_id = entry.task_id or self._fork_task_by_child_route.get(route)
+            record = self._fork_tasks_by_id.get(task_id) if task_id else None
+            state = self._get_state(route, create=False)
+            if (record is not None and record.terminal_request) or (
+                state is not None
+                and (state.hook_state.stop_requested_at is not None or state.hook_state.stop_latched_at is not None)
+            ):
+                self._pending_resume_entries.pop(route, None)
+                continue
+            carried.append(_dc_replace(entry, queued=list(entry.queued)))
+        return carried
 
     def write_maintenance_marker(self, *, source: str) -> tuple[Path, list[_maint.ResumeEntry]]:
         entries = self._collect_maintenance_entries()
@@ -2685,39 +2712,46 @@ class TelegramBot:
     async def _run_maintenance_resume(self, marker: _maint.ResumeMarker, *, kind: str = "maintenance") -> None:
         hosted, local = _maint.split_resume_order(marker.entries)
         stagger = _maint.hosted_stagger_from_env()
+        local_stagger = _maint.local_resume_stagger_from_env()
+        # obs-113: until each entry's resume is attempted, later markers,
+        # crash snapshots and shutdown checkpoints carry it.
+        for entry in marker.entries:
+            self._pending_resume_entries[TelegramRoute(chat_id=entry.chat_id, thread_id=entry.thread_id)] = entry
 
-        local_wait = _maint.local_resume_wait_from_env()
+        async def _resume(entry: _maint.ResumeEntry, label: str) -> asyncio.Task | None:
+            route = TelegramRoute(chat_id=entry.chat_id, thread_id=entry.thread_id)
+            try:
+                return await self._resume_maintenance_entry(entry, requested_at=marker.requested_at, kind=kind)
+            except Exception:
+                logger.warning("[maintenance_restart] %s resume failed route=%s", label, route, exc_info=True)
+                return None
+            finally:
+                self._pending_resume_entries.pop(route, None)
 
         async def _local_chain() -> None:
-            # Strictly one local route at a time behind the single inference
-            # server (vault-u3b.86): the next route starts only after the
-            # previous resumed turn ends, errors or is stopped. asyncio.wait
-            # never raises for the inner task (incl. cancellation) and never
-            # cancels it; the timeout is a logged last resort only.
-            for entry in local:
-                try:
-                    run = await self._resume_maintenance_entry(entry, requested_at=marker.requested_at, kind=kind)
-                    if run is None:
-                        continue
-                    done, _pending = await asyncio.wait({run}, timeout=local_wait if local_wait > 0 else None)
-                    if not done:
-                        logger.error(
-                            "[maintenance_restart] local resume exceeded the %.0fs safety timeout; "
-                            "starting next local route (turn not cancelled) entry=%s",
-                            local_wait,
-                            entry,
-                        )
-                except Exception:
-                    logger.warning("[maintenance_restart] local resume failed entry=%s", entry, exc_info=True)
+            # One local route at a time (obs-113): the next starts when the
+            # previous resumed turn ends or local_stagger seconds after it
+            # started, whichever is first, so the Sparks take one resume's
+            # first (restore/prefill) request at a time without one long turn
+            # holding the rest for hours. asyncio.wait never raises for the
+            # inner task (incl. cancellation) and never cancels it.
+            for index, entry in enumerate(local):
+                run = await _resume(entry, "local")
+                logger.warning(
+                    "[maintenance_restart] local resume %d/%d %s route=%s",
+                    index + 1,
+                    len(local),
+                    "started" if run is not None else "not started",
+                    TelegramRoute(chat_id=entry.chat_id, thread_id=entry.thread_id),
+                )
+                if run is not None and index + 1 < len(local) and local_stagger > 0:
+                    await asyncio.wait({run}, timeout=local_stagger)
 
         local_task = asyncio.create_task(_local_chain()) if local else None
         for index, entry in enumerate(hosted):
             if index and stagger:
                 await asyncio.sleep(stagger)
-            try:
-                await self._resume_maintenance_entry(entry, requested_at=marker.requested_at, kind=kind)
-            except Exception:
-                logger.warning("[maintenance_restart] hosted resume failed entry=%s", entry, exc_info=True)
+            await _resume(entry, "hosted")
         if local_task is not None:
             await local_task
 
@@ -10843,6 +10877,9 @@ class TelegramBot:
         error_text: str | None = None
         state.busy = True
         state.hook_state.execution_active = True
+        if self._pending_resume_entries.pop(state.route, None) is not None:
+            # obs-113: the route has a turn again, so its waiting resume is done.
+            logger.warning("[maintenance_restart] pending resume cleared: a turn started route=%s", state.route)
         state.last_bot = bot
         state.hook_state.interrupt_flag = False
         state.hook_state.interrupt_requested = False

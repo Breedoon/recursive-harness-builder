@@ -495,24 +495,24 @@ def crash_max_consecutive_from_env() -> int:
         return DEFAULT_CRASH_MAX_CONSECUTIVE
 
 
-# Local resumes are strictly serial (vault-u3b.86): the next local route starts
-# only after the previous resumed turn ends (or errors / is stopped). This
-# safety timeout is a logged last resort for a wedged turn, not a pacing knob.
-DEFAULT_LOCAL_RESUME_SAFETY_SECONDS = 6 * 3600.0
+# Local resumes start one at a time (obs-113): the next local route starts when
+# the previous resumed turn ends or this many seconds after it started,
+# whichever comes first. The expensive part of a local resume is its first
+# request (the Spark restores or prefills the whole conversation); after that a
+# resumed agent is an ordinary running agent. Waiting for the whole turn
+# (vault-u3b.86) let one long supervisor turn hold every other local route for
+# hours, and a second restart then dropped them.
+DEFAULT_LOCAL_RESUME_STAGGER_SECONDS = 60.0
 
 
-def local_resume_wait_from_env(default: float = DEFAULT_LOCAL_RESUME_SAFETY_SECONDS) -> float:
-    """Safety timeout for one serial local resume before the chain moves on.
-
-    The resumed turn is never cancelled: if this last-resort timeout expires
-    the chain logs an error and starts the next local route while the wedged
-    one keeps running. ``0`` or a negative value means wait without limit.
-    """
-    raw = (os.environ.get("OBS_MAINTENANCE_RESUME_LOCAL_WAIT_SECONDS") or "").strip()
+def local_resume_stagger_from_env(default: float = DEFAULT_LOCAL_RESUME_STAGGER_SECONDS) -> float:
+    """Longest wait between two local resume starts; ``0`` starts them back to back."""
+    raw = (os.environ.get("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS") or "").strip()
     try:
-        return float(raw) if raw else float(default)
+        value = float(raw) if raw else float(default)
     except ValueError:
         return float(default)
+    return value if math.isfinite(value) and value >= 0 else float(default)
 
 
 # --- orphaned agent CLIs (vault-u3b.66) -----------------------------------

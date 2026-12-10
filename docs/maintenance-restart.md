@@ -291,14 +291,26 @@ Tests: `tests/test_freeze_guard.py` runs the real vault tool against isolated st
    - **Scope:** only records restored from the task-handle table are covered.
      A child without team/agent identity is woken only by a message in its
      own topic, which is not an AgentTask run and has no parent callback.
-8. **Local-model routes** (`local-*`) resume strictly one at a time: the next
-   local route starts only after the previous resumed turn ends, errors or is
-   stopped (vault-u3b.86; before 2026-09-26 a 600 s fallback let three local
-   turns run concurrently). `OBS_MAINTENANCE_RESUME_LOCAL_WAIT_SECONDS`
-   (default 21600 s = 6 h) is only a last-resort safety timeout: when it
-   expires the chain logs an error and starts the next route without
-   cancelling the wedged one; `0` waits without limit. **Hosted routes** start
-   `OBS_MAINTENANCE_RESUME_STAGGER_SECONDS` apart (default 3 s).
+8. **Local-model routes** (`local-*`) start their resumes one at a time: the
+   next local route starts when the previous resumed turn ends (errors, is
+   stopped) or `OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS` (default 60 s)
+   after it started, whichever is first; `0` starts them back to back. The
+   pacing spreads the Sparks' expensive first request of each resume (restore
+   or prefill of the whole conversation); no turn is cancelled. Log:
+   `[maintenance_restart] local resume i/n started route=…`. (obs-113,
+   2026-12-10: the earlier rule, vault-u3b.86, waited for the whole resumed
+   turn with a 6 h safety timeout, so one resumed supervisor turn held every
+   other local route for hours: at the 2026-12-09 23:30Z restart three of ten
+   local routes started 2.5 to 4.3 h late and the rest never did.) **Hosted
+   routes** start `OBS_MAINTENANCE_RESUME_STAGGER_SECONDS` apart (default 3 s).
+   **Waiting routes survive the next restart (obs-113, obs-30):** until a
+   route's resume has been attempted, every later maintenance marker, crash
+   snapshot and `/shutdown_autoresume` checkpoint carries its entry (session,
+   original request, queued messages), so a second restart or shutdown while
+   the chain is still going resumes it after the next start, and its parent
+   gets no obs-105 "not resumed" notice. Any turn that starts on the route
+   meanwhile (a message wake, a schedule) ends the wait (log: `pending resume
+   cleared: a turn started`), and a `/stop` on it drops the entry.
 9. **Crash-loop guard:** a turn already crash-resumed
    `OBS_CRASH_RESUME_MAX_CONSECUTIVE` times in a row (default 2) is not resumed
    again, and the log says so. The count resets when the resumed turn ends.

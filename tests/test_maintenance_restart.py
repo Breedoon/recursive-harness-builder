@@ -235,12 +235,7 @@ async def test_resume_plain_route_runs_turn_and_releases_busy(config):
     assert restored._get_state(route, create=False).busy is False
 
 
-@pytest.mark.asyncio
-async def test_local_routes_resume_strictly_one_at_a_time(config):
-    bot = _bot(config)
-    order: list[str] = []
-    gates = {"a": asyncio.Event(), "b": asyncio.Event()}
-
+def _gated_resume(order, gates, turns):
     async def fake_resume(entry, *, requested_at, **_kwargs):
         order.append(f"start:{entry.session_id}")
 
@@ -248,117 +243,219 @@ async def test_local_routes_resume_strictly_one_at_a_time(config):
             await gates[entry.session_id].wait()
             order.append(f"end:{entry.session_id}")
 
-        return asyncio.create_task(turn())
+        turns[entry.session_id] = asyncio.create_task(turn())
+        return turns[entry.session_id]
 
-    marker = _marker(
-        [
-            maint.ResumeEntry(chat_id=1, thread_id=1, session_id="a", is_local=True),
-            maint.ResumeEntry(chat_id=1, thread_id=2, session_id="b", is_local=True),
-        ]
-    )
-    with patch.object(bot, "_resume_maintenance_entry", side_effect=fake_resume):
+    return fake_resume
+
+
+def _local_entries(*sids):
+    return [
+        maint.ResumeEntry(chat_id=1, thread_id=index + 1, session_id=sid, is_local=True)
+        for index, sid in enumerate(sids)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_next_local_resume_starts_when_previous_turn_ends(config, monkeypatch):
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "30")
+    bot = _bot(config)
+    order: list[str] = []
+    gates = {"a": asyncio.Event(), "b": asyncio.Event()}
+    turns: dict[str, asyncio.Task] = {}
+    marker = _marker(_local_entries("a", "b"))
+    with patch.object(bot, "_resume_maintenance_entry", side_effect=_gated_resume(order, gates, turns)):
         runner = asyncio.create_task(bot._run_maintenance_resume(marker))
         await asyncio.sleep(0.05)
         assert order == ["start:a"]
         gates["a"].set()
         await asyncio.sleep(0.05)
         assert order == ["start:a", "end:a", "start:b"]
+        await asyncio.wait_for(runner, 1)  # the last route has started: nothing left to pace
         gates["b"].set()
-        await runner
+        await turns["b"]
     assert order[-1] == "end:b"
 
 
-# --- L3 G1: local watchdog (C6) and daemon matching (C7) --------------------
+@pytest.mark.asyncio
+async def test_long_local_turn_does_not_hold_the_other_local_resumes(config, monkeypatch):
+    # obs-113: 2026-12-09 23:30Z, one resumed supervisor turn ran for hours and
+    # the other local routes waited behind it. The chain now moves on after
+    # the stagger without cancelling the long turn.
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "0.1")
+    bot = _bot(config)
+    order: list[str] = []
+    gates = {sid: asyncio.Event() for sid in "abc"}
+    turns: dict[str, asyncio.Task] = {}
+    marker = _marker(_local_entries("a", "b", "c"))
+    with patch.object(bot, "_resume_maintenance_entry", side_effect=_gated_resume(order, gates, turns)):
+        runner = asyncio.create_task(bot._run_maintenance_resume(marker))
+        await asyncio.sleep(0.05)
+        assert order == ["start:a"]  # paced: b waits for the stagger
+        await asyncio.sleep(0.3)
+        assert order == ["start:a", "start:b", "start:c"]
+        await asyncio.wait_for(runner, 1)  # the chain ends once every route has started
+        assert not any(turn.done() for turn in turns.values())
+        for gate in gates.values():
+            gate.set()
+        await asyncio.gather(*turns.values())
+    assert not any(turn.cancelled() for turn in turns.values())
 
 
 @pytest.mark.asyncio
-async def test_local_watchdog_moves_on_without_cancelling_slow_turn(config, monkeypatch):
-    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_WAIT_SECONDS", "0.1")
+async def test_stopped_or_failed_local_resume_does_not_break_the_chain(config, monkeypatch):
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "30")
     bot = _bot(config)
     order: list[str] = []
-    gates = {"a": asyncio.Event(), "b": asyncio.Event()}
+    gates = {sid: asyncio.Event() for sid in "abc"}
     turns: dict[str, asyncio.Task] = {}
+    gated = _gated_resume(order, gates, turns)
 
-    async def fake_resume(entry, *, requested_at, **_kwargs):
-        order.append(f"start:{entry.session_id}")
+    async def fake_resume(entry, **kwargs):
+        if entry.session_id == "b":
+            order.append("fail:b")
+            raise RuntimeError("boom")
+        return await gated(entry, **kwargs)
 
-        async def turn():
-            await gates[entry.session_id].wait()
-            order.append(f"end:{entry.session_id}")
-
-        turns[entry.session_id] = asyncio.create_task(turn())
-        return turns[entry.session_id]
-
-    marker = _marker(
-        [
-            maint.ResumeEntry(chat_id=1, thread_id=1, session_id="a", is_local=True),
-            maint.ResumeEntry(chat_id=1, thread_id=2, session_id="b", is_local=True),
-        ]
-    )
+    marker = _marker(_local_entries("a", "b", "c"))
     with patch.object(bot, "_resume_maintenance_entry", side_effect=fake_resume):
         runner = asyncio.create_task(bot._run_maintenance_resume(marker))
         await asyncio.sleep(0.05)
-        assert order == ["start:a"]
-        await asyncio.sleep(0.2)  # past the 0.1s watchdog: b starts, a still running
-        assert order == ["start:a", "start:b"]
-        assert not turns["a"].done() and not turns["a"].cancelled()
-        gates["b"].set()
-        await runner
-        gates["a"].set()
-        await turns["a"]
-    assert "end:a" in order and "end:b" in order
-    assert not turns["a"].cancelled()
-
-
-@pytest.mark.asyncio
-async def test_local_chain_waits_past_old_600s_default_and_survives_stopped_turn(config, monkeypatch):
-    # vault-u3b.86: with no env the next local route must not start while the
-    # previous turn runs; a cancelled (stopped) turn must not break the chain.
-    monkeypatch.delenv("OBS_MAINTENANCE_RESUME_LOCAL_WAIT_SECONDS", raising=False)
-    config.bg_fork_timeout = 0.05  # the old fallback source must no longer matter
-    bot = _bot(config)
-    order: list[str] = []
-    gate = asyncio.Event()
-    turns: dict[str, asyncio.Task] = {}
-
-    async def fake_resume(entry, *, requested_at, **_kwargs):
-        order.append(f"start:{entry.session_id}")
-
-        async def turn():
-            await gate.wait()
-            order.append(f"end:{entry.session_id}")
-
-        turns[entry.session_id] = asyncio.create_task(turn())
-        return turns[entry.session_id]
-
-    marker = _marker(
-        [
-            maint.ResumeEntry(chat_id=1, thread_id=1, session_id="a", is_local=True),
-            maint.ResumeEntry(chat_id=1, thread_id=2, session_id="b", is_local=True),
-            maint.ResumeEntry(chat_id=1, thread_id=3, session_id="c", is_local=True),
-        ]
-    )
-    with patch.object(bot, "_resume_maintenance_entry", side_effect=fake_resume):
-        runner = asyncio.create_task(bot._run_maintenance_resume(marker))
-        await asyncio.sleep(0.2)
-        assert order == ["start:a"]
         turns["a"].cancel()  # /stop on the first resumed turn
         await asyncio.sleep(0.05)
-        assert order == ["start:a", "start:b"]
-        gate.set()
-        await runner
-    assert order == ["start:a", "start:b", "end:b", "start:c", "end:c"]
+        assert order == ["start:a", "fail:b", "start:c"]
+        gates["c"].set()
+        await asyncio.wait_for(runner, 1)
+    assert bot._pending_resume_entries == {}
 
 
-def test_local_wait_default_and_unlimited(monkeypatch):
-    monkeypatch.delenv("OBS_MAINTENANCE_RESUME_LOCAL_WAIT_SECONDS", raising=False)
-    assert maint.local_resume_wait_from_env() == maint.DEFAULT_LOCAL_RESUME_SAFETY_SECONDS
-    assert maint.DEFAULT_LOCAL_RESUME_SAFETY_SECONDS >= 3600
-    assert maint.local_resume_wait_from_env(600.0) == 600.0
-    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_WAIT_SECONDS", "0")
-    assert maint.local_resume_wait_from_env(600.0) == 0.0
-    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_WAIT_SECONDS", "junk")
-    assert maint.local_resume_wait_from_env(600.0) == 600.0
+def test_local_stagger_default_and_overrides(monkeypatch):
+    monkeypatch.delenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", raising=False)
+    assert maint.local_resume_stagger_from_env() == maint.DEFAULT_LOCAL_RESUME_STAGGER_SECONDS == 60.0
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "0")
+    assert maint.local_resume_stagger_from_env() == 0.0
+    for junk in ("junk", "-5", "nan", "inf"):
+        monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", junk)
+        assert maint.local_resume_stagger_from_env() == 60.0
+
+
+# --- obs-113: routes still waiting to resume survive the next restart --------
+
+
+@pytest.mark.asyncio
+async def test_waiting_resumes_are_carried_into_the_next_marker_and_shutdown(config, monkeypatch):
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "30")
+    bot = _bot(config)
+    order: list[str] = []
+    gates = {sid: asyncio.Event() for sid in "abc"}
+    turns: dict[str, asyncio.Task] = {}
+    entries = _local_entries("a", "b", "c")
+    entries[2].inflight_prompt = "original request"
+    entries[2].queued = [maint.QueuedEntry(text="queued before", telegram_message_id=4)]
+    marker = _marker(entries)
+    with patch.object(bot, "_resume_maintenance_entry", side_effect=_gated_resume(order, gates, turns)):
+        runner = asyncio.create_task(bot._run_maintenance_resume(marker))
+        await asyncio.sleep(0.05)
+        assert order == ["start:a"]
+        # A second restart now: b and c have not started and are not busy.
+        carried = bot._collect_maintenance_entries()
+        assert sorted(e.session_id for e in carried) == ["b", "c"]
+        c = next(e for e in carried if e.session_id == "c")
+        assert c.inflight_prompt == "original request" and c.queued[0].text == "queued before"
+        assert c.is_local is True
+        path, written = bot.write_maintenance_marker(source="test")
+        assert sorted(e.session_id for e in written) == ["b", "c"]
+        staged = bot._stage_shutdown(autoresume=True, source="test", requested_at=time.time())
+        assert sorted(e.session_id for e in staged) == ["b", "c"]
+        reread, _ = maint.consume_marker(maint.shutdown_marker_path(bot._state_dir()), max_age_seconds=None)
+        assert sorted(e.session_id for e in reread.entries) == ["b", "c"]
+        gates["a"].set()
+        await asyncio.sleep(0.05)
+        assert sorted(e.session_id for e in bot._collect_maintenance_entries()) == ["c"]
+        gates["b"].set()
+        await asyncio.sleep(0.05)
+        gates["c"].set()
+        await asyncio.wait_for(runner, 1)
+    assert bot._collect_maintenance_entries() == []
+
+
+@pytest.mark.asyncio
+async def test_carried_entry_is_not_duplicated_and_stops_win(config, monkeypatch):
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "30")
+    bot = _bot(config)
+    busy = TelegramRoute(chat_id=1, thread_id=2)
+    stopped = TelegramRoute(chat_id=1, thread_id=3)
+    _busy_child(bot, busy, sid="b", model="local-sparks-glm")
+    stopped_state = bot._get_state(stopped, topic_title="Stopped")
+    stopped_state.hook_state.stop_latched_at = time.time()
+    bot._pending_resume_entries = {
+        busy: maint.ResumeEntry(chat_id=1, thread_id=2, session_id="b-old", is_local=True),
+        stopped: maint.ResumeEntry(chat_id=1, thread_id=3, session_id="c", is_local=True),
+    }
+    entries = bot._collect_maintenance_entries()
+    # The busy route is collected live once; the stopped one is dropped.
+    assert [(e.thread_id, e.session_id) for e in entries] == [(2, "b")]
+    assert stopped not in bot._pending_resume_entries
+
+
+def test_waiting_child_counts_as_in_flight_for_its_parent(config):
+    bot = _bot(config)
+    child = TelegramRoute(chat_id=1, thread_id=7)
+    rec = _record(child, task_id="t-wait", sid="s7")
+    bot._fork_tasks_by_id[rec.task_id] = rec
+    bot._fork_task_by_child_route[child] = rec.task_id
+    bot._pending_resume_entries[child] = maint.ResumeEntry(
+        chat_id=1, thread_id=7, session_id="s7", task_id="t-wait", is_local=True
+    )
+    assert "t-wait" in bot._collect_inflight_task_ids()
+    rec.terminal_request = "stopped"
+    assert "t-wait" not in bot._collect_inflight_task_ids()
+
+
+@pytest.mark.asyncio
+async def test_any_turn_start_clears_the_waiting_resume(config):
+    from obs_agent import telegram as telegram_mod
+
+    bot = _bot(config)
+    route = TelegramRoute(chat_id=1, thread_id=2)
+    state = bot._get_state(route, topic_title="Worker")
+    state.session_manager.set_session_id("sid")
+    bot._pending_resume_entries[route] = maint.ResumeEntry(chat_id=1, thread_id=2, session_id="sid", is_local=True)
+    bot._resolve_session_for_trigger = AsyncMock(return_value=(True, None))
+    with patch.object(telegram_mod._event_tap, "emit_route", side_effect=RuntimeError("stop-here")):
+        with pytest.raises(RuntimeError, match="stop-here"):
+            await bot._run_and_send(state=state, user_text="inbox wake", bot=MagicMock())
+    assert route not in bot._pending_resume_entries
+    assert bot._collect_maintenance_entries()[0].session_id == "sid"  # now collected as busy, once
+
+
+@pytest.mark.asyncio
+async def test_restart_with_carried_entries_resumes_them_and_skips_their_notice(config, monkeypatch):
+    # End to end through the files: entries carried into the marker are
+    # resumed after the next start, and their parents get no "not resumed"
+    # notice (obs-105 skips routes that are in the marker).
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "0")
+    first = _bot(config)
+    first._pending_resume_entries = {
+        TelegramRoute(chat_id=1, thread_id=n): maint.ResumeEntry(chat_id=1, thread_id=n, session_id=f"s{n}", is_local=True)
+        for n in (5, 6)
+    }
+    first.write_maintenance_marker(source="test")
+    restored = _bot(config)
+    started: list[str] = []
+
+    async def fake_resume(entry, **_kwargs):
+        started.append(entry.session_id)
+        return None
+
+    with patch.object(restored, "_resume_maintenance_entry", side_effect=fake_resume), patch.object(
+        restored, "_start_restart_interrupted_notices", wraps=restored._start_restart_interrupted_notices
+    ) as notices:
+        task = restored.start_maintenance_resume(include_crash=False)
+        await asyncio.wait_for(task, 1)
+    assert started == ["s5", "s6"]
+    passed = notices.call_args.args[0]
+    assert sorted(e.session_id for e in passed.entries) == ["s5", "s6"]
 
 
 def _fake_proc(root: Path, pid: int, argv: list[str], supervisor: str | None = None) -> None:
