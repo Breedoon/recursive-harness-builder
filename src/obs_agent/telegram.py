@@ -348,9 +348,10 @@ class TelegramSessionState:
     # vault-b22t: after a stop, queued input is kept. A person's queued
     # message starts the next turn; teammate and system notices kept at the
     # stop wait for the next turn instead of starting one on their own. Only
-    # those items are held (by identity): anything that arrives later wakes
-    # the agent as before (review-1 B2).
-    held_notice_ids: set[int] = field(default_factory=set)
+    # those items are held (the objects themselves, compared by identity, so a
+    # reused id() can never make a new notice look held): anything that
+    # arrives later wakes the agent as before (review-1 B2, review-2 S1).
+    held_notices: list = field(default_factory=list)
     # Telegram id of the message that started the running turn: a reply to it
     # or to anything posted after it is about this turn, so it is handed over
     # at the next tool like plain input rather than routed at the turn's end.
@@ -8673,6 +8674,7 @@ class TelegramBot:
         self._unbind_route_sessions(state.route)
         await state.session_manager.async_reset()
         state.pending_messages.clear()
+        state.held_notices.clear()
         state.hook_state.reset()
         state.warning_sent = False
         self._prune_bindings_for_route(state.route)
@@ -11169,7 +11171,7 @@ class TelegramBot:
         state.last_bot = bot
         state.hook_state.interrupt_flag = False
         state.hook_state.interrupt_requested = False
-        state.held_notice_ids.clear()  # this turn takes the kept queue
+        state.held_notices.clear()  # this turn takes the kept queue
         state.turn_floor_message_id = (
             trigger_message.telegram_message_id
             if trigger_message is not None and isinstance(trigger_message.telegram_message_id, int)
@@ -12002,16 +12004,16 @@ class TelegramBot:
 
     @staticmethod
     def _hold_kept_notices(state: TelegramSessionState, kept: list) -> None:
-        state.held_notice_ids.update(
-            id(item) for item in kept if not getattr(item, "is_human", False)
-        )
+        held = state.held_notices
+        held.extend(item for item in kept if not getattr(item, "is_human", False)
+                    and not any(item is h for h in held))
 
     @staticmethod
     def _is_wake_worthy(state: TelegramSessionState, items: list) -> bool:
         """A person's message, or anything not held back at a stop, starts a turn."""
-        if not state.held_notice_ids:
+        if not state.held_notices:
             return bool(items)
-        return any(getattr(item, "is_human", False) or id(item) not in state.held_notice_ids
+        return any(getattr(item, "is_human", False) or not any(item is h for h in state.held_notices)
                    for item in items)
 
     @classmethod
