@@ -2966,9 +2966,17 @@ class TelegramBot:
         return self._crash_snapshot_task
 
     async def _crash_snapshot_loop(self, interval: float) -> None:
+        first = True
         while True:
             try:
                 self.write_crash_snapshot()
+                if first:
+                    first = False
+                    kept = self._collect_kept_entries(self._collect_maintenance_entries(allow_jsonl_lookup=False))
+                    logger.info(
+                        "[crash_resume] snapshot writer started interval=%.0fs kept_routes=%d",
+                        interval, len(kept),
+                    )
             except Exception:
                 logger.warning("[crash_resume] snapshot write failed", exc_info=True)
             await asyncio.sleep(interval)
