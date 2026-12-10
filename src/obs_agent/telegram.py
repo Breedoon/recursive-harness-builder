@@ -7559,6 +7559,7 @@ class TelegramBot:
         agent's Antigravity process is required; it changes at every reconnect."""
         import hmac as _hmac
         from obs_agent.acp_client import ACP_OBS_TOOLS
+        from obs_agent.agy_mcp import tool_json_schema
 
         state = self._control_agent_state(str(args["team_name"]).strip(), str(args["agent_name"]).strip())
         expected = getattr(state.hook_state, "acp_tool_token", None) if state is not None else None
@@ -7567,7 +7568,7 @@ class TelegramBot:
         handlers = self._control_tool_objects(hook_state=state.hook_state, session_id=state.session_id)
         if op == "agent_tools":
             return {"ok": True, "tools": [
-                {"name": t.name, "description": t.description, "inputSchema": t.input_schema}
+                {"name": t.name, "description": t.description, "inputSchema": tool_json_schema(t.input_schema)}
                 for t in handlers.values() if t.name in ACP_OBS_TOOLS]}
         name = str(args["tool"]).strip()
         if name not in ACP_OBS_TOOLS or name not in handlers:

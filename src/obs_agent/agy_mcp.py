@@ -37,6 +37,31 @@ def _tools() -> list[dict[str, Any]]:
     return response.get("tools") or []
 
 
+def tool_json_schema(input_schema: Any) -> dict[str, Any]:
+    """An OBS tool's input schema as JSON Schema (ops-826.4.14). Several OBS tools declare a bare
+    ``{param: {"type": ..., "description": ...}}`` mapping or the SDK's ``{param: python_type}`` form
+    instead of an object schema; sent verbatim, Antigravity dropped CronCreate and stripped the other
+    tools' parameters. Per-parameter schemas are kept as written (types and descriptions intact); a
+    Python type maps as ``claude_agent_sdk`` maps it, and those parameters are required, as there."""
+    if not isinstance(input_schema, dict):
+        return {"type": "object", "properties": {}}
+    if "type" in input_schema and "properties" in input_schema:
+        return input_schema
+    types = {str: "string", int: "integer", float: "number", bool: "boolean"}
+    properties: dict[str, Any] = {}
+    required = []
+    for name, kind in input_schema.items():
+        if isinstance(kind, dict):
+            properties[name] = kind
+        else:
+            properties[name] = {"type": types.get(kind, "string") if isinstance(kind, type) else "string"}
+            required.append(name)
+    schema: dict[str, Any] = {"type": "object", "properties": properties}
+    if required:
+        schema["required"] = required
+    return schema
+
+
 def _call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     code, response = send_request("agent_tool", _caller(), {**_identity(), "tool": name, "input": arguments},
                                   timeout=_TIMEOUT)
