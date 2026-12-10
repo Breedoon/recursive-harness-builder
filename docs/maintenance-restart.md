@@ -318,12 +318,20 @@ Tests: `tests/test_freeze_guard.py` runs the real vault tool against isolated st
    of the live one, also while its resume notice is being sent; so a second
    restart or shutdown resumes it after the next start, and its parent gets
    no obs-105 "not resumed" notice. Each resume claims its route under the
-   route lock before switching any session: it is skipped (`already_busy` or
-   `superseded_or_stopped`) when another turn holds the route, when a turn
-   has started on it since the restart (a message wake or a schedule; log
-   `pending resume cleared: a turn started`), or when it was stopped. A
-   failed resume notice no longer costs the route its resume; an unexpected
-   error releases the claim and sends the parent the skipped-resume notice.
+   route lock before switching any session, and checks again after its
+   notice: it is skipped (`already_busy`, `superseded_or_stopped`,
+   `stopped_during_preparation`) when another turn holds the route, when a
+   turn has started on it since the restart, or when it was stopped. A turn
+   that starts on a waiting route (a message wake or a schedule; log
+   `pending resume cleared: a turn started`) is handed what the resume would
+   have carried: the restart note (with the cut-off turn's original request
+   when there was no transcript yet) and the messages queued before the
+   restart, as mid-turn messages. `/stop`, `/stop all` and `AgentTaskStop`
+   on a waiting route cancel its resume (log `pending resume cancelled by a
+   stop`). Messages that arrive while a resume is being prepared are kept in
+   any snapshot taken meanwhile, after the saved ones. A failed resume
+   notice no longer costs the route its resume; an unexpected error releases
+   the claim and sends the parent the skipped-resume notice.
    **Limits:** a crash snapshot is up to 15 s old, so a crash right after a
    turn starts can still resume it once more (bounded by the crash-loop
    guard below); and a route that crashes during resume preparation keeps

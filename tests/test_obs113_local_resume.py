@@ -661,3 +661,85 @@ async def test_a_stop_during_the_resume_notice_wins_and_keeps_the_terminal_reque
     schedule.assert_not_called()
     assert rec.terminal_request == "stopped"
     assert bot._get_state(route, create=False).busy is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["route_stop", "task_stop"])
+async def test_real_stop_handlers_cancel_a_waiting_resume(config, monkeypatch, how):
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "0.2")
+    bot = _bot(config)
+    routes = _three_locals(bot)
+    bot._primary_bot = MagicMock()
+    turns = _Turns(bot, forever=routes[0])
+    with patch.object(bot, "_send_system_html_message", AsyncMock(return_value=[])), patch.object(
+        bot, "_run_and_send", turns
+    ):
+        runner = await _resume_with(bot, routes, turns)
+        await asyncio.sleep(0.05)
+        waiting = bot._get_state(routes[1], create=False)
+        assert not waiting.busy and routes[1] in bot._pending_resume_entries
+        if how == "route_stop":
+            await bot._request_route_interrupt(waiting)  # what /stop does
+        else:
+            bot._latch_task_stop(waiting)  # what AgentTaskStop does
+        assert routes[1] not in bot._pending_resume_entries
+        assert all(e.thread_id != routes[1].thread_id for e in bot._collect_maintenance_entries())
+        await asyncio.wait_for(runner, 3)
+        turns.release.set()
+    assert routes[1] not in [route for _t, route in turns.started]
+
+
+@pytest.mark.asyncio
+async def test_a_wake_that_supersedes_the_resume_gets_its_note_and_queued_input(config):
+    from obs_agent import telegram as telegram_mod
+
+    bot = _bot(config)
+    route = _three_locals(bot)[0]
+    state = bot._get_state(route, create=False)
+    bot._pending_resume_meta = (time.time() - 60, "maintenance")
+    bot._pending_resume_entries[route] = maint.ResumeEntry(
+        chat_id=route.chat_id, thread_id=route.thread_id, session_id="s1", is_local=True,
+        inflight_prompt="original request", queued=[maint.QueuedEntry(text="queued before", telegram_message_id=4)],
+    )
+    bot._resolve_session_for_trigger = AsyncMock(return_value=(True, None))
+    with patch.object(telegram_mod._event_tap, "emit_route", side_effect=RuntimeError("stop-here")):
+        with pytest.raises(RuntimeError):
+            await bot._run_and_send(state=state, user_text="inbox wake", bot=MagicMock())
+    delivered = []
+    while not state.hook_state.message_queue.empty():
+        delivered.append(state.hook_state.message_queue.get_nowait().text)
+    assert "restarted for maintenance" in delivered[0] and "original request" in delivered[0]
+    assert delivered[1:] == ["queued before"]
+
+
+@pytest.mark.asyncio
+async def test_a_message_queued_during_the_resume_notice_is_kept_in_the_snapshot(config, monkeypatch):
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "0")
+    from obs_agent.queueing import QueuedMessage
+
+    bot = _bot(config)
+    route = _three_locals(bot)[0]
+    bot._primary_bot = MagicMock()
+    turns = _Turns(bot, forever=route)
+    notice = asyncio.Event()
+
+    async def slow_notice(**_kwargs):
+        await notice.wait()
+        return []
+
+    with patch.object(bot, "_send_system_html_message", side_effect=slow_notice), patch.object(bot, "_run_and_send", turns):
+        entry = maint.ResumeEntry(
+            chat_id=route.chat_id, thread_id=route.thread_id, session_id="s1", is_local=True,
+            queued=[maint.QueuedEntry(text="queued before", telegram_message_id=4)],
+        )
+        runner = asyncio.create_task(bot._run_maintenance_resume(_marker([entry])))
+        await asyncio.sleep(0.05)
+        bot._get_state(route, create=False).pending_messages.append(QueuedMessage(text="arrived during notice", telegram_message_id=9))
+        snap = bot._collect_maintenance_entries()
+        assert [q.text for q in snap[0].queued] == ["queued before", "arrived during notice"]
+        notice.set()
+        await asyncio.wait_for(runner, 2)
+        await asyncio.sleep(0.05)
+        snap = bot._collect_maintenance_entries()  # handed over: the live route holds both, once
+        assert [q.text for q in snap[0].queued] == ["arrived during notice", "queued before"]
+        turns.release.set()

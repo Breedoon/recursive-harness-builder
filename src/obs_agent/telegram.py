@@ -876,6 +876,8 @@ class TelegramBot:
         # obs-113: set at the first TurnEnd of a paced local resume.
         self._resume_first_response: dict[TelegramRoute, asyncio.Event] = {}
         self._registered_resume_marker: _maint.ResumeMarker | None = None
+        # (requested_at, kind) of the resume in progress, for a superseded entry's note.
+        self._pending_resume_meta: tuple[float, str] | None = None
         # /stop escalation (vault-u3b.65): kill a CLI that ignores the interrupt.
         self._stop_escalation_tasks: set[asyncio.Task] = set()
         self._background_delivery_tasks: dict[TelegramRoute, asyncio.Task] = {}
@@ -2422,7 +2424,7 @@ class TelegramBot:
         # for its route. While its resume is being prepared the route is
         # already claimed (busy), but its queued input and original request
         # are not on the route yet, so the live entry would lose them.
-        pending = self._pending_resume_snapshot()
+        pending = self._pending_resume_snapshot({(e.chat_id, e.thread_id): e for e in entries})
         if pending:
             keys = {(e.chat_id, e.thread_id) for e in pending}
             entries = [e for e in entries if (e.chat_id, e.thread_id) not in keys] + pending
@@ -2441,15 +2443,44 @@ class TelegramBot:
             )
         )
 
-    def _pending_resume_snapshot(self) -> list[_maint.ResumeEntry]:
-        """obs-113: resume entries not yet handed to their turn, minus stopped routes."""
+    def _pending_resume_snapshot(
+        self, live: dict[tuple[int, int | None], _maint.ResumeEntry] | None = None
+    ) -> list[_maint.ResumeEntry]:
+        """obs-113: resume entries not yet handed to their turn, minus stopped routes.
+
+        Messages queued on the live route meanwhile (it is claimed while its
+        resume notice is sent) are kept after the entry's own, without repeats.
+        """
         carried: list[_maint.ResumeEntry] = []
         for route, entry in list(self._pending_resume_entries.items()):
             if self._pending_resume_stopped(route, entry):
                 self._pending_resume_entries.pop(route, None)
                 continue
-            carried.append(_dc_replace(entry, queued=list(entry.queued)))
+            queued = list(entry.queued)
+            current = (live or {}).get((route.chat_id, route.thread_id))
+            if current is not None:
+                seen = {(item.telegram_message_id, item.text) for item in queued}
+                queued += [item for item in current.queued if (item.telegram_message_id, item.text) not in seen]
+            carried.append(_dc_replace(entry, queued=queued))
         return carried
+
+    def _hand_superseded_resume_to_turn(self, state: TelegramSessionState, entry: _maint.ResumeEntry) -> None:
+        meta = self._pending_resume_meta
+        note = _maint.build_resume_prompt(
+            requested_at=meta[0] if meta else time.time(),
+            queued_count=len(entry.queued),
+            kind=meta[1] if meta else "maintenance",
+            original_prompt=entry.inflight_prompt,
+        )
+        state.hook_state.message_queue.put_nowait(QueuedMessage(text=note))
+        for item in entry.queued:
+            state.hook_state.message_queue.put_nowait(
+                QueuedMessage(
+                    text=item.text,
+                    telegram_message_id=item.telegram_message_id,
+                    reply_to_message_id=item.reply_to_message_id,
+                )
+            )
 
     def _register_pending_resumes(self, entries: list[_maint.ResumeEntry]) -> list[_maint.ResumeEntry]:
         """obs-113: one entry per route (first wins); a route already running a turn is left to it."""
@@ -2650,6 +2681,7 @@ class TelegramBot:
         # in between already carries every consumed entry.
         marker.entries = self._register_pending_resumes(marker.entries)
         self._registered_resume_marker = marker
+        self._pending_resume_meta = (marker.requested_at, kind)
         task = asyncio.create_task(self._run_maintenance_resume(marker, kind=kind))
         self._maintenance_resume_task = task
         return task
@@ -2753,6 +2785,7 @@ class TelegramBot:
             entries = marker.entries
         else:
             entries = self._register_pending_resumes(marker.entries)
+            self._pending_resume_meta = (marker.requested_at, kind)
         hosted, local = _maint.split_resume_order(entries)
         stagger = _maint.hosted_stagger_from_env()
         local_max_wait = _maint.local_resume_max_wait_from_env()
@@ -6772,6 +6805,9 @@ class TelegramBot:
         "Resume the interrupted response", and the route is left out of crash and
         maintenance snapshots.
         """
+        if self._pending_resume_entries.pop(state.route, None) is not None:
+            # obs-113: a stop also cancels a restart resume still waiting its turn.
+            logger.warning("[maintenance_restart] pending resume cancelled by a stop route=%s", state.route)
         if not (state.busy or state.hook_state.execution_active):
             return
         stamp = time.time() if stamp is None else stamp
@@ -10541,6 +10577,8 @@ class TelegramBot:
                 if candidate.busy
                 or candidate.hook_state.execution_active
                 or (candidate.session_manager._client is not None and candidate.session_manager._connected)
+                # obs-113: a route still waiting for its restart resume is about to run.
+                or candidate.route in self._pending_resume_entries
             ]
             if route not in {candidate.route for candidate in states}:
                 current = self._get_state(route, create=False)
@@ -10975,9 +11013,14 @@ class TelegramBot:
         error_text: str | None = None
         state.busy = True
         state.hook_state.execution_active = True
-        if self._pending_resume_entries.pop(state.route, None) is not None:
-            # obs-113: the route has a turn again, so its waiting resume is done.
+        superseded = self._pending_resume_entries.pop(state.route, None)
+        if superseded is not None:
+            # obs-113: the route has a turn again, so its waiting resume is
+            # done. What the resume would have carried (the restart note, the
+            # cut-off turn's original request, messages queued before the
+            # restart) is handed to this turn instead.
             logger.warning("[maintenance_restart] pending resume cleared: a turn started route=%s", state.route)
+            self._hand_superseded_resume_to_turn(state, superseded)
         state.last_bot = bot
         state.hook_state.interrupt_flag = False
         state.hook_state.interrupt_requested = False
