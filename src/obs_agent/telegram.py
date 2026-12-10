@@ -2659,13 +2659,25 @@ class TelegramBot:
         stop keeps. Without this a restart lost all of it. Routes in
         ``resumed`` carry their input in their own entry.
         """
-        resumed_keys = {(e.chat_id, e.thread_id) for e in resumed}
+        resumed_by_key = {(e.chat_id, e.thread_id): e for e in resumed}
         kept: list[_maint.ResumeEntry] = []
         for route, state in list(self._states_by_route.items()):
-            if (route.chat_id, route.thread_id) in resumed_keys:
-                continue
             items = self._route_kept_items(state)
             if not items:
+                continue
+            entry = resumed_by_key.get((route.chat_id, route.thread_id))
+            if entry is not None:
+                if not (state.busy or state.hook_state.execution_active):
+                    # An idle route waiting on a saved resume (obs-113): its
+                    # resume turn takes the live input too, after the saved.
+                    ids = {q.telegram_message_id for q in entry.queued if q.telegram_message_id is not None}
+                    texts = {q.text for q in entry.queued if q.telegram_message_id is None}
+                    entry.queued.extend(
+                        self._queued_entry(item)
+                        for item, _held in items
+                        if (item.telegram_message_id not in ids if item.telegram_message_id is not None
+                            else item.text not in texts)
+                    )
                 continue
             task_id = self._fork_task_by_child_route.get(route)
             record = self._fork_tasks_by_id.get(task_id) if task_id else None
