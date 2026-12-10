@@ -875,6 +875,7 @@ class TelegramBot:
         self._pending_resume_entries: dict[TelegramRoute, _maint.ResumeEntry] = {}
         # obs-113: set at the first TurnEnd of a paced local resume.
         self._resume_first_response: dict[TelegramRoute, asyncio.Event] = {}
+        self._registered_resume_marker: _maint.ResumeMarker | None = None
         # /stop escalation (vault-u3b.65): kill a CLI that ignores the interrupt.
         self._stop_escalation_tasks: set[asyncio.Task] = set()
         self._background_delivery_tasks: dict[TelegramRoute, asyncio.Task] = {}
@@ -2648,6 +2649,7 @@ class TelegramBot:
         # obs-113: register before the task is scheduled, so a snapshot taken
         # in between already carries every consumed entry.
         marker.entries = self._register_pending_resumes(marker.entries)
+        self._registered_resume_marker = marker
         task = asyncio.create_task(self._run_maintenance_resume(marker, kind=kind))
         self._maintenance_resume_task = task
         return task
@@ -2745,9 +2747,12 @@ class TelegramBot:
     async def _run_maintenance_resume(self, marker: _maint.ResumeMarker, *, kind: str = "maintenance") -> None:
         # obs-113: until each entry is handed to its turn, later markers, crash
         # snapshots and shutdown checkpoints carry it. start_maintenance_resume
-        # already registered them before scheduling this task; registering
-        # again is a no-op for the same entries.
-        entries = self._register_pending_resumes(marker.entries)
+        # registers before scheduling this task; registering again here would
+        # resurrect an entry a wake cleared in between.
+        if self._registered_resume_marker is marker:
+            entries = marker.entries
+        else:
+            entries = self._register_pending_resumes(marker.entries)
         hosted, local = _maint.split_resume_order(entries)
         stagger = _maint.hosted_stagger_from_env()
         local_max_wait = _maint.local_resume_max_wait_from_env()
@@ -2914,6 +2919,11 @@ class TelegramBot:
             # obs-113: a failed notice must not cost the route its resume.
             logger.warning("[maintenance_restart] resume notice failed route=%s; resuming anyway", route, exc_info=True)
             marker_messages = []
+        if still_wanted is not None and not still_wanted():
+            # A /stop during the session switch or the notice wins (obs-113).
+            state.busy = False
+            logger.warning("[maintenance_restart] skip route=%s reason=stopped_during_preparation", route)
+            return None
         marker_message_id = self._sent_message_id(marker_messages[0]) if marker_messages else None
         if queued:
             state.pending_messages = list(state.pending_messages) + queued

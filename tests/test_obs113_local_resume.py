@@ -611,3 +611,53 @@ async def test_failed_notice_still_resumes_and_duplicates_resume_once(config, mo
         turns.release.set()
     started = [route for _t, route in turns.started]
     assert started.count(routes[0]) == 1 and started.count(routes[1]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_wake_between_registration_and_the_task_is_not_undone(config, monkeypatch):
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "0")
+    bot = _bot(config)
+    routes = _three_locals(bot)[:2]
+    bot._primary_bot = MagicMock()
+    turns = _Turns(bot, forever=None)
+    marker = _marker(
+        [maint.ResumeEntry(chat_id=r.chat_id, thread_id=r.thread_id, session_id=f"s{r.thread_id}", is_local=True) for r in routes]
+    )
+    # What start_maintenance_resume does synchronously before scheduling the task.
+    marker.entries = bot._register_pending_resumes(marker.entries)
+    bot._registered_resume_marker = marker
+    bot._pending_resume_entries.pop(routes[0])  # a wake's turn start, then it finishes
+    with patch.object(bot, "_send_system_html_message", AsyncMock(return_value=[])), patch.object(bot, "_run_and_send", turns):
+        await asyncio.wait_for(bot._run_maintenance_resume(marker), 2)
+        await asyncio.sleep(0.6)
+    assert [route for _t, route in turns.started] == [routes[1]]
+
+
+@pytest.mark.asyncio
+async def test_a_stop_during_the_resume_notice_wins_and_keeps_the_terminal_request(config, monkeypatch):
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "0")
+    bot = _bot(config)
+    route = _three_locals(bot)[0]
+    bot._primary_bot = MagicMock()
+    rec = _record(route, task_id="t-stop-late", sid="s1")
+    bot._fork_tasks_by_id[rec.task_id] = rec
+    bot._fork_task_by_child_route[route] = rec.task_id
+    notice = asyncio.Event()
+
+    async def slow_notice(**_kwargs):
+        await notice.wait()
+        return []
+
+    schedule = AsyncMock()
+    with patch.object(bot, "_send_system_html_message", side_effect=slow_notice), patch.object(
+        bot, "_schedule_fork_task", schedule
+    ):
+        entry = maint.ResumeEntry(chat_id=route.chat_id, thread_id=route.thread_id, session_id="s1", task_id=rec.task_id, is_local=True)
+        runner = asyncio.create_task(bot._run_maintenance_resume(_marker([entry])))
+        await asyncio.sleep(0.05)
+        rec.terminal_request = "stopped"  # /stop arrives while the notice is in flight
+        notice.set()
+        await asyncio.wait_for(runner, 2)
+    schedule.assert_not_called()
+    assert rec.terminal_request == "stopped"
+    assert bot._get_state(route, create=False).busy is False
