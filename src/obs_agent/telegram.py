@@ -2417,6 +2417,15 @@ class TelegramBot:
             return _r38.MODE_STATUS
         return mode
 
+    def _r38_log_text(self, route: TelegramRoute | None, text: str | None, limit: int) -> str:
+        """Text for an OBS log line: a marked route's words never reach the log (review-2 B1)."""
+        text = text or ""
+        try:
+            marked = self._r38_mode(route) is not None
+        except Exception:
+            marked = True
+        return f"<r38: {len(text)} chars withheld>" if marked else text[:limit]
+
     def _r38_mark(self, route: TelegramRoute, mode: str, *, reason: str) -> None:
         store = self._r38_store()
         mode = store.mark(store.route_key(route.chat_id, route.thread_id), mode, reason=reason)
@@ -4192,7 +4201,12 @@ class TelegramBot:
             team_name = str(payload.get("team_name") or "").strip()
             agent = str(payload.get("agent") or "").strip()
             target = self._control_agent_state(team_name, agent) if team_name and agent else None
-            if target is not None and self._r38_mode(target.route) is not None:
+            target_route = target.route if target is not None else None
+            if target_route is None and team_name and agent:
+                # Not loaded in this process: the task record still names its route (review-2 B3).
+                record = self._resolve_team_worker_record(team_name=team_name, agent_name=agent)
+                target_route = record.child_route if record is not None else None
+            if target_route is not None and self._r38_mode(target_route) is not None:
                 return (
                     "R38: that agent reads Daniel's recordings and its inbox may hold what derives from "
                     "them, so only a local model may read it"
@@ -10860,7 +10874,7 @@ class TelegramBot:
             update.effective_user.id if update.effective_user else None,
             message.message_id,
             state.session_id if state is not None else None,
-            (message.text or "")[:300],
+            self._r38_log_text(route, message.text, 300),
         )
 
     async def handle_session(
@@ -11302,7 +11316,7 @@ class TelegramBot:
         await self._flush_observability_buffer(route=state.route, bot=bot, priority=_PRIORITY_ASSISTANT)
         logger.info(
             "[flush_turn] sending %d chars (%d items) route=%s preview=%r",
-            len(html_text), len(turn_items), state.route, html_text[:160],
+            len(html_text), len(turn_items), state.route, self._r38_log_text(state.route, html_text, 160),
         )
         if "<tool_call>" in html_text or "&lt;tool_call&gt;" in html_text:
             logger.warning(
@@ -11324,7 +11338,7 @@ class TelegramBot:
                 jsonl_uuid,
                 session_id,
                 len(turn_items),
-                html_text[:500],
+                self._r38_log_text(state.route, html_text, 500),
             )
             return
         for sent in sent_messages:
@@ -11493,7 +11507,7 @@ class TelegramBot:
 
         logger.info(
             "[run_and_send] START route=%s msg=%s",
-            state.route, user_text[:80],
+            state.route, self._r38_log_text(state.route, user_text, 80),
         )
         _event_tap.emit_route("turn_start", self, state.route, state=state, trigger_message=trigger_message, schedule_id=triggered_schedule_id, text=user_text)
 
@@ -12098,7 +12112,7 @@ class TelegramBot:
         state.warning_sent = False
         self._clear_stop_latch(state, "user_message")
 
-        logger.info("Processing message from route %s: %s", route, user_text[:100])
+        logger.info("Processing message from route %s: %s", route, self._r38_log_text(route, user_text, 100))
 
         lock = self._get_route_lock(route)
         logger.info(

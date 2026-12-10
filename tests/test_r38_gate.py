@@ -351,3 +351,23 @@ async def test_b5_resume_marker(config):
         assert bot._r38_mode(CHILD) is None
     finally:
         running.cancel()
+
+
+# ------------------------------------------------------------------ verifier fixes (V2 B1, B3)
+
+
+def test_v2_log_text_withholds_marked_routes(config):
+    bot, _ = _setup(config, parent_model=HOSTED)
+    assert SENTINEL not in bot._r38_log_text(CHILD, f"x {SENTINEL}", 160)
+    assert bot._r38_log_text(CHILD, "abc", 2).startswith("<r38: 3 chars")
+    assert bot._r38_log_text(PARENT, "abcdef", 3) == "abc"
+
+
+def test_v2_read_gate_uses_task_record_when_state_not_loaded(config, monkeypatch):
+    bot, record = _setup(config, parent_model=HOSTED)
+    monkeypatch.setattr(bot, "_control_agent_state", lambda t, a: None)
+    monkeypatch.setattr(bot, "_resolve_team_worker_record",
+                        lambda team_name, agent_name: record if agent_name == record.agent_name else None)
+    gate = bot._make_inbox_read_gate(PARENT)
+    assert "R38" in gate({"team_name": record.team_name, "agent": record.agent_name})
+    assert gate({"team_name": record.team_name, "agent": "abcdef0123-other"}) is None
