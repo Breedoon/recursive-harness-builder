@@ -755,3 +755,41 @@ async def test_a_message_queued_during_the_resume_notice_is_kept_in_the_snapshot
         snap = bot._collect_maintenance_entries()  # handed over: the live route holds both, once
         assert [q.text for q in snap[0].queued] == ["arrived during notice", "queued before"]
         turns.release.set()
+
+
+@pytest.mark.asyncio
+async def test_existing_session_wake_keeps_saved_input_until_its_rows_are_written(config):
+    bot = _bot(config)
+    route = LOCAL[1]
+    state = _busy_child(bot, route, sid="s-existing", model=LOCAL_MODEL)
+    state.busy = False
+    bot._pending_resume_meta = (time.time() - 60, "maintenance")
+    bot._pending_resume_entries[route] = maint.ResumeEntry(
+        chat_id=route.chat_id, thread_id=route.thread_id, session_id="s-existing", is_local=True,
+        queued=[maint.QueuedEntry(text="queued before", telegram_message_id=4)],
+    )
+    bot._resolve_session_for_trigger = AsyncMock(return_value=(True, None))
+    snapshots = []
+
+    def snapshot_then_stop(*_args, **_kwargs):
+        snapshots.append(bot._collect_maintenance_entries())
+        raise RuntimeError("stop-here")
+
+    with patch.object(bot, "_bind_state_session", side_effect=snapshot_then_stop), patch.object(
+        bot, "_send_system_message", AsyncMock()
+    ), patch.object(bot, "_flush_turn", AsyncMock()):
+        try:
+            await bot._run_and_send(state=state, user_text="inbox wake", bot=MagicMock())
+        except Exception:
+            pass
+    # Turn started, no row written yet: the snapshot still carries the saved message.
+    [entry] = snapshots[0]
+    assert entry.session_id == "s-existing" and [q.text for q in entry.queued] == ["queued before"]
+    # The turn wrote no rows: still carried, and still owed to the route.
+    assert route in bot._superseded_resume_entries
+    assert [q.text for q in bot._collect_maintenance_entries()[0].queued] == ["queued before"]
+    # Once a turn's user row is in the transcript, it is no longer carried.
+    bot._clear_superseded_resume(route)
+    assert bot._collect_maintenance_entries() == [] or all(
+        q.text != "queued before" for e in bot._collect_maintenance_entries() for q in e.queued
+    )

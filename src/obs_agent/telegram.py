@@ -875,6 +875,9 @@ class TelegramBot:
         self._pending_resume_entries: dict[TelegramRoute, _maint.ResumeEntry] = {}
         # obs-113: set at the first TurnEnd of a paced local resume.
         self._resume_first_response: dict[TelegramRoute, asyncio.Event] = {}
+        # obs-113: resume entries a new turn took over, until that turn's rows
+        # (which carry them) are in the transcript.
+        self._superseded_resume_entries: dict[TelegramRoute, _maint.ResumeEntry] = {}
         self._registered_resume_marker: _maint.ResumeMarker | None = None
         # (requested_at, kind) of the resume in progress, for a superseded entry's note.
         self._pending_resume_meta: tuple[float, str] | None = None
@@ -2424,6 +2427,7 @@ class TelegramBot:
         # for its route. While its resume is being prepared the route is
         # already claimed (busy), but its queued input and original request
         # are not on the route yet, so the live entry would lose them.
+        entries = self._merge_superseded_resumes(entries)
         pending = self._pending_resume_snapshot({(e.chat_id, e.thread_id): e for e in entries})
         if pending:
             keys = {(e.chat_id, e.thread_id) for e in pending}
@@ -2483,6 +2487,37 @@ class TelegramBot:
         ]
         parts += [item.text for item in entry.queued]
         return "\n\n".join(parts)
+
+    def _clear_superseded_resume(self, route: TelegramRoute) -> None:
+        if self._superseded_resume_entries.pop(route, None) is not None:
+            logger.info("[maintenance_restart] superseded resume input is in the transcript route=%s", route)
+
+    def _merge_superseded_resumes(self, entries: list[_maint.ResumeEntry]) -> list[_maint.ResumeEntry]:
+        """obs-113: a turn that took over a resume carries its saved input until that is durable.
+
+        The live entry of the (busy) route gets the saved messages first and
+        the original request when it has none; an idle route (the turn ended
+        before writing a row) keeps the saved entry as it was.
+        """
+        if not self._superseded_resume_entries:
+            return entries
+        by_route = {(e.chat_id, e.thread_id): i for i, e in enumerate(entries)}
+        merged = list(entries)
+        for route, saved in list(self._superseded_resume_entries.items()):
+            if self._pending_resume_stopped(route, saved):
+                self._superseded_resume_entries.pop(route, None)
+                continue
+            index = by_route.get((route.chat_id, route.thread_id))
+            if index is None:
+                merged.append(_dc_replace(saved, queued=list(saved.queued)))
+                continue
+            live = merged[index]
+            seen = {item.telegram_message_id for item in saved.queued if item.telegram_message_id is not None}
+            queued = list(saved.queued) + [
+                item for item in live.queued if item.telegram_message_id is None or item.telegram_message_id not in seen
+            ]
+            merged[index] = _dc_replace(live, queued=queued, inflight_prompt=live.inflight_prompt or saved.inflight_prompt)
+        return merged
 
     def _register_pending_resumes(self, entries: list[_maint.ResumeEntry]) -> list[_maint.ResumeEntry]:
         """obs-113: one entry per route (first wins); a route already running a turn is left to it."""
@@ -6811,6 +6846,7 @@ class TelegramBot:
         "Resume the interrupted response", and the route is left out of crash and
         maintenance snapshots.
         """
+        self._superseded_resume_entries.pop(state.route, None)
         if self._pending_resume_entries.pop(state.route, None) is not None:
             # obs-113: a stop also cancels a restart resume still waiting its turn.
             logger.warning("[maintenance_restart] pending resume cancelled by a stop route=%s", state.route)
@@ -11019,8 +11055,13 @@ class TelegramBot:
         error_text: str | None = None
         state.busy = True
         state.hook_state.execution_active = True
-        superseded = self._pending_resume_entries.pop(state.route, None)
+        superseded = self._pending_resume_entries.pop(state.route, None) or self._superseded_resume_entries.get(
+            state.route
+        )
         if superseded is not None:
+            # Kept (and carried by snapshots) until this turn's rows are in the
+            # transcript; see _clear_superseded_resume.
+            self._superseded_resume_entries[state.route] = superseded
             # obs-113: the route has a turn again, so its waiting resume is
             # done. What the resume would have carried (the restart note, the
             # cut-off turn's original request, messages queued before the
@@ -11205,6 +11246,8 @@ class TelegramBot:
                         turn_items.clear()
                         trigger_status_ids.clear()
                         continue
+                    if event.jsonl_uuid and event.message_role == "user":
+                        self._clear_superseded_resume(state.route)
                     if (
                         event.jsonl_uuid
                         and event.message_role == "user"
@@ -11507,6 +11550,8 @@ class TelegramBot:
                     logger.debug("Failed to send completion summary in finally", exc_info=True)
             _event_tap.emit_route("turn_end", self, state.route, state=state, trigger_message=trigger_message, schedule_id=triggered_schedule_id, failed=failed, turns=turn_count, subtype=lambda: _event_tap.result_subtype(runner, failed=failed, interrupted=interrupt_discarded_count is not None), cli_runtime=lambda: _event_tap.cli_runtime(state), cli_path=lambda: _event_tap.cli_path(state), cost_usd=lambda: (state.hook_state.last_result_data or {}).get("total_cost_usd"))
 
+        if latest_turn_uuid:
+            self._clear_superseded_resume(state.route)
         if (
             not trigger_user_mapped
             and trigger_message is not None

@@ -326,8 +326,10 @@ Tests: `tests/test_freeze_guard.py` runs the real vault tool against isolated st
    `pending resume cleared: a turn started`) is handed what the resume would
    have carried: the restart note (with the cut-off turn's original request
    when there was no transcript yet) and the messages queued before the
-   restart, put in front of that turn's own input, so they are in its
-   transcript and in any snapshot exactly like its trigger. `/stop`, `/stop all` and `AgentTaskStop`
+   restart, put in front of that turn's own input. Until that turn's rows
+   are in the transcript, snapshots keep carrying the saved messages (and
+   original request) on the route, and a later turn on the route gets them
+   again if the first one wrote nothing. `/stop`, `/stop all` and `AgentTaskStop`
    on a waiting route cancel its resume (log `pending resume cancelled by a
    stop`). Messages that arrive while a resume is being prepared are kept in
    any snapshot taken meanwhile, after the saved ones. A failed resume
