@@ -484,6 +484,7 @@ class TestAgentTaskTools:
                 "hooks": None,
                 "inherit_hooks": False,
                 "allow_cold_wake": False,
+                "notify_parent_on_completion": True,
             }
         )
         assert "AgentTask launched." in result["content"][0]["text"]
