@@ -341,6 +341,30 @@ Tests: `tests/test_freeze_guard.py` runs the real vault tool against isolated st
    turn starts can still resume it once more (bounded by the crash-loop
    guard below); and a route that crashes during resume preparation keeps
    its previous crash count.
+   **Kept input of routes that are not resumed (vault-b22t.5, 2026-12-10).**
+   Every marker, crash snapshot and `/shutdown_autoresume` checkpoint also
+   lists, under `kept`, each route that is not resumed but holds queued input:
+   notices held at a `/stop`, input kept on a task-stopped (latched) route,
+   a stopped route still finishing its turn, input waiting on delivery backoff
+   or transport drain, and the batch a running turn's runner owns until
+   `query()` accepts it (resumed routes carry that batch in their own entry).
+   On startup, before any resume, turn or snapshot, `kept` is put back on its
+   route (log `kept input restored route=… items=N held=N latched=…`): held
+   notices are held again, a latched route is latched again, and inbox notices
+   are marked announced so the inbox poller does not announce the same teammate
+   message again. No turn is started for it; it waits exactly as it would have
+   without the restart (a person's message is delivered by the ordinary
+   background delivery, held and latched input goes with the next input).
+   Delivered input leaves the route, so a later restart cannot carry it twice;
+   while a maintenance restart is pending no idle delivery starts. The crash
+   snapshot is rewritten at once when queued input is handed to the model
+   (`queue_delivered`) and when a turn ends with input kept
+   (`snapshot refreshed reason=…`), and its writer logs `kept_routes=N` on its
+   first write. Limits: input that reaches an idle, stopped route without a
+   turn end (a callback to a latched agent) is in the crash snapshot only at
+   the next 15 s write; a plain restart or a crash snapshot older than the
+   resume window still drops it, like the resume itself; an older daemon
+   (rollback) ignores `kept`.
 9. **Crash-loop guard:** a turn already crash-resumed
    `OBS_CRASH_RESUME_MAX_CONSECUTIVE` times in a row (default 2) is not resumed
    again, and the log says so. The count resets when the resumed turn ends.
@@ -404,6 +428,7 @@ times on 2026-09-24/25 (vault-u3b.73).
 - The crash snapshot can be up to 15 s old. A turn that ended in those seconds
   is resumed once and told it may already have finished.
 - Idle agents need nothing: they are restored and wake on their next message.
+  Input waiting on them is carried by `kept` (startup step 8).
 - An owed late callback (startup step 7) can arrive long after the parent
   moved on, because a child's record stays `launched` until a run of it
   finishes. That includes children cut off by earlier crashes: on the first

@@ -60,7 +60,10 @@ removed from the queue. A successful hook receipt did not prove message delivery
   anything arriving after the stop wakes the agent as before. A latched task
   stop still delivers nothing until explicit new input. A `reset_session`
   schedule fire carries queued input into the fresh session as its first input
-  (obs-16), with reply targets dropped. Ordinary
+  (obs-16), with reply targets dropped. Kept input of an idle or stopped
+  route survives a maintenance restart, a crash restart and a
+  `/shutdown_autoresume` (vault-b22t.5; `docs/maintenance-restart.md`,
+  startup step 8). Ordinary
   failure/shutdown cancellation retains unaccepted work.
   When the latest queued message targets a reply, the batch and its metadata stay
   pending for the adapter's existing latest-message routing policy.
