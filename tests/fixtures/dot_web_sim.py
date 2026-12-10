@@ -54,6 +54,7 @@ def main() -> int:
     send.add_argument("--detach", action="store_true", required=True)
     collect = sub.add_parser("collect")
     collect.add_argument("--response-file", required=True)
+    collect.add_argument("--expected-pending-sha256")
     clear = sub.add_parser("clear-pending")
     clear.add_argument("--expected-pending-sha256", required=True)
     args = parser.parse_args()
@@ -108,6 +109,9 @@ def main() -> int:
         elif args.operation == "collect":
             if outstanding is None:
                 receipt.update(result="blocked", error="dot-pending-missing")
+                return 1
+            if args.expected_pending_sha256 and receipt["pending_turn"]["sha256"] != args.expected_pending_sha256:
+                receipt.update(result="blocked", error="pending-sha256-mismatch")
                 return 1
             owner = [m for m in thread if m["role"] == "user" and m["text"] == outstanding["prompt"]
                      and m["id"] not in outstanding["baseline_ids"]][-1]

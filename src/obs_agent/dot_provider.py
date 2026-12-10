@@ -184,8 +184,10 @@ class DotProvider:
         if current != marker:
             return ProviderResult("unknown", {"reason": "another-turn-pending"})
         receipt = job / ("collect-" + str(len(earlier_receipts)).zfill(4) + ".json")
+        # The helper re-checks the marker under the account mutex (dot-web v2.37), so a turn swapped in
+        # after the check above is refused untouched instead of being collected and cleared.
         code = await self.runner(self._command(binding, receipt, "collect", "--response-file", str(job / "response.txt"),
-                                               timeout=self.collect_timeout), None)
+                                               "--expected-pending-sha256", marker, timeout=self.collect_timeout), None)
         result = self._receipt(receipt)
         if code == COLLECT_PENDING and result and result.get("result") == "pending":
             if result.get("pending_turn", {}).get("sha256") != marker:
@@ -211,6 +213,8 @@ class DotProvider:
         if result and result.get("result") == "complete":
             # The helper exits 1 when only its window cleanup failed; the answer it wrote is still ours to verify.
             return self._completed(job, result, marker) or ProviderResult("unknown", {"reason": "collection-unconfirmed"})
+        if code != 0 and result and result.get("error") == "pending-sha256-mismatch":
+            return ProviderResult("unknown", {"reason": "another-turn-pending"})
         if code != 0 and result and result.get("error") == "mutex-busy":
             return ProviderResult("pending", {"reason": "mutex-busy"})
         if code != 0:

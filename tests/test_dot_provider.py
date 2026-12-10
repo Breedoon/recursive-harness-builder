@@ -225,3 +225,12 @@ def test_answer_survives_a_failed_window_cleanup(rig):
     provider.runner = dirty_cleanup
     result = asyncio.run(provider.collect(binding, message, emit))
     assert result.state == "completed" and result.payload["text"] == "answer"
+
+
+def test_collect_passes_the_expected_marker_to_the_helper(rig):
+    provider, runner, binding, message, events, emit = rig
+    asyncio.run(provider.send(binding, message, emit))
+    marker = runner.marker()
+    asyncio.run(provider.collect(binding, message, emit))
+    argv = runner.calls[-1][0]
+    assert argv[argv.index("--expected-pending-sha256") + 1] == marker
