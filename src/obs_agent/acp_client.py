@@ -74,61 +74,115 @@ def workspace_for(agent_name: str | None) -> Path:
 
 
 class PermissionPolicy:
-    """OBS's answer to an Antigravity tool permission request."""
+    """OBS's answer to an Antigravity tool permission request.
 
-    def __init__(self, vault: Path, workspace: Path):
+    Each request is mapped to the Claude tool call it amounts to (Bash, Read, Grep, Write or the
+    ``mcp__obs-agent__*`` tool) and run through the same PreToolUse hooks the vault's
+    ``.claude/settings.json`` gives Claude agents for that tool (recording privacy, freeze,
+    shared-checkout, locked-file, launch and limits guards). Hooks with the catch-all ``*`` matcher
+    measure Claude sessions (reserve, checkpoint) and are not run. As in Claude Code, exit 2 or a
+    ``deny`` decision refuses; any other outcome lets the call through.
+    """
+
+    def __init__(self, vault: Path, workspace: Path, identity: dict[str, str] | None = None):
         self.vault = Path(vault)
         self.workspace = Path(workspace)
         self.guard = self.vault / _PRIVACY_GUARD
         self.login = agy_home()
+        self.identity = identity or {}
 
     def decide(self, tool_call: dict[str, Any]) -> str | None:
         """Return a refusal reason, or None to allow."""
         text = json.dumps(tool_call, ensure_ascii=False)
+        name = str(tool_call.get("name") or "")
+        raw = tool_call.get("rawInput") or tool_call.get("args") or {}
         if _is_obs_tool(tool_call):
-            return None
+            tool = name.split("_", 2)[-1] if name.startswith("mcp_obs_") else name.split("_")[-1]
+            return self._hooks(f"mcp__obs-agent__{tool}", raw if isinstance(raw, dict) else {}, str(self.workspace))
         if str(self.login) in text or any(marker in text for marker in _LOGIN_MARKERS) or text.rstrip('"').endswith("~"):
             return "the Antigravity login is off limits (paths through ~, $HOME, .gemini or .config/antigravity are refused)"
         kind = str(tool_call.get("kind") or "")
-        name = str(tool_call.get("name") or "")
-        raw = tool_call.get("rawInput") or tool_call.get("args") or {}
         paths = [str(loc.get("path")) for loc in tool_call.get("locations") or [] if loc.get("path")]
         if kind == "execute":
             command = str(raw.get("CommandLine") or raw.get("command") or "")
             cwd = str(raw.get("Cwd") or raw.get("cwd") or self.workspace)
-            return self._guard("Bash", {"command": command}, cwd) if command else "command not readable"
+            return self._hooks("Bash", {"command": command}, cwd) if command else "command not readable"
         if kind in ("read", "search"):
             searching = kind == "search" or any(w in name for w in ("grep", "search", "find", "list", "glob"))
             for path in paths or [str(raw.get("Path") or raw.get("path") or "")]:
                 if not path:
                     return "read target not readable"
                 if searching:
-                    reason = self._guard("Bash", {"command": f"grep -r -- x {_quote(path)}"}, str(self.workspace))
+                    reason = self._hooks("Grep", {"pattern": ".", "path": path, "output_mode": "content"},
+                                         str(self.workspace))
                 else:
-                    reason = self._guard("Read", {"file_path": path}, str(self.workspace))
+                    reason = self._hooks("Read", {"file_path": path}, str(self.workspace))
                 if reason:
                     return reason
             return None
-        # Edits, deletes, moves and anything else: every path it names, as a read would be judged,
-        # so nothing personal can be moved or copied into the workspace (where reads never ask).
+        # Edits, deletes, moves and anything else: every path it names is judged as a read (so
+        # nothing personal is moved or copied into the workspace, where reads never ask) and as a write.
         for path in paths + _paths_in(raw):
-            reason = self._guard("Read", {"file_path": path}, str(self.workspace))
+            reason = (self._hooks("Read", {"file_path": path}, str(self.workspace))
+                      or self._hooks("Write", {"file_path": path, "content": ""}, str(self.workspace)))
             if reason:
                 return reason
         return None
 
-    def _guard(self, tool: str, tool_input: dict[str, Any], cwd: str) -> str | None:
-        if not self.guard.is_file():
-            return "the recording-privacy guard is missing, so reads and commands outside the workspace are refused"
-        payload = json.dumps({"tool_name": tool, "tool_input": tool_input, "cwd": cwd})
+    def _settings_hooks(self, tool: str) -> list[str]:
         try:
-            done = subprocess.run(["python3", str(self.guard), "hook"], input=payload, capture_output=True,
-                                  text=True, timeout=30, env={**os.environ, "OPS_VAULT": str(self.vault)})
-        except (OSError, subprocess.TimeoutExpired):
-            return "the recording-privacy guard could not run"
-        if done.returncode == 0:
-            return None
-        return (done.stderr.strip().splitlines() or ["refused by the recording-privacy guard"])[0][:300]
+            settings = json.loads((self.vault / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        import re
+
+        commands = []
+        for entry in (settings.get("hooks") or {}).get("PreToolUse") or []:
+            matcher = str(entry.get("matcher") or "")
+            if matcher in ("", "*"):
+                continue
+            try:
+                if not re.fullmatch(matcher, tool):
+                    continue
+            except re.error:
+                continue
+            commands += [h["command"] for h in entry.get("hooks") or [] if h.get("type", "command") == "command"
+                         and h.get("command")]
+        return commands
+
+    def _hooks(self, tool: str, tool_input: dict[str, Any], cwd: str) -> str | None:
+        commands = self._settings_hooks(tool)
+        if tool in ("Bash", "Read", "Grep") and not self.guard.is_file():
+            return "the recording-privacy guard is missing, so reads and commands outside the workspace are refused"
+        if not commands and tool in ("Bash", "Read", "Grep"):
+            commands = [f"python3 {_quote(str(self.guard))} hook"]
+        payload = json.dumps({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input,
+                              "cwd": cwd, "session_id": self.identity.get("session_id") or "",
+                              "transcript_path": ""})
+        env = {**os.environ, "OPS_VAULT": str(self.vault), "CLAUDE_PROJECT_DIR": str(self.vault)}
+        for key, name in (("team", "CLAUDE_CODE_TEAM_NAME"), ("agent", "CLAUDE_CODE_AGENT_NAME")):
+            if self.identity.get(key):
+                env[name] = self.identity[key]
+        for command in commands:
+            try:
+                done = subprocess.run(["bash", "-c", command], input=payload, capture_output=True, text=True,
+                                      timeout=60, env=env, cwd=str(self.vault))
+            except (OSError, subprocess.TimeoutExpired):
+                if tool in ("Bash", "Read", "Grep"):
+                    return "a vault hook could not run, so this read or command is refused"
+                continue
+            if done.returncode == 2:
+                return (done.stderr.strip().splitlines() or ["refused by a vault hook"])[0][:300]
+            if done.returncode == 0 and done.stdout.strip().startswith("{"):
+                try:
+                    out = json.loads(done.stdout)
+                except ValueError:
+                    continue
+                specific = out.get("hookSpecificOutput") or {}
+                if specific.get("permissionDecision") == "deny" or out.get("decision") == "block":
+                    return str(specific.get("permissionDecisionReason") or out.get("reason")
+                               or "refused by a vault hook")[:300]
+        return None
 
 
 def _is_obs_tool(tool_call: dict[str, Any]) -> bool:
@@ -169,7 +223,8 @@ class AcpAgyClient:
         self.thought = thought_level(effort)
         self.vault = Path(vault)
         self.workspace = Path(workspace)
-        self.policy = PermissionPolicy(self.vault, self.workspace)
+        self.policy = PermissionPolicy(self.vault, self.workspace, identity={
+            "team": (obs_tools or {}).get("team", ""), "agent": (obs_tools or {}).get("agent", "")})
         self.env = {**os.environ, **env, "HOME": str(agy_home()), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
         for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH"):
             self.env.pop(name, None)
