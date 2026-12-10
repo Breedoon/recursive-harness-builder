@@ -599,6 +599,108 @@ class TestClientLifecycle:
                 await failing.get_client()
         assert events[0] == "acquired" and events[-1] == "released"
 
+    @staticmethod
+    def _starting_client(*, connect_exits_on_kill=True):
+        """A client whose CLI process is spawned but never answers initialize."""
+        import asyncio as _asyncio
+
+        class Proc:
+            pid = None          # never a real pid: the tree capture is skipped
+            returncode = None
+
+            def __init__(self):
+                self.killed = _asyncio.Event()
+
+            def kill(self):
+                self.returncode = -9
+                self.killed.set()
+
+            async def wait(self):
+                await self.killed.wait()
+                return self.returncode
+
+        proc = Proc()
+        client = AsyncMock()
+        client._transport = MagicMock()
+        client._transport._process = proc
+
+        async def connect(*a, **k):
+            await proc.killed.wait()
+            if connect_exits_on_kill:
+                raise RuntimeError("CLI exited during initialize")
+
+        async def hung_disconnect():
+            await _asyncio.sleep(3600)   # like SIGTERM + unbounded wait on a hung CLI
+
+        client.connect.side_effect = connect
+        client.disconnect.side_effect = hung_disconnect
+        return client, proc
+
+    @pytest.mark.asyncio
+    async def test_stop_during_cli_start_kills_it_and_releases_the_slot(self, config):
+        """vault-twd7d.3: a stop while the CLI is still starting ends the start and frees its cap slot."""
+        import asyncio as _asyncio
+        from obs_agent.session import SessionConnectStopped
+
+        mgr = SessionManager(config=config)
+        events = []
+
+        async def acquire():
+            events.append("acquired")
+            return lambda: events.append("released")
+
+        mgr.client_slot_acquirer = acquire
+        client, proc = self._starting_client()
+        with patch("obs_agent.session.ClaudeSDKClient", return_value=client), patch(
+            "obs_agent.session._CONNECT_ABORT_WAIT_SECONDS", 0.05
+        ):
+            task = _asyncio.create_task(mgr.get_client())
+            for _ in range(100):
+                if mgr._connecting_client is client:
+                    break
+                await _asyncio.sleep(0.01)
+            assert mgr._connecting_client is client and events == ["acquired"]
+            mgr.hook_state.stop_requested_at = 123.0
+            assert mgr.abort_connect_for_stop() is True
+            with pytest.raises(SessionConnectStopped):
+                await _asyncio.wait_for(task, timeout=2)
+        assert proc.returncode == -9
+        assert events == ["acquired", "released"]
+        assert mgr._connecting_client is None and mgr._client is None
+        assert mgr.abort_connect_for_stop() is False
+
+    @pytest.mark.asyncio
+    async def test_a_failed_start_is_reaped_within_bounds_even_if_disconnect_hangs(self, config):
+        """vault-twd7d.3: cleanup of a failed start kills the CLI and never waits without a limit."""
+        import asyncio as _asyncio
+
+        mgr = SessionManager(config=config)
+        events = []
+
+        async def acquire():
+            events.append("acquired")
+            return lambda: events.append("released")
+
+        mgr.client_slot_acquirer = acquire
+        client, proc = self._starting_client()
+        client.connect.side_effect = RuntimeError("initialize timed out")
+        with patch("obs_agent.session.ClaudeSDKClient", return_value=client), patch(
+            "obs_agent.session._CONNECT_ABORT_WAIT_SECONDS", 0.05
+        ), patch("obs_agent.session._CLIENT_CONNECT_RETRY_DELAY_SECONDS", 0):
+            with pytest.raises(RuntimeError):
+                await _asyncio.wait_for(mgr.get_client(), timeout=2)
+        assert proc.returncode == -9
+        assert events == ["acquired", "released"]
+
+    @pytest.mark.asyncio
+    async def test_a_stop_latched_before_the_turn_does_not_block_its_start(self, config):
+        """Only a stop that arrives during the start ends it; a latched one keeps today's behaviour."""
+        mgr = SessionManager(config=config)
+        mgr.hook_state.stop_requested_at = 50.0
+        mock_client = AsyncMock()
+        with patch("obs_agent.session.ClaudeSDKClient", return_value=mock_client):
+            assert await mgr.get_client() is mock_client
+
     @pytest.mark.asyncio
     async def test_get_client_passes_root_gpt_900k_budget_to_sdk(self, config):
         config.model = "gpt-5.4-mini"

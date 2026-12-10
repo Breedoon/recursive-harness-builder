@@ -152,6 +152,11 @@ def _is_cache_proxy_url(url: str, port: int) -> bool:
 _CLIENT_CONNECT_MAX_ATTEMPTS = 3
 _CLIENT_CONNECT_RETRY_DELAY_SECONDS = 1.0
 _CLIENT_CONNECT_ENV_LOCK = asyncio.Lock()
+_CONNECT_ABORT_WAIT_SECONDS = 2.0
+
+
+class SessionConnectStopped(Exception):
+    """A stop arrived while this turn waited for a CLI slot or its CLI was starting (vault-twd7d.3)."""
 
 
 class SessionManager:
@@ -168,6 +173,10 @@ class SessionManager:
         # vault-s40i5: set by the Telegram runtime; awaited before a new CLI starts and
         # returns a release callable. Holds the start while the live-process cap is full.
         self.client_slot_acquirer = None
+        # vault-twd7d.3: the client whose CLI is starting (spawned, not yet connected);
+        # a stop kills it through its own process handle so the start ends and its
+        # CLI-cap reservation is released.
+        self._connecting_client: ClaudeSDKClient | None = None
         self._session_id: str | None = None
         self._turn_priority_key = secrets.token_hex(16)
         # P0 2026-12-03: a turn for a direct human message never waits on the live-CLI cap.
@@ -844,32 +853,107 @@ class SessionManager:
                                 options.resume, receipt["overlay_count"], receipt.get("manifest_path"),
                                 LOADED_SOURCE_SHA256, receipt["loaded_sources"])
         scrub_auth_env = is_claude_model(options.model)
+        # vault-twd7d.3: only a stop that arrives during this start ends it; a latched
+        # stop already set when the turn began keeps its existing behaviour.
+        entry_stop = self.hook_state.stop_requested_at
+
+        def stopped() -> bool:
+            stamp = self.hook_state.stop_requested_at
+            return stamp is not None and stamp != entry_stop
+
         release_slot = await self.client_slot_acquirer() if self.client_slot_acquirer else None
         try:
-            return await self._connect_client_attempts(options=options, scrub_auth_env=scrub_auth_env)
+            if stopped():
+                raise SessionConnectStopped()
+            return await self._connect_client_attempts(
+                options=options, scrub_auth_env=scrub_auth_env, stopped=stopped,
+            )
         finally:
+            # Reached only after a failed or stopped start has killed and reaped its
+            # CLI (_abort_connecting_client), so the cap never undercounts a live one.
             if release_slot is not None:
                 release_slot()
 
+    def abort_connect_for_stop(self) -> bool:
+        """Kill the CLI of a start still connecting, through its own process handle.
+
+        The SDK's ``connect`` then fails and ``_connect_client_attempts`` reaps it.
+        Returns True when a live starting CLI was signalled (vault-twd7d.3).
+        """
+        client = self._connecting_client
+        if client is None:
+            return False
+        return self._kill_connecting_process(client)
+
+    @staticmethod
+    def _kill_connecting_process(client: ClaudeSDKClient) -> bool:
+        process = getattr(getattr(client, "_transport", None), "_process", None)
+        if process is None or getattr(process, "returncode", None) is not None:
+            return False
+        pid = getattr(process, "pid", None)
+        # The handle is not yet reaped, so its pid cannot have been reused: the tree
+        # read from it now belongs to this CLI (its MCP servers included).
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
+            try:
+                from obs_agent import maintenance_restart as _maint
+
+                _maint.kill_process_identities(_maint.capture_process_tree(pid))
+            except (OSError, ValueError):
+                logger.debug("[connect_abort] no process tree for pid=%s", pid, exc_info=True)
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        except Exception:
+            logger.debug("[connect_abort] kill failed", exc_info=True)
+            return False
+        return True
+
+    async def _abort_connecting_client(self, client: ClaudeSDKClient) -> None:
+        """Bounded teardown of a start that failed or was stopped (vault-twd7d.3).
+
+        ``client.disconnect()`` alone sends SIGTERM and waits without a limit, so a
+        hung or stopped CLI kept the start, and its CLI-cap reservation, forever.
+        """
+        process = getattr(getattr(client, "_transport", None), "_process", None)
+        if self._kill_connecting_process(client) and process is not None:
+            try:
+                await asyncio.wait_for(process.wait(), timeout=_CONNECT_ABORT_WAIT_SECONDS)
+            except Exception:
+                logger.warning("[connect_abort] starting CLI did not exit within %.0fs", _CONNECT_ABORT_WAIT_SECONDS)
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=_CONNECT_ABORT_WAIT_SECONDS)
+        except BaseException:
+            logger.debug("Error during failed client cleanup", exc_info=True)
+
     async def _connect_client_attempts(
-        self, *, options: ClaudeAgentOptions, scrub_auth_env: bool,
+        self, *, options: ClaudeAgentOptions, scrub_auth_env: bool, stopped=lambda: False,
     ) -> ClaudeSDKClient:
         last_error: Exception | None = None
         for attempt in range(1, _CLIENT_CONNECT_MAX_ATTEMPTS + 1):
+            if stopped():
+                raise SessionConnectStopped()
             client = ClaudeSDKClient(options)
             try:
                 async with _CLIENT_CONNECT_ENV_LOCK:
+                    if stopped():
+                        raise SessionConnectStopped()
+                    self._connecting_client = client
                     if scrub_auth_env:
                         with _scrub_process_env(_ANTHROPIC_AUTH_ENV_KEYS):
                             await asyncio.create_task(client.connect())
                     else:
                         await asyncio.create_task(client.connect())
+            except SessionConnectStopped:
+                raise
+            except asyncio.CancelledError:
+                await self._abort_connecting_client(client)
+                raise
             except Exception as exc:
                 last_error = exc
-                try:
-                    await client.disconnect()
-                except Exception:
-                    logger.debug("Error during failed client cleanup", exc_info=True)
+                await self._abort_connecting_client(client)
+                if stopped():
+                    raise SessionConnectStopped() from exc
                 if attempt >= _CLIENT_CONNECT_MAX_ATTEMPTS:
                     break
                 logger.warning(
@@ -880,6 +964,13 @@ class SessionManager:
                 )
                 await asyncio.sleep(_CLIENT_CONNECT_RETRY_DELAY_SECONDS)
                 continue
+            finally:
+                if self._connecting_client is client:
+                    self._connecting_client = None
+            if stopped():
+                # The stop came as connect returned: this CLI never serves the turn.
+                await self._abort_connecting_client(client)
+                raise SessionConnectStopped()
             self._client = client
             self._connected = True
             _raise_cli_oom_score(client)

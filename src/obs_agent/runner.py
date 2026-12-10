@@ -38,7 +38,7 @@ from obs_agent.events import StatusEvent, summarize_tool_use
 from obs_agent.hooks import DEFAULT_COMPACTION_HANDOFF_PROMPT, HookState
 from obs_agent.metrics import log_result
 from obs_agent.queueing import QueuedMessage, coerce_queued_message, first_routing_group, queued_texts
-from obs_agent.session import SessionManager
+from obs_agent.session import SessionConnectStopped, SessionManager
 
 if TYPE_CHECKING:
     from obs_agent.config import OBSConfig
@@ -137,7 +137,7 @@ def _is_recoverable(exc: BaseException) -> bool:
     """
     from obs_agent.agy_client import AgyError
 
-    if isinstance(exc, (CLINotFoundError, AgyError)):
+    if isinstance(exc, (CLINotFoundError, AgyError, SessionConnectStopped)):
         return False
     return True
 
@@ -521,6 +521,8 @@ class ConversationRunner:
             logger.warning("Stream error, attempting reconnect: %s", exc)
             try:
                 self._client = await self._session_mgr.reconnect()
+            except SessionConnectStopped:
+                raise
             except Exception:
                 logger.warning(
                     "Reconnect failed (no session_id?), falling back to fresh session",
@@ -529,6 +531,8 @@ class ConversationRunner:
                 await self._session_mgr.disconnect()
                 try:
                     self._client = await self._session_mgr.get_client()
+                except SessionConnectStopped:
+                    raise
                 except Exception:
                     logger.error("Fresh session also failed", exc_info=True)
                     raise exc from None
@@ -550,6 +554,8 @@ class ConversationRunner:
             logger.warning("Error sending query, attempting reconnect: %s", exc)
             try:
                 self._client = await self._session_mgr.reconnect()
+            except SessionConnectStopped:
+                raise
             except Exception:
                 logger.warning(
                     "Reconnect failed (no session_id?), falling back to fresh session",
@@ -558,6 +564,8 @@ class ConversationRunner:
                 await self._session_mgr.disconnect()
                 try:
                     self._client = await self._session_mgr.get_client()
+                except SessionConnectStopped:
+                    raise
                 except Exception:
                     logger.error("Fresh session also failed", exc_info=True)
                     raise exc from None

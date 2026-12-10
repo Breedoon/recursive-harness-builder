@@ -76,7 +76,7 @@ from obs_agent.lineage import (
 )
 from obs_agent.queueing import QueuedMessage, coerce_queued_message
 from obs_agent.runner import ConversationRunner, DoneEvent, TextEvent, TurnEndEvent
-from obs_agent.session import SessionManager
+from obs_agent.session import SessionConnectStopped, SessionManager
 from obs_agent.session_info import (
     SessionViewContext, build_session_info, format_session_info_lines, session_context_window,
 )
@@ -3793,8 +3793,14 @@ class TelegramBot:
         overflow_reserved = False
         waited_since: float | None = None
         overflow_refusal_logged = False
+        entry_stop = state.hook_state.stop_requested_at
         try:
             while True:
+                stop = state.hook_state.stop_requested_at
+                if stop is not None and stop != entry_stop:
+                    # vault-twd7d.3: a start stopped while it waits takes no slot.
+                    logger.info("[cli_cap] start on route=%s stopped while waiting", state.route)
+                    raise SessionConnectStopped()
                 if getattr(state.session_manager, "turn_direct_human", False):
                     active = sum(
                         1 for other in self._states_by_route.values()
@@ -7082,6 +7088,10 @@ class TelegramBot:
             return
         stamp = time.time() if stamp is None else stamp
         state.hook_state.stop_requested_at = stamp
+        # vault-twd7d.3: a CLI still starting has no client yet for the escalation below;
+        # kill it through its own handle so the start ends and releases its cap slot.
+        if state.session_manager.abort_connect_for_stop():
+            logger.warning("[task_stop] killed a CLI still starting route=%s", state.route)
         grace = _stop_kill_grace_seconds()
         if grace <= 0:
             return
@@ -11838,6 +11848,10 @@ class TelegramBot:
                     )
                 completion_sent = True
 
+        except SessionConnectStopped:
+            # vault-twd7d.3: stopped while waiting for a CLI slot or while its CLI started;
+            # the start was killed and its slot released. Nothing to report as an error.
+            logger.info("[run_and_send] stopped before the CLI connected route=%s", state.route)
         except Exception as exc:
             logger.exception("Error in ConversationRunner")
 
