@@ -922,10 +922,31 @@ class SessionManager:
                 logger.info("Cache window expired, reconnecting")
                 await self._disconnect_unlocked()
 
-            # Gemini's official CLI is initially supported only for fresh,
-            # reasoning-only sessions. Never replay a Claude JSONL as agy history.
+            # Gemini 4 runs over Antigravity's ACP server with its own tools, resuming
+            # its own conversation by id (ops-826.4). Never replay a Claude JSONL as
+            # Antigravity history.
+            from obs_agent.acp_client import AcpAgyClient, is_acp_model, workspace_for
             from obs_agent.agy_client import AgyClient, AgyError, is_agy_model
 
+            if is_acp_model(self.effective_model):
+                if self.user_hooks or self.explicit_env_overrides:
+                    raise AgyError("Antigravity does not yet support OBS user hooks or env overrides")
+                client = AcpAgyClient(
+                    self.effective_model, self.effective_effort, vault=self.config.vault_path,
+                    workspace=workspace_for(self._sdk_env_overrides.get("CLAUDE_CODE_AGENT_NAME")),
+                    env=self._sdk_env_overrides, resume_session_id=self._session_id,
+                )
+                try:
+                    await client.connect()
+                except Exception as exc:
+                    raise AgyError(f"Antigravity connection failed: {exc}") from exc
+                self._client = client
+                self._connected = True
+                self.hook_state.client_interrupter = client.interrupt
+                self._entry_file_context_pending = self._session_id is None
+                return client
+
+            # Gemini 3.8 Flash's headless CLI route stays fresh and reasoning-only.
             if is_agy_model(self.effective_model):
                 if self._session_id is not None:
                     raise AgyError("Antigravity session resume is not yet supported by OBS")

@@ -70,7 +70,12 @@ MODEL_RESOLUTION: dict[str, str] = {
     "openai": "gpt-6.1-terra",
     "chatgpt": "gpt-6.1-terra",
     # Google tiers
-    "gemini": "gemini-3.8-flash-high",
+    # Gemini 4 Hydrogen with Antigravity's own tools over ACP (ops-826.4; Daniel
+    # 2026-12-01 916de1e9:926c3632: "not just reasoning only"). Flash stays reachable
+    # by its own alias.
+    "gemini": "gemini-4-hydrogen",
+    "hydrogen": "gemini-4-hydrogen",
+    "gemini-4": "gemini-4-hydrogen",
     "gemini-pro": "gemini-3.1-pro-preview",
     "gemini-flash": "gemini-3.8-flash-high",
     # Local durable aliases. The 3090 names (local-qwen, qwen-27b) and the Spark

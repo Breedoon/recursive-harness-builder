@@ -11,7 +11,14 @@ from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, Tex
 
 AGY_BINARY = "/workspace/runtime/antigravity-cli/antigravity"
 AGY_HOME = "/workspace/runtime/antigravity-cli/home"
-AGY_MODELS = {"gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high"}
+# Gemini 3.8 Flash runs reasoning-only through this headless adapter; Gemini 4 models run
+# with tools over ACP (obs_agent.acp_client). AgentTask accepts both sets.
+AGY_MODELS = {"gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high", "gemini-4-hydrogen"}
+
+
+def agy_home() -> Path:
+    """The Antigravity login home; ``OBS_AGY_HOME`` points an isolated test lane at its own copy."""
+    return Path(os.environ.get("OBS_AGY_HOME") or AGY_HOME)
 
 
 def is_agy_model(model: str) -> bool:
@@ -35,10 +42,10 @@ class AgyClient:
         from obs_agent.config import parse_context_suffix, resolve_model
 
         self.model = parse_context_suffix(resolve_model(model))[0].lower()
-        if self.model not in AGY_MODELS:
+        if self.model not in AGY_MODELS or not self.model.startswith("gemini-3.8-flash"):
             raise AgyError(f"Gemini model {self.model!r} is not available in the verified Antigravity account")
         self.cwd = cwd
-        self.env = {**os.environ, **env, "HOME": AGY_HOME, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+        self.env = {**os.environ, **env, "HOME": str(agy_home()), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
         for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH"):
             self.env.pop(name, None)
         self.process: asyncio.subprocess.Process | None = None

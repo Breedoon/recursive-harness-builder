@@ -1,0 +1,380 @@
+"""Antigravity (Gemini 4) OBS sessions over the official Agent Client Protocol (ops-826.4).
+
+One ``antigravity acp`` stdio process serves one OBS session. The Antigravity session id
+is the OBS session id, so OBS's own route state carries it across idle disconnects and
+restarts and ``session/load`` resumes the same conversation in a fresh process.
+
+Tools are Antigravity's own (file read/write, shell). Reads inside the session workspace
+run without asking; everything else (reads outside it, edits, commands) asks the client
+first, and OBS answers from a fixed policy: refused when the recording-privacy guard
+(R38) refuses the equivalent Claude tool call or when it touches the Antigravity login,
+allowed otherwise.
+
+Messages are read by one reader in wire order, so a ``session/update`` that arrives before
+the ``session/prompt`` response always belongs to that turn. Updates that arrive while no
+turn is open (the history replay of ``session/load``, or anything after a response) are
+dropped and counted, never attributed to the next turn.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from claude_agent_sdk import AssistantMessage, SystemMessage, TextBlock
+
+from obs_agent.agy_client import AGY_BINARY, AgyError, AgyResultMessage, agy_home
+
+logger = logging.getLogger(__name__)
+
+ACP_MODELS = {"gemini-4-hydrogen"}
+_THOUGHT_LEVELS = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh", "auto": "high"}
+_PRIVACY_GUARD = "Projects/Personal Projects/Agentic/Agent Operations/scripts/ops/recording_privacy.py"
+_RPC_TIMEOUT = 120.0
+
+
+def is_acp_model(model: str) -> bool:
+    from obs_agent.config import parse_context_suffix, resolve_model
+
+    return parse_context_suffix(resolve_model(model))[0].lower() in ACP_MODELS
+
+
+def thought_level(effort: str) -> str:
+    level = _THOUGHT_LEVELS.get((effort or "auto").strip().lower())
+    if level is None:
+        raise AgyError(f"Gemini 4 has no thinking level for effort {effort!r}")
+    return level
+
+
+def workspace_for(agent_name: str | None) -> Path:
+    name = "".join(c if c.isalnum() or c in "-_." else "-" for c in (agent_name or "default"))[:120] or "default"
+    root = Path(os.environ.get("OBS_AGY_WORKSPACES") or Path.home() / ".obs-agy" / "workspaces")
+    path = root / name
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+class PermissionPolicy:
+    """OBS's answer to an Antigravity tool permission request."""
+
+    def __init__(self, vault: Path, workspace: Path):
+        self.vault = Path(vault)
+        self.workspace = Path(workspace)
+        self.guard = self.vault / _PRIVACY_GUARD
+        self.login = agy_home()
+
+    def decide(self, tool_call: dict[str, Any]) -> str | None:
+        """Return a refusal reason, or None to allow."""
+        text = json.dumps(tool_call, ensure_ascii=False)
+        if str(self.login) in text or "antigravity-oauth-token" in text or "credential-user-scope" in text:
+            return "the Antigravity login is off limits"
+        kind = str(tool_call.get("kind") or "")
+        name = str(tool_call.get("name") or "")
+        raw = tool_call.get("rawInput") or tool_call.get("args") or {}
+        paths = [str(loc.get("path")) for loc in tool_call.get("locations") or [] if loc.get("path")]
+        if kind == "execute":
+            command = str(raw.get("CommandLine") or raw.get("command") or "")
+            cwd = str(raw.get("Cwd") or raw.get("cwd") or self.workspace)
+            return self._guard("Bash", {"command": command}, cwd) if command else "command not readable"
+        if kind in ("read", "search"):
+            searching = kind == "search" or any(w in name for w in ("grep", "search", "find", "list", "glob"))
+            for path in paths or [str(raw.get("Path") or raw.get("path") or "")]:
+                if not path:
+                    return "read target not readable"
+                if searching:
+                    reason = self._guard("Bash", {"command": f"grep -r -- x {_quote(path)}"}, str(self.workspace))
+                else:
+                    reason = self._guard("Read", {"file_path": path}, str(self.workspace))
+                if reason:
+                    return reason
+        return None
+
+    def _guard(self, tool: str, tool_input: dict[str, Any], cwd: str) -> str | None:
+        if not self.guard.is_file():
+            return "the recording-privacy guard is missing, so reads and commands outside the workspace are refused"
+        payload = json.dumps({"tool_name": tool, "tool_input": tool_input, "cwd": cwd})
+        try:
+            done = subprocess.run(["python3", str(self.guard), "hook"], input=payload, capture_output=True,
+                                  text=True, timeout=30, env={**os.environ, "OPS_VAULT": str(self.vault)})
+        except (OSError, subprocess.TimeoutExpired):
+            return "the recording-privacy guard could not run"
+        if done.returncode == 0:
+            return None
+        return (done.stderr.strip().splitlines() or ["refused by the recording-privacy guard"])[0][:300]
+
+
+def _quote(path: str) -> str:
+    return "'" + path.replace("'", "'\\''") + "'"
+
+
+class AcpAgyClient:
+    """An OBS session backed by one Antigravity ACP conversation (fresh or resumed)."""
+
+    def __init__(self, model: str, effort: str, *, vault: Path, workspace: Path, env: dict[str, str],
+                 resume_session_id: str | None = None):
+        from obs_agent.config import parse_context_suffix, resolve_model
+
+        self.model = parse_context_suffix(resolve_model(model))[0].lower()
+        if self.model not in ACP_MODELS:
+            raise AgyError(f"Gemini model {self.model!r} is not served over ACP")
+        self.thought = thought_level(effort)
+        self.vault = Path(vault)
+        self.workspace = Path(workspace)
+        self.policy = PermissionPolicy(self.vault, self.workspace)
+        self.env = {**os.environ, **env, "HOME": str(agy_home()), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+        for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH"):
+            self.env.pop(name, None)
+        self.resume_session_id = resume_session_id
+        self.session_id: str | None = None
+        self.process: asyncio.subprocess.Process | None = None
+        self._reader: asyncio.Task | None = None
+        self._pending: dict[int, asyncio.Future] = {}
+        self._seq = 0
+        self._turn: asyncio.Queue | None = None
+        self._turn_id: int | None = None
+        self._current: asyncio.Queue | None = None
+        self._denied: list[str] = []
+        self._first_response = True
+        self.dropped_updates = 0
+        self._noted = False
+
+    # -- wire ---------------------------------------------------------------
+    async def _send(self, value: dict[str, Any]) -> None:
+        if self.process is None or self.process.stdin is None or self.process.returncode is not None:
+            raise AgyError("Antigravity session is not running")
+        try:
+            self.process.stdin.write((json.dumps(value) + "\n").encode())
+            await self.process.stdin.drain()
+        except (OSError, RuntimeError) as exc:
+            raise AgyError("Antigravity input stream failed") from exc
+
+    async def _request_start(self, method: str, params: dict[str, Any]) -> tuple[int, asyncio.Future]:
+        self._seq += 1
+        rid = self._seq
+        future = asyncio.get_running_loop().create_future()
+        self._pending[rid] = future
+        await self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        return rid, future
+
+    async def _request(self, method: str, params: dict[str, Any], timeout: float = _RPC_TIMEOUT) -> dict[str, Any]:
+        rid, future = await self._request_start(method, params)
+        try:
+            response = await asyncio.wait_for(future, timeout)
+        finally:
+            self._pending.pop(rid, None)
+        if "error" in response:
+            raise AgyError(f"Antigravity {method} failed: {response['error'].get('message', 'error')}")
+        return response.get("result") or {}
+
+    async def _read_loop(self) -> None:
+        assert self.process is not None and self.process.stdout is not None
+        try:
+            while line := await self.process.stdout.readline():
+                try:
+                    message = json.loads(line)
+                except (ValueError, UnicodeDecodeError):
+                    logger.warning("[acp] malformed line from Antigravity dropped")
+                    continue
+                method = message.get("method")
+                if method is None:
+                    future = self._pending.get(message.get("id"))
+                    if future is not None and not future.done():
+                        future.set_result(message)
+                    if self._turn is not None and message.get("id") == self._turn_id:
+                        self._turn.put_nowait(("end", message))
+                        self._turn, self._turn_id = None, None
+                elif method == "session/update":
+                    if self._turn is not None:
+                        self._turn.put_nowait(("update", (message.get("params") or {}).get("update") or {}))
+                    else:
+                        self.dropped_updates += 1
+                elif method == "session/request_permission":
+                    await self._answer_permission(message)
+                elif "id" in message:
+                    await self._send({"jsonrpc": "2.0", "id": message["id"],
+                                      "error": {"code": -32601, "message": "not offered by OBS"}})
+        except AgyError:
+            logger.warning("[acp] reply to Antigravity failed; reader stopping")
+        finally:
+            closed = {"error": {"message": "Antigravity exited"}}
+            for future in self._pending.values():
+                if not future.done():
+                    future.set_result(closed)
+            if self._turn is not None:
+                self._turn.put_nowait(("end", closed))
+                self._turn, self._turn_id = None, None
+
+    async def _answer_permission(self, message: dict[str, Any]) -> None:
+        params = message.get("params") or {}
+        tool_call = params.get("toolCall") or {}
+        options = params.get("options") or []
+        try:
+            reason = await asyncio.to_thread(self.policy.decide, tool_call)
+        except Exception:  # fail closed
+            logger.exception("[acp] permission policy failed")
+            reason = "the OBS permission check failed"
+        want = "reject_once" if reason else "allow_once"
+        option = next((o for o in options if o.get("kind") == want), None)
+        if reason:
+            title = str(tool_call.get("title") or tool_call.get("name") or "a tool call")[:120]
+            self._denied.append(f"{title}: {reason}")
+        outcome = ({"outcome": "selected", "optionId": option["optionId"]} if option else {"outcome": "cancelled"})
+        logger.info("[acp] permission %s %s -> %s", tool_call.get("kind"), tool_call.get("name"),
+                    "deny" if reason else "allow")
+        await self._send({"jsonrpc": "2.0", "id": message["id"], "result": {"outcome": outcome}})
+
+    # -- session ------------------------------------------------------------
+    async def connect(self) -> None:
+        self.process = await asyncio.create_subprocess_exec(
+            AGY_BINARY, "acp", "--stdio", "--disable-telemetry",
+            cwd=str(self.workspace), env=self.env, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=16 * 1024 * 1024,
+        )
+        self._reader = asyncio.create_task(self._read_loop())
+        try:
+            init = await self._request("initialize", {
+                "protocolVersion": 1,
+                "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+                "clientInfo": {"name": "obs", "version": "1"},
+            })
+            if init.get("protocolVersion") != 1:
+                raise AgyError("Antigravity speaks a different ACP version")
+            params = {"cwd": str(self.workspace), "mcpServers": []}
+            if self.resume_session_id:
+                session = await self._request("session/load", {**params, "sessionId": self.resume_session_id})
+                session_id = self.resume_session_id
+            else:
+                session = await self._request("session/new", params)
+                session_id = session.get("sessionId")
+            if not session_id:
+                raise AgyError("Antigravity returned no session id")
+            self.session_id = session_id
+            await self._select("model", self.model, session)
+            await self._select("thought_level", self.thought, session)
+        except BaseException:
+            await self.disconnect()
+            raise
+
+    async def _select(self, category: str, value: str, session: dict[str, Any]) -> None:
+        options = [o for o in session.get("configOptions") or [] if o.get("category") == category]
+        if len(options) != 1:
+            raise AgyError(f"Antigravity offers no single {category} setting")
+        if options[0].get("currentValue") == value:
+            return
+        changed = await self._request("session/set_config_option", {
+            "sessionId": self.session_id, "configId": options[0]["id"], "value": value})
+        if not any(o.get("id") == options[0]["id"] and o.get("currentValue") == value
+                   for o in changed.get("configOptions") or []):
+            raise AgyError(f"Antigravity did not confirm {category} {value}")
+
+    async def query(self, prompt: str) -> None:
+        if self.session_id is None or self._turn is not None:
+            raise AgyError("Antigravity session is not ready for a new turn")
+        note = (f"OBS provider note: you are an OBS agent on Gemini 4 through Antigravity, with your own file "
+                f"and shell tools. Your workspace is {self.workspace}; the vault is {self.vault}. OBS answers "
+                "tool permission prompts: reads of Daniel's recordings and anything derived from them are "
+                "refused (R38), as is the Antigravity login. OBS tools (inbox messages, launching agents) are "
+                "not connected yet; your final text reply is what OBS delivers.\n\n")
+        # Said once per conversation: a resumed conversation already holds it.
+        first = not self.resume_session_id and not self._noted
+        self._noted = True
+        await self.query_raw((note if first else "") + prompt)
+
+    async def query_raw(self, text: str) -> None:
+        self._denied = []
+        self._seq += 1
+        rid = self._seq
+        future = asyncio.get_running_loop().create_future()
+        future.add_done_callback(lambda _f, rid=rid: self._pending.pop(rid, None))
+        self._pending[rid] = future
+        self._current = self._turn = asyncio.Queue()
+        self._turn_id = rid
+        await self._send({"jsonrpc": "2.0", "id": rid, "method": "session/prompt", "params": {
+            "sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]}})
+
+    async def receive_response(self):
+        if self.session_id is None:
+            raise AgyError("Antigravity session is not connected")
+        if self._first_response:
+            self._first_response = False
+            yield SystemMessage(subtype="init", data={"session_id": self.session_id})
+        turn, self._current = self._current, None
+        if turn is None:
+            raise AgyError("No Antigravity turn is open")
+        chunks: list[str] = []
+        refused: list[str] = []
+        follow_ups = 0
+        while True:
+            kind, payload = await turn.get()
+            if kind == "update":
+                if payload.get("sessionUpdate") == "agent_message_chunk":
+                    content = payload.get("content") or {}
+                    if content.get("type") == "text":
+                        chunks.append(content.get("text") or "")
+                continue
+            stop = (payload.get("result") or {}).get("stopReason")
+            # Antigravity ends its turn when a permission is refused. Tell it why and let it
+            # carry on without that action, within the same OBS turn (twice at most).
+            if self._denied and stop == "end_turn" and not payload.get("error") and follow_ups < 2:
+                follow_ups += 1
+                refused.extend(self._denied)
+                notice = ("(OBS: these actions were refused and will stay refused: " + "; ".join(self._denied)
+                          + ". Continue the task without them and give your answer.)")
+                await self.query_raw(notice)
+                turn, self._current = self._current, None
+                continue
+            break
+        error = payload.get("error")
+        result = payload.get("result") or {}
+        stop = result.get("stopReason")
+        text = "".join(chunks).strip()
+        refused.extend(self._denied)
+        if refused:
+            text = (text + "\n\n" if text else "") + "OBS refused: " + "; ".join(dict.fromkeys(refused))
+        failed = bool(error) or stop not in ("end_turn", "max_tokens", "max_turn_requests", "cancelled")
+        if error:
+            text = text or f"Antigravity request failed: {error.get('message', 'error')}"
+        if text:
+            yield AssistantMessage(content=[TextBlock(text=text)], model=self.model)
+        usage = result.get("usage") or {}
+        yield AgyResultMessage(
+            subtype="error_during_execution" if failed else "success",
+            duration_ms=0, duration_api_ms=0, is_error=failed, num_turns=1,
+            session_id=self.session_id,
+            usage={"input_tokens": usage.get("inputTokens"), "output_tokens": usage.get("outputTokens"),
+                   "cache_read_input_tokens": usage.get("cachedReadTokens")},
+            result=text,
+        )
+
+    async def interrupt(self) -> None:
+        if self.session_id is not None and self._turn is not None:
+            with contextlib.suppress(AgyError):
+                await self._send({"jsonrpc": "2.0", "method": "session/cancel",
+                                  "params": {"sessionId": self.session_id}})
+                return
+        await self.disconnect()
+
+    async def disconnect(self) -> None:
+        process, self.process = self.process, None
+        if process is not None and process.returncode is None:
+            if process.stdin is not None:
+                with contextlib.suppress(Exception):
+                    process.stdin.close()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=10)
+            except asyncio.TimeoutError:
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=5)
+                except asyncio.TimeoutError:
+                    process.kill()
+                    await process.wait()
+        if self._reader is not None:
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(self._reader, timeout=5)
+            self._reader = None
