@@ -1028,6 +1028,7 @@ class SessionManager:
     async def _disconnect_unlocked(self) -> None:
         """Disconnect without acquiring lock (called from within locked context)."""
         self.hook_state.client_interrupter = None
+        self.hook_state.acp_tool_token = None  # ops-826.4: OBS tools end with the Antigravity process
         if self._client is not None:
             try:
                 await self._client.disconnect()

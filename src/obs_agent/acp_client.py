@@ -97,7 +97,7 @@ class PermissionPolicy:
         name = str(tool_call.get("name") or "")
         raw = tool_call.get("rawInput") or tool_call.get("args") or {}
         if _is_obs_tool(tool_call):
-            tool = name.split("_", 2)[-1] if name.startswith("mcp_obs_") else name.split("_")[-1]
+            tool = name[len("mcp_obs_"):] if name.startswith("mcp_obs_") else name
             return self._hooks(f"mcp__obs-agent__{tool}", raw if isinstance(raw, dict) else {}, str(self.workspace))
         if str(self.login) in text or any(marker in text for marker in _LOGIN_MARKERS) or text.rstrip('"').endswith("~"):
             return "the Antigravity login is off limits (paths through ~, $HOME, .gemini or .config/antigravity are refused)"
@@ -130,6 +130,8 @@ class PermissionPolicy:
         return None
 
     def _settings_hooks(self, tool: str) -> list[str]:
+        """Hooks whose matcher fully matches ``tool``. Catch-all hooks measure Claude sessions and are
+        skipped, except for AgentTask, where the Claude reserve decides whether a launch may start."""
         try:
             settings = json.loads((self.vault / ".claude" / "settings.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -140,6 +142,9 @@ class PermissionPolicy:
         for entry in (settings.get("hooks") or {}).get("PreToolUse") or []:
             matcher = str(entry.get("matcher") or "")
             if matcher in ("", "*"):
+                if tool == "mcp__obs-agent__AgentTask":
+                    commands += [h["command"] for h in entry.get("hooks") or []
+                                 if h.get("type", "command") == "command" and h.get("command")]
                 continue
             try:
                 if not re.fullmatch(matcher, tool):
@@ -188,12 +193,7 @@ class PermissionPolicy:
 def _is_obs_tool(tool_call: dict[str, Any]) -> bool:
     """A call to one of OBS's own tools on the ``obs`` MCP server (its handler does the checking)."""
     name = str(tool_call.get("name") or "")
-    for prefix in ("mcp_obs_", "obs__", "obs/", "obs."):
-        if name.startswith(prefix) and name[len(prefix):] in ACP_OBS_TOOLS:
-            return True
-    meta = tool_call.get("_meta") or {}
-    server = str(meta.get("mcpServer") or meta.get("server") or "")
-    return server == "obs" and name.split("_")[-1] in ACP_OBS_TOOLS
+    return name.startswith("mcp_obs_") and name[len("mcp_obs_"):] in ACP_OBS_TOOLS
 
 
 def _paths_in(value: Any) -> list[str]:
@@ -356,6 +356,7 @@ class AcpAgyClient:
             if not session_id:
                 raise AgyError("Antigravity returned no session id")
             self.session_id = session_id
+            self.policy.identity["session_id"] = session_id
             await self._select("model", self.model, session)
             await self._select("thought_level", self.thought, session)
         except BaseException:

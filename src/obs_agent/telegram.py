@@ -7575,6 +7575,10 @@ class TelegramBot:
         tool_input = args.get("input") or {}
         if not isinstance(tool_input, dict):
             return {"ok": False, "error": "tool input must be an object"}
+        if name == "AgentTask":
+            if tool_input.get("fork") in (True, "true", "True") and not tool_input.get("session_source"):
+                return {"ok": False, "error": "an Antigravity conversation cannot be forked; use fork=false"}
+            tool_input = {**tool_input, "fork": tool_input.get("fork", False)}
         try:
             result = await handlers[name].handler(tool_input)
         except Exception as exc:  # a tool's own failure goes back to the model, not the bot
