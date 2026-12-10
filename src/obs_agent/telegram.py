@@ -383,6 +383,9 @@ class TelegramSessionState:
     # reused id() can never make a new notice look held): anything that
     # arrives later wakes the agent as before (review-1 B2, review-2 S1).
     held_notices: list = field(default_factory=list)
+    # vault-b22t.5: the running turn's ConversationRunner, so restart
+    # snapshots also carry the queued batch it owns until query() accepts it.
+    active_runner: object | None = None
     # Telegram id of the message that started the running turn: a reply to it
     # or to anything posted after it is about this turn, so it is handed over
     # at the next tool like plain input rather than routed at the turn's end.
@@ -2566,22 +2569,10 @@ class TelegramBot:
                     )
             model = self._state_model_name(state)
             projection = self._state_inbox_projection(state, allow_jsonl_lookup=allow_jsonl_lookup)
-            queued = [
-                _maint.QueuedEntry(
-                    text=item.text,
-                    telegram_message_id=item.telegram_message_id,
-                    reply_to_message_id=item.reply_to_message_id,
-                )
-                # vault-b22t: input still queued for a busy turn is carried too,
-                # not only the route's pending list. Idle and stopped routes are
-                # not snapshotted at all (known gap; see vault-b22t follow-ups).
-                for item in (coerce_queued_message(raw) for raw in [
-                    *state.pending_messages,
-                    *list(getattr(state.hook_state.message_queue, "_queue", ())),
-                    *state.hook_state.post_stop_messages,
-                ])
-                if (item.text or "").strip()
-            ]
+            # vault-b22t: input still queued for a busy turn is carried too,
+            # not only the route's pending list. Idle and stopped routes are
+            # carried by _collect_kept_entries (vault-b22t.5).
+            queued = [self._queued_entry(item) for item, _held in self._route_kept_items(state)]
             entries.append(
                 _maint.ResumeEntry(
                     chat_id=route.chat_id,
@@ -2611,6 +2602,147 @@ class TelegramBot:
             keys = {(e.chat_id, e.thread_id) for e in pending}
             entries = [e for e in entries if (e.chat_id, e.thread_id) not in keys] + pending
         return entries
+
+    @staticmethod
+    def _route_kept_items(state: TelegramSessionState) -> list[tuple[QueuedMessage, bool]]:
+        """Every queued item the route holds, in delivery order, with whether it is held.
+
+        Runner-owned batch first (taken from the route at the turn start or a
+        boundary, not yet accepted by query()), then the route's pending list,
+        the hook queue and notices that arrived after a stop. Items a running
+        stopped turn will keep are held exactly as its end would hold them
+        (non-human items it owns); post-stop arrivals never are.
+        """
+        runner = state.active_runner
+        owned = list(getattr(runner, "remaining_pending", None) or []) if runner is not None else []
+        stopping = bool(
+            (state.busy or state.hook_state.execution_active)
+            and (state.hook_state.stop_requested_at is not None or state.hook_state.stop_latched_at is not None)
+        )
+        items: list[tuple[QueuedMessage, bool]] = []
+        seen: list[object] = []
+        for raw, post_stop in [
+            *((raw, False) for raw in owned),
+            *((raw, False) for raw in state.pending_messages),
+            *((raw, False) for raw in list(getattr(state.hook_state.message_queue, "_queue", ()))),
+            *((raw, True) for raw in state.hook_state.post_stop_messages),
+        ]:
+            if any(raw is other for other in seen):
+                continue
+            seen.append(raw)
+            item = coerce_queued_message(raw)
+            if not (item.text or "").strip():
+                continue
+            held = any(raw is h for h in state.held_notices) or (
+                stopping and not post_stop and not item.is_human
+            )
+            items.append((item, held))
+        return items
+
+    @staticmethod
+    def _queued_entry(item: QueuedMessage, held: bool = False) -> _maint.QueuedEntry:
+        return _maint.QueuedEntry(
+            text=item.text,
+            telegram_message_id=item.telegram_message_id,
+            reply_to_message_id=item.reply_to_message_id,
+            held=held,
+            direct_human=item.direct_human,
+            inbox_key=list(item.inbox_key) if item.inbox_key else None,
+        )
+
+    def _collect_kept_entries(self, resumed: list[_maint.ResumeEntry]) -> list[_maint.ResumeEntry]:
+        """vault-b22t.5: queued input of every route that is not resumed.
+
+        An idle route keeps input only when a stop kept it (held notices), a
+        task stop latched the route, or delivery is waiting (backoff, transport
+        drain); a stopped route that is still finishing its turn keeps what the
+        stop keeps. Without this a restart lost all of it. Routes in
+        ``resumed`` carry their input in their own entry.
+        """
+        resumed_keys = {(e.chat_id, e.thread_id) for e in resumed}
+        kept: list[_maint.ResumeEntry] = []
+        for route, state in list(self._states_by_route.items()):
+            if (route.chat_id, route.thread_id) in resumed_keys:
+                continue
+            items = self._route_kept_items(state)
+            if not items:
+                continue
+            task_id = self._fork_task_by_child_route.get(route)
+            record = self._fork_tasks_by_id.get(task_id) if task_id else None
+            kept.append(
+                _maint.ResumeEntry(
+                    chat_id=route.chat_id,
+                    thread_id=route.thread_id,
+                    session_id=state.session_id,
+                    task_id=record.task_id if record is not None else None,
+                    team_name=record.team_name if record is not None else None,
+                    agent_name=record.agent_name if record is not None else None,
+                    topic_title=state.topic_title,
+                    queued=[self._queued_entry(item, held) for item, held in items],
+                    latched=state.hook_state.stop_latched_at is not None,
+                )
+            )
+        return kept
+
+    def _restore_kept_entries(self, kept: list[_maint.ResumeEntry], *, kind: str) -> None:
+        """vault-b22t.5: put kept input back on its route; never starts a turn itself.
+
+        Held notices are held again and a latched route is latched again, so
+        the input waits exactly as it would have without the restart; anything
+        else is delivered by the ordinary background delivery. Inbox notices
+        are marked announced, so the inbox poller does not announce the same
+        teammate message a second time.
+        """
+        for entry in kept:
+            route = TelegramRoute(chat_id=entry.chat_id, thread_id=entry.thread_id)
+            state = self._get_state(route, create=False)
+            if state is None:
+                logger.warning(
+                    "[%s] kept input dropped route=%s items=%d reason=route_not_restored",
+                    kind, route, len(entry.queued),
+                )
+                continue
+            restored: list[QueuedMessage] = []
+            held = 0
+            for item in entry.queued:
+                inbox_key = tuple(item.inbox_key) if item.inbox_key else None
+                message = QueuedMessage(
+                    text=item.text,
+                    telegram_message_id=item.telegram_message_id,
+                    reply_to_message_id=item.reply_to_message_id,
+                    direct_human=item.direct_human,
+                    inbox_key=inbox_key,
+                )
+                restored.append(message)
+                if item.held:
+                    state.held_notices.append(message)
+                    held += 1
+                if inbox_key is not None:
+                    self._notified_inbox_keys.add(inbox_key)
+            state.pending_messages = restored + list(state.pending_messages)
+            if entry.latched and state.hook_state.stop_latched_at is None:
+                state.hook_state.stop_latched_at = time.time()
+            logger.warning(
+                "[%s] kept input restored route=%s items=%d held=%d latched=%s",
+                kind, route, len(restored), held, entry.latched,
+            )
+
+    def _refresh_crash_snapshot(self, reason: str) -> None:
+        """vault-b22t.5: rewrite the crash snapshot now, not at the next 15 s tick.
+
+        Called when queued input is handed to the model or kept at a turn's
+        end, so a crash right after cannot resume a delivered message twice or
+        lose a kept one.
+        """
+        if self._crash_snapshot_task is None or self._crash_snapshot_task.done():
+            return
+        if self._maintenance_restart_requested:
+            return
+        try:
+            self.write_crash_snapshot()
+            logger.info("[crash_resume] snapshot refreshed reason=%s", reason)
+        except Exception:
+            logger.warning("[crash_resume] snapshot refresh failed reason=%s", reason, exc_info=True)
 
     def _pending_resume_stopped(self, route: TelegramRoute, entry: _maint.ResumeEntry) -> bool:
         """A /stop (route latch or the task's terminal request) since the restart wins."""
@@ -2726,19 +2858,23 @@ class TelegramBot:
 
     def write_maintenance_marker(self, *, source: str) -> tuple[Path, list[_maint.ResumeEntry]]:
         entries = self._collect_maintenance_entries()
+        kept = self._collect_kept_entries(entries)
         marker = _maint.ResumeMarker(
             requested_at=time.time(),
             source=source,
             entries=entries,
             inflight_task_ids=self._collect_inflight_task_ids(),
+            kept=kept,
         )
         path = _maint.write_marker(self._maintenance_marker_path(), marker)
         logger.warning(
-            "[maintenance_restart] marker written path=%s source=%s routes=%d local=%d",
+            "[maintenance_restart] marker written path=%s source=%s routes=%d local=%d kept_routes=%d kept_items=%d",
             path,
             source,
             len(entries),
             sum(1 for entry in entries if entry.is_local),
+            len(kept),
+            sum(len(entry.queued) for entry in kept),
         )
         return path, entries
 
@@ -2805,11 +2941,13 @@ class TelegramBot:
         """Refresh crash-resume.json with every mid-turn route (atomic replace)."""
         if self._crash_snapshot_disabled:
             return None
+        entries = self._collect_maintenance_entries(allow_jsonl_lookup=False)
         marker = _maint.ResumeMarker(
             requested_at=time.time(),
             source="periodic",
-            entries=self._collect_maintenance_entries(allow_jsonl_lookup=False),
+            entries=entries,
             inflight_task_ids=self._collect_inflight_task_ids(),
+            kept=self._collect_kept_entries(entries),
         )
         return _maint.write_marker(self._crash_snapshot_path(), marker)
 
@@ -2895,6 +3033,11 @@ class TelegramBot:
         else:
             self._start_restart_interrupted_notices(None)
             return None
+        # vault-b22t.5: before anything can start a turn or write a snapshot.
+        self._restore_kept_entries(
+            marker.kept,
+            kind="shutdown_resume" if kind == "shutdown" else "maintenance_restart" if kind == "maintenance" else "crash_resume",
+        )
         self._start_restart_interrupted_notices(marker)
         logger.warning(
             "[%s] resuming routes=%d source=%s requested_at=%.0f",
@@ -3471,6 +3614,7 @@ class TelegramBot:
             marker = _maint.ResumeMarker(
                 requested_at=requested_at, source=source, entries=entries,
                 inflight_task_ids=self._collect_inflight_task_ids(),
+                kept=self._collect_kept_entries(entries),
             )
             # Replace in place: the previous checkpoint remains durable until
             # the refreshed checkpoint is successfully written and renamed.
@@ -11453,6 +11597,7 @@ class TelegramBot:
             pending_messages=pending_messages,
             direct_human=direct_human,
         )
+        state.active_runner = runner
 
         def _store_remaining_pending() -> None:
             nonlocal interrupt_discarded_count
@@ -11612,6 +11757,10 @@ class TelegramBot:
             runner_events = runner.run(run_user_text)
             async for event in runner_events:
                 event_count += 1
+                if isinstance(event, StatusEvent) and event.type == "queue_delivered":
+                    # vault-b22t.5: the batch left the queue; a crash snapshot
+                    # still listing it would hand it over a second time.
+                    self._refresh_crash_snapshot("queue_delivered")
                 self._flush_deferred_bindings(
                     route=state.route,
                     deferred_bindings=deferred_bindings,
@@ -11921,10 +12070,16 @@ class TelegramBot:
             if runner_events is not None:
                 await runner_events.aclose()
             _store_remaining_pending()
+            if state.active_runner is runner:
+                state.active_runner = None
             if state.hook_state.post_stop_messages:
                 state.pending_messages = list(state.pending_messages) + state.hook_state.post_stop_messages
                 state.hook_state.post_stop_messages = []
             state.busy = False
+            if state.pending_messages:
+                # vault-b22t.5: input kept at the turn's end is in the crash
+                # snapshot at once, not up to 15 s later.
+                self._refresh_crash_snapshot("kept_at_turn_end")
             state.inflight_user_text = None
             state.inflight_first_turn = False
             state.hook_state.execution_active = False
@@ -12280,6 +12435,10 @@ class TelegramBot:
 
     async def _poll_background_queues_once(self) -> None:
         """Dispatch queued delivery without awaiting any recipient's full turn."""
+        if self._maintenance_restart_requested:
+            # vault-b22t.5: the restart marker already carries this input; a
+            # delivery started now would hand it over again after the restart.
+            return
         if self._inbox_wake_poll_task is None or self._inbox_wake_poll_task.done():
             # Inbox discovery may await a worker's Telegram wake marker. It must
             # not prevent completed-child queues on other routes being serviced.
@@ -13465,6 +13624,10 @@ class TelegramBot:
         # A teammate message sent to a stopped agent is new input: it wakes the
         # agent once the stopped turn has ended (agents are idle, not dead).
         self._clear_stop_latch(state, "inbox_message")
+
+        def _norm(value: str | None) -> str | None:
+            return (value or "").strip() or None
+
         notice = QueuedMessage(
             text=self._build_running_team_worker_prompt(
                 team_name=team_name,
@@ -13472,7 +13635,9 @@ class TelegramBot:
                 sender=sender,
                 summary=summary,
                 content=content,
-            )
+            ),
+            # vault-b22t.5: the inbox poller's dedup key for this message.
+            inbox_key=(team_name, agent_name, f"{_norm(sender)}:{_norm(summary)}:{_norm(content)}"[:200]),
         )
         _event_tap.emit_route("inbox_delivered", self, state.route, state=state, team=team_name, agent_name=agent_name, sender=sender, mode="post_stop" if state.busy and state.hook_state.stop_requested_at is not None else "queued")
         if state.busy and state.hook_state.stop_requested_at is not None:

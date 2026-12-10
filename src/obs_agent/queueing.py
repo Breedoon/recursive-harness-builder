@@ -13,6 +13,9 @@ class QueuedMessage:
     telegram_message_id: int | None = None
     reply_to_message_id: int | None = None
     direct_human: bool = False
+    # vault-b22t.5: (team, agent, fingerprint) of the teammate message a notice
+    # announces; carried across restarts so it is not announced twice.
+    inbox_key: tuple[str, str, str] | None = None
 
     @property
     def is_human(self) -> bool:

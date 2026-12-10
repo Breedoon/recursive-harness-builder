@@ -89,6 +89,14 @@ class QueuedEntry:
     text: str
     telegram_message_id: int | None = None
     reply_to_message_id: int | None = None
+    # vault-b22t.5: kept input of a route that is not resumed. ``held``: a
+    # notice kept at a stop, which waits for the next turn instead of starting
+    # one. ``inbox_key``: (team, agent, fingerprint) of the teammate message a
+    # notice announces, so the new daemon's inbox poller does not announce it a
+    # second time. Older markers lack these; readers default them.
+    held: bool = False
+    direct_human: bool = False
+    inbox_key: list[str] | None = None
 
 
 @dataclass
@@ -109,6 +117,9 @@ class ResumeEntry:
     # The turn's input, recorded only while the route has no session id yet
     # (no transcript to resume). Older markers lack it; readers default None.
     inflight_prompt: str | None = None
+    # vault-b22t.5: only in ``ResumeMarker.kept``: the route was stopped by a
+    # task stop (obs-2 latch), so its kept input waits for explicit new input.
+    latched: bool = False
 
 
 @dataclass
@@ -121,6 +132,11 @@ class ResumeMarker:
     # has not heard back yet). Bounds late parent callbacks to the outage this
     # marker describes (vault-u3b.81). Older markers lack it; readers default [].
     inflight_task_ids: list[str] = field(default_factory=list)
+    # vault-b22t.5: routes that are not resumed (idle, or stopped) but hold
+    # queued input. Their input is put back on the route; no turn is started
+    # for them. Older markers lack it (readers default []); older readers
+    # ignore it.
+    kept: list[ResumeEntry] = field(default_factory=list)
 
 
 def marker_path(state_dir: Path) -> Path:
@@ -267,6 +283,9 @@ def _entry_from_dict(raw: dict) -> ResumeEntry:
             text=str(item.get("text") or ""),
             telegram_message_id=item.get("telegram_message_id"),
             reply_to_message_id=item.get("reply_to_message_id"),
+            held=bool(item.get("held", False)),
+            direct_human=bool(item.get("direct_human", False)),
+            inbox_key=_inbox_key(item.get("inbox_key")),
         )
         for item in (raw.get("queued") or [])
         if isinstance(item, dict) and str(item.get("text") or "").strip()
@@ -285,7 +304,26 @@ def _entry_from_dict(raw: dict) -> ResumeEntry:
         queued=queued,
         crash_resume_count=int(raw.get("crash_resume_count") or 0),
         inflight_prompt=(str(raw.get("inflight_prompt")) if raw.get("inflight_prompt") else None),
+        latched=bool(raw.get("latched", False)),
     )
+
+
+def _inbox_key(raw: object) -> list[str] | None:
+    if isinstance(raw, list) and len(raw) == 3 and all(isinstance(part, str) for part in raw):
+        return list(raw)
+    return None
+
+
+def _entries_from_raw(items: object) -> list[ResumeEntry]:
+    entries: list[ResumeEntry] = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            entries.append(_entry_from_dict(item))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return entries
 
 
 def consume_marker(
@@ -345,14 +383,8 @@ def _marker_from_raw(
     age = _write_age_seconds(path, requested_at, current)
     if age < 0 or (max_age_seconds is not None and age > max_age_seconds):
         return None, f"stale:{int(age)}s"
-    entries: list[ResumeEntry] = []
-    for item in raw.get("entries") or []:
-        if not isinstance(item, dict):
-            continue
-        try:
-            entries.append(_entry_from_dict(item))
-        except (KeyError, TypeError, ValueError):
-            continue
+    entries = _entries_from_raw(raw.get("entries") or [])
+    kept = [entry for entry in _entries_from_raw(raw.get("kept") or []) if entry.queued]
     inflight_raw = raw.get("inflight_task_ids")
     inflight = (
         [str(item) for item in inflight_raw if isinstance(item, str) and item]
@@ -365,6 +397,7 @@ def _marker_from_raw(
             source=str(raw.get("source") or ""),
             entries=entries,
             inflight_task_ids=inflight,
+            kept=kept,
         ),
         "ok",
     )
