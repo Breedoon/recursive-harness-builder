@@ -11111,9 +11111,11 @@ class TelegramBot:
             remaining = runner.remaining_pending
             if state.hook_state.interrupt_requested:
                 # vault-b22t: a stop ends the turn, never the queued input.
+                first_store = interrupt_discarded_count is None
                 interrupt_discarded_count = len(remaining)
                 if remaining:
                     state.hold_queued_notices = True
+                if remaining and first_store:
                     logger.info(
                         "[run_and_send] Keeping %d queued message(s) after /stop route=%s",
                         len(remaining),
