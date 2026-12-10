@@ -25,18 +25,21 @@ e.g. `model="glm[1m]"`; children that inherit its model inherit the suffix.
   change: only `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` and
   `OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS` move (500K Claude: target 467,000;
   checkpoint warning at 85% of it, about 397,000).
-- **Sessions begun before the change keep the model's window** until their next
-  checkpoint or reset (`context_default.py`). The first time this code plans any
-  session it writes `context-default-cutover.json` beside the state database;
-  a resumed session whose transcript's first timestamp is earlier keeps the old
-  budget. Forks and recoveries copy their source rows with their timestamps, so a
-  fork of an old session is old too and is never planned under its copied
-  history. A checkpoint or reset is a new session and gets the new default. A
-  session that only compacts natively keeps its id, so an old one stays on the
-  old budget until something resets it.
+- **Nobody is pushed over the new line** (`context_default.keeps_model_window`).
+  A resumed session keeps the model's window when its last call already held
+  more than the new checkpoint line (a fork or recovery that copied a large
+  history, including a fork of a `[1m]` session, whose transcript does not carry
+  the suffix), or when it began before the cutover and has not compacted since,
+  or when it has history but the cutover cannot be read. The first time this
+  code plans any session it writes `context-default-cutover.json` beside the
+  state database. A checkpoint, reset or native compaction after the cutover
+  moves the session to the new default. The check scans the transcript once per
+  client build (about 0.7 s for the largest, 189 MB; cached by size).
 - Measured effect before shipping (14 days of transcripts, 861 Claude sessions,
   replayed under the lower line): Claude context per call 320K -> about 245K,
-  Claude input cost about 13-18% lower, about 150 extra checkpoints in 14 days.
+  Claude spend roughly 10-18% lower once running sessions roll over, about 150
+  extra checkpoints or compactions in 14 days. The replay charges nothing for
+  re-reading what an agent lost at a checkpoint.
   Script and numbers: obs-artifacts
   `Drafts/Artifacts/2026-12/obs-115-context-cap/`.
 

@@ -27,7 +27,7 @@ def env(tmp_path, monkeypatch):
     config = OBSConfig(vault_path=vault, telegram_state_db_path=state / "telegram-state.sqlite3")
     projects = home / ".claude" / "projects" / _encode_project_path(vault)
     projects.mkdir(parents=True)
-    context_default._birth_cached.cache_clear()
+    context_default._scan.cache_clear()
     return config, state, projects
 
 
@@ -35,11 +35,17 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _transcript(projects: Path, session_id: str, born: float) -> None:
+def _transcript(projects: Path, session_id: str, born: float, *, ctx: int = 50_000, compacted: float | None = None) -> None:
     rows = [
         {"type": "queue-operation", "operation": "enqueue"},
         {"type": "user", "timestamp": _iso(born), "message": {"role": "user", "content": "x"}},
+        {"type": "assistant", "timestamp": _iso(born + 1), "message": {"id": "m1", "role": "assistant",
+         "usage": {"input_tokens": 10, "cache_read_input_tokens": ctx - 10, "cache_creation_input_tokens": 0}}},
     ]
+    if compacted is not None:
+        rows.append({"type": "system", "subtype": "compact_boundary", "timestamp": _iso(compacted)})
+        rows.append({"type": "assistant", "timestamp": _iso(compacted + 1), "message": {"id": "m2", "role": "assistant",
+                     "usage": {"input_tokens": 10, "cache_read_input_tokens": 30_000, "cache_creation_input_tokens": 0}}})
     (projects / f"{session_id}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
 
 
@@ -138,3 +144,33 @@ def test_fork_keeps_a_larger_explicit_parent_budget(child, parent, expected):
     from obs_agent.telegram import _fork_keeps_parent_budget
 
     assert _fork_keeps_parent_budget(child, parent) == expected
+
+
+def test_post_cutover_session_above_the_new_line_keeps_the_window(env):
+    """A fork of a [1m] session (suffix not in the transcript) with 700K copied history."""
+    config, state, projects = env
+    _cutover(state, 2_000_000_000.0)
+    _transcript(projects, "big-fork", 2_100_000_000.0, ctx=700_000)
+    _m, options = _build(config, "glm", "big-fork")
+    assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "1048576"
+
+
+def test_old_session_moves_to_500k_after_a_native_compaction(env):
+    config, state, projects = env
+    _cutover(state, 2_000_000_000.0)
+    _transcript(projects, "old-compacted", 1_900_000_000.0, ctx=800_000, compacted=2_050_000_000.0)
+    _m, options = _build(config, "opus", "old-compacted")
+    assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "500000"
+    _transcript(projects, "old-compacted-before", 1_900_000_000.0, ctx=800_000, compacted=1_950_000_000.0)
+    _m, options = _build(config, "opus", "old-compacted-before")
+    assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "1000000"
+
+
+def test_unreadable_cutover_fails_toward_the_window_for_a_session_with_history(env):
+    config, state, projects = env
+    (state / context_default.CUTOVER_FILENAME).write_text("{not json")
+    _transcript(projects, "has-history", 2_100_000_000.0)
+    _m, options = _build(config, "opus", "has-history")
+    assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "1000000"
+    _m, options = _build(config, "opus")
+    assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "500000"

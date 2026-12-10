@@ -546,20 +546,25 @@ class SessionManager:
             # resumed one may be re-keyed there too.
             self._pending_cli_runtime = recorded
 
-    def _session_predates_default_budget(self) -> bool:
-        """Whether the session being resumed began before the 500K default (obs-115)."""
-        from obs_agent.context_default import predates_cutover
+    def _session_keeps_model_window(self, default_budget: int) -> bool:
+        """Whether this session must keep the model's own window (obs-115)."""
+        from obs_agent.claude_context import default_compaction_threshold
+        from obs_agent.context_default import cutover_timestamp, keeps_model_window
 
         db_path = getattr(self.config, "telegram_state_db_path", None)
+        state_dir = Path(db_path).parent if db_path else None
         try:
-            return predates_cutover(
-                session_id=self._session_id,
-                cwd=Path(self.config.vault_path),
-                state_dir=Path(db_path).parent if db_path else None,
+            if state_dir is not None and state_dir.is_dir():
+                cutover_timestamp(state_dir)  # recorded on the first plan of any session
+            # The checkpoint hook warns at 85% of the compaction target.
+            line = int(default_compaction_threshold(default_budget) * 0.85)
+            return keeps_model_window(
+                session_id=self._session_id, cwd=Path(self.config.vault_path),
+                state_dir=state_dir, line_tokens=line,
             )
-        except Exception:  # never block a launch on this; a new session gets the default
+        except Exception:  # never block a launch; a resumed session keeps its window
             logger.warning("context default cutover check failed", exc_info=True)
-            return False
+            return bool(self._session_id)
 
     def _build_base_options(self) -> ClaudeAgentOptions:
         """Build ClaudeAgentOptions with hooks, MCP tools, and resume."""
@@ -579,9 +584,14 @@ class SessionManager:
         from obs_agent.spark import is_spark_model, spark_backend_env, spark_provider_window
 
         resolved_model = resolve_model_context(self.effective_model)
-        if not resolved_model.explicit_context and self._session_predates_default_budget():
-            # obs-115: a session begun before the 500K default keeps the model's
-            # own window until its next checkpoint or reset (a new session).
+        if (
+            not resolved_model.explicit_context
+            and resolved_model.context_tokens < model_window_tokens(resolved_model.model)
+            and self._session_keeps_model_window(resolved_model.context_tokens)
+        ):
+            # obs-115: a session begun before the 500K default, or already holding
+            # more than the new line, keeps the model's own window until its next
+            # checkpoint, compaction or reset.
             # CACHE-PREFIX WARNING: only the compaction percentage differs; the
             # [1m]/[200k] selector is the same for every budget above 200K.
             resolved_model = dataclasses.replace(

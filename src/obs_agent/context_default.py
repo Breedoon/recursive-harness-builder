@@ -4,11 +4,13 @@ When OBS's default context budget dropped from the model's own window (1M for
 Claude) to 500K, sessions already running could sit above the new line: resumed
 under it, they would compact or be checkpoint-stopped at once. Daniel's rule
 (2026-12-10): existing sessions keep their budget until their next checkpoint
-or reset. A checkpoint or reset starts a new session, so a session's birth time
-decides: a session whose transcript began before the cutover keeps the model's
-own window; one that began after gets the new default. Forks and recoveries
-copy their source rows unchanged (timestamps included), so a fork of an old
-session is old too, which is what a fork that copied a large history needs.
+or reset. A checkpoint or reset starts a new session, and a native compaction
+empties the context, so a session's birth (its first row, or its last
+compact_boundary) decides: born before the cutover, it keeps the model's own
+window; born after, it gets the new default. Forks and recoveries copy their
+source rows unchanged (timestamps included), so a fork of an old session is old
+too; and any session whose last call already holds more than the new line keeps
+the window whatever its age (keeps_model_window).
 
 The cutover is the first time this code planned any session; it is written once
 to ``context-default-cutover.json`` beside the OBS state database (never
@@ -72,54 +74,87 @@ def cutover_timestamp(state_dir: Path, *, now: float | None = None) -> float | N
         return None
 
 
-@lru_cache(maxsize=4096)
-def _birth_cached(path: str, size_hint: int) -> float | None:
-    del size_hint  # part of the cache key only: a file that was empty may gain rows
+@lru_cache(maxsize=1024)
+def _scan(path: str, size: int) -> tuple[float | None, float | None, int | None]:
+    """(first timestamp, last compact_boundary timestamp, last call's context tokens)."""
+    first = boundary = None
+    last_ctx: int | None = None
     try:
         with open(path, "rb") as fh:
             for n, raw in enumerate(fh):
-                if n >= _HEAD_ROWS:
-                    break
-                if b'"timestamp"' not in raw:
-                    continue
-                try:
-                    row = json.loads(raw)
-                except (ValueError, UnicodeDecodeError):
-                    continue
-                ts = _parse_ts(row.get("timestamp")) if isinstance(row, dict) else None
-                if ts is not None:
-                    return ts
+                if first is None and n < _HEAD_ROWS and b'"timestamp"' in raw:
+                    try:
+                        row = json.loads(raw)
+                        first = _parse_ts(row.get("timestamp")) if isinstance(row, dict) else None
+                    except (ValueError, UnicodeDecodeError):
+                        pass
+                if b'"compact_boundary"' in raw:
+                    try:
+                        row = json.loads(raw)
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    if isinstance(row, dict) and row.get("subtype") == "compact_boundary":
+                        ts = _parse_ts(row.get("timestamp"))
+                        if ts is not None:
+                            boundary = ts
+                            last_ctx = 0  # the history before it is gone
+                elif b'"usage"' in raw and b'"assistant"' in raw:
+                    try:
+                        row = json.loads(raw)
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    msg = row.get("message") if isinstance(row, dict) else None
+                    usage = msg.get("usage") if isinstance(msg, dict) else None
+                    if isinstance(usage, dict):
+                        ctx = sum(int(usage.get(k) or 0) for k in (
+                            "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+                        if ctx:
+                            last_ctx = ctx
     except OSError:
-        return None
-    return None
+        return None, None, None
+    del size  # cache key only
+    return first, boundary, last_ctx
 
 
-def session_birth(jsonl_path: Path | None) -> float | None:
-    """Timestamp of the first timestamped row in a session transcript."""
-    if jsonl_path is None:
-        return None
-    try:
-        size = Path(jsonl_path).stat().st_size
-    except OSError:
-        return None
-    birth = _birth_cached(str(jsonl_path), 0 if size == 0 else 1)
-    return birth
+def keeps_model_window(
+    *, session_id: str | None, cwd: Path, state_dir: Path | None, line_tokens: int,
+) -> bool:
+    """Whether a session must keep the model's own window instead of the default.
 
+    Daniel 2026-12-10: existing sessions keep their budget until their next
+    checkpoint or reset; nobody is forced over the line. So a session keeps the
+    window when any of these holds:
 
-def predates_cutover(*, session_id: str | None, cwd: Path, state_dir: Path | None) -> bool:
-    """True when this session began before the 500K default took effect.
+    * its last call's context is already above ``line_tokens`` (the new
+      checkpoint line): a fork, recovery or resume that copied a large history,
+      including a fork of an explicit [1m] session whose suffix the transcript
+      does not carry;
+    * it began before the cutover and has not compacted since (a native
+      compaction after the cutover counts as its reset: context is small then);
+    * it has history but the cutover cannot be read or recorded (fail toward the
+      larger budget, never toward pushing a session over).
 
-    Unknown (no session id, no transcript, no state dir) means False: a session
-    that cannot be shown to be old is a new one and gets the new default.
+    A fresh session (no id, or no transcript yet: no history to push over) gets
+    the default.
     """
-    if state_dir is None or not Path(state_dir).is_dir():
+    if not session_id:
         return False
     from obs_agent.context_jsonl import find_session_jsonl
 
-    # Recorded on the first plan of any session, fresh ones included, so no
-    # session planned by this code can have been born before the cutover.
-    cutover = cutover_timestamp(state_dir)
-    if cutover is None or not session_id:
+    path = find_session_jsonl(session_id=session_id, cwd=cwd)
+    if path is None:
         return False
-    birth = session_birth(find_session_jsonl(session_id=session_id, cwd=cwd))
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        return True
+    first, boundary, last_ctx = _scan(str(path), size)
+    if last_ctx is not None and last_ctx > line_tokens:
+        return True
+    if state_dir is None or not Path(state_dir).is_dir():
+        return first is not None
+    cutover = cutover_timestamp(state_dir)
+    if cutover is None:
+        return first is not None
+    birth = boundary if boundary is not None else first
     return birth is not None and birth < cutover
