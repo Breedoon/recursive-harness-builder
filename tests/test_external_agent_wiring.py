@@ -280,3 +280,24 @@ def test_only_the_production_daemon_uses_the_default_journal(monkeypatch):
     assert rt.daemon_journal() is None
     monkeypatch.setenv("OBS_KILLSWITCH_SENTINEL", "/x")
     assert rt.daemon_journal() == rt.DEFAULT_JOURNAL
+
+
+async def test_a_recording_marked_agent_reaches_dot_only_as_status(journal, config):
+    """obs-76.3 + ops-826.5: Dot is hosted, so an R38-marked sender's words are gated before they are queued."""
+    admin(["attach-dot", "--team", "external-agents", "--grant", TEAM])
+    bot = TelegramBot(config, enable_background_poller=False)
+    bot._start_external_agents()
+    bot._external_agents.stop = _noop_stop(bot._external_agents)
+    route = TelegramRoute(chat_id=-100123, thread_id=10)
+    state = bot._get_state(route)
+    state.hook_state.pending_obs_bootstrap_xml = bootstrap()
+    bot._r38_mark(route, "status", reason="test")
+    tools = {t.name: t.handler for t in create_obs_tools(config, lambda: None, hook_state=state.hook_state, return_tools=True)}
+    result = await tools["SendInboxMessage"]({"team_name": "external-agents", "recipient": "dot",
+                                              "content": "Done\nThe recording said SECRET-WORDS"})
+    meta = result["tool_use_result"]
+    assert meta["outcome"] == "queued"
+    store = bot._external_agents.store
+    content = store.db.execute("SELECT content FROM jobs WHERE message_id=?", (meta["message_id"],)).fetchone()[0]
+    assert "SECRET-WORDS" not in content
+    await bot.shutdown()
