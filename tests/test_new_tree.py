@@ -300,4 +300,4 @@ class TestNewTreeModelFamilies:
         assert new_root.model_override in (None, "")
         options = new_root.create_options()
         assert options.model == "gpt-6.1-terra[1m]"
-        assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "872000"
+        assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "500000"  # obs-115

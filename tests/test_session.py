@@ -315,7 +315,7 @@ class TestCreateOptions:
         mgr.model_override = "gpt-5.5"
         assert mgr.effective_model == "gpt-5.5"
         assert mgr.create_options().model == "gpt-5.5[1m]"
-        assert mgr.hook_state.effective_model == "gpt-5.5[900k]"
+        assert mgr.hook_state.effective_model == "gpt-5.5[500k]"  # obs-115 default budget
 
     def test_passes_hook_state_to_obs_tools(self, config):
         state = HookState()
@@ -473,7 +473,7 @@ class TestCreateOptions:
         mgr = SessionManager(config=config)
         options = mgr.create_options()
         assert options.model == "gpt-5.4-mini[1m]"
-        assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "900000"
+        assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "500000"  # obs-115: 500K default, window 900K
         assert options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "1000000"
         assert 1 <= float(options.env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"]) <= 100
         assert options.env["ANTHROPIC_API_KEY"] == config.cli_proxy_api_key
@@ -483,7 +483,7 @@ class TestCreateOptions:
         mgr.model_override = "gpt-5.4-mini"
         options = mgr.create_options()
         assert options.model == "gpt-5.4-mini[1m]"
-        assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "900000"
+        assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "500000"  # obs-115: 500K default, window 900K
         assert options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "1000000"
         assert 1 <= float(options.env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"]) <= 100
         assert options.env["ANTHROPIC_API_KEY"] == config.cli_proxy_api_key
@@ -504,7 +504,7 @@ class TestCreateOptions:
         options = mgr.create_options()
         assert mgr.model_override is None
         assert options.model == "gpt-5.4-mini[1m]"
-        assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "900000"
+        assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "500000"  # obs-115: 500K default, window 900K
         assert options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "1000000"
 
     def test_claude_root_uses_default_1m_context_without_proxy_key(self, config):
@@ -512,7 +512,7 @@ class TestCreateOptions:
         mgr = SessionManager(config=config)
         options = mgr.create_options()
         assert options.model == "claude-opus-4-7[1m]"
-        assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "1000000"
+        assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "500000"  # obs-115: 500K default
         assert options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "1000000"
         assert "ANTHROPIC_API_KEY" not in options.env
 
@@ -718,7 +718,7 @@ class TestClientLifecycle:
         assert client is mock_client
         options = captured["options"]
         assert options.model == "gpt-5.4-mini[1m]"
-        assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "900000"
+        assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "500000"  # obs-115: 500K default, window 900K
         assert options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "1000000"
         assert 1 <= float(options.env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"]) <= 100
         assert options.env["ANTHROPIC_API_KEY"] == config.cli_proxy_api_key
