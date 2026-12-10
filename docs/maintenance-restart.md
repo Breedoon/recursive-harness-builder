@@ -292,25 +292,42 @@ Tests: `tests/test_freeze_guard.py` runs the real vault tool against isolated st
      A child without team/agent identity is woken only by a message in its
      own topic, which is not an AgentTask run and has no parent callback.
 8. **Local-model routes** (`local-*`) start their resumes one at a time: the
-   next local route starts when the previous resumed turn ends (errors, is
-   stopped) or `OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS` (default 60 s)
-   after it started, whichever is first; `0` starts them back to back. The
-   pacing spreads the Sparks' expensive first request of each resume (restore
-   or prefill of the whole conversation); no turn is cancelled. Log:
-   `[maintenance_restart] local resume i/n started route=…`. (obs-113,
-   2026-12-10: the earlier rule, vault-u3b.86, waited for the whole resumed
-   turn with a 6 h safety timeout, so one resumed supervisor turn held every
-   other local route for hours: at the 2026-12-09 23:30Z restart three of ten
-   local routes started 2.5 to 4.3 h late and the rest never did.) **Hosted
+   next local route starts once the previous resumed turn has had its first
+   model response (its first `TurnEnd`, i.e. the Spark has restored or
+   prefilled the conversation), or has ended, or
+   `OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS` (default 300 s) after it
+   started, whichever is first; `0` starts them back to back. So at most one
+   resume's restore/prefill request is in flight at a time, unless one takes
+   longer than the maximum wait (logged: `had no response after …s`). This is
+   pacing, not admission control: it does not read the Sparks' queue, and a
+   resumed agent's later requests share the lanes with everything else. No
+   turn is cancelled. Log: `[maintenance_restart] local resume i/n started
+   route=…`. (obs-113, 2026-12-10: the earlier rule, vault-u3b.86, waited for
+   the whole resumed turn with a 6 h safety timeout, so one resumed supervisor
+   turn held every other local route for hours: at the 2026-12-09 23:30Z
+   restart three of ten local routes started 2.5 to 4.3 h late and the rest
+   never did. Its first resumed request took 5 s to 2 min 20 s in the logs of
+   that night, so a fixed 60 s timer would not have spread them.) **Hosted
    routes** start `OBS_MAINTENANCE_RESUME_STAGGER_SECONDS` apart (default 3 s).
-   **Waiting routes survive the next restart (obs-113, obs-30):** until a
-   route's resume has been attempted, every later maintenance marker, crash
-   snapshot and `/shutdown_autoresume` checkpoint carries its entry (session,
-   original request, queued messages), so a second restart or shutdown while
-   the chain is still going resumes it after the next start, and its parent
-   gets no obs-105 "not resumed" notice. Any turn that starts on the route
-   meanwhile (a message wake, a schedule) ends the wait (log: `pending resume
-   cleared: a turn started`), and a `/stop` on it drops the entry.
+   **Waiting routes survive the next restart (obs-113, obs-30).** Every entry
+   of the consumed marker (one per route; a duplicate is logged and ignored)
+   is registered as pending before the resume task is scheduled. Until a
+   route's resume is handed to its turn, every later maintenance marker,
+   crash snapshot and `/shutdown_autoresume` checkpoint carries that pending
+   entry (session, original request, queued messages, crash count) in place
+   of the live one, also while its resume notice is being sent; so a second
+   restart or shutdown resumes it after the next start, and its parent gets
+   no obs-105 "not resumed" notice. Each resume claims its route under the
+   route lock before switching any session: it is skipped (`already_busy` or
+   `superseded_or_stopped`) when another turn holds the route, when a turn
+   has started on it since the restart (a message wake or a schedule; log
+   `pending resume cleared: a turn started`), or when it was stopped. A
+   failed resume notice no longer costs the route its resume; an unexpected
+   error releases the claim and sends the parent the skipped-resume notice.
+   **Limits:** a crash snapshot is up to 15 s old, so a crash right after a
+   turn starts can still resume it once more (bounded by the crash-loop
+   guard below); and a route that crashes during resume preparation keeps
+   its previous crash count.
 9. **Crash-loop guard:** a turn already crash-resumed
    `OBS_CRASH_RESUME_MAX_CONSECUTIVE` times in a row (default 2) is not resumed
    again, and the log says so. The count resets when the resumed turn ends.

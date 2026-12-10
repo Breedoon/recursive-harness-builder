@@ -89,7 +89,7 @@ def _local_entries(*sids):
 
 @pytest.mark.asyncio
 async def test_next_local_resume_starts_when_previous_turn_ends(config, monkeypatch):
-    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "30")
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "30")
     bot = _bot(config)
     order: list[str] = []
     gates = {"a": asyncio.Event(), "b": asyncio.Event()}
@@ -113,7 +113,7 @@ async def test_long_local_turn_does_not_hold_the_other_local_resumes(config, mon
     # obs-113: 2026-12-09 23:30Z, one resumed supervisor turn ran for hours and
     # the other local routes waited behind it. The chain now moves on after
     # the stagger without cancelling the long turn.
-    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "0.1")
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "0.1")
     bot = _bot(config)
     order: list[str] = []
     gates = {sid: asyncio.Event() for sid in "abc"}
@@ -135,7 +135,7 @@ async def test_long_local_turn_does_not_hold_the_other_local_resumes(config, mon
 
 @pytest.mark.asyncio
 async def test_stopped_or_failed_local_resume_does_not_break_the_chain(config, monkeypatch):
-    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "30")
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "30")
     bot = _bot(config)
     order: list[str] = []
     gates = {sid: asyncio.Event() for sid in "abc"}
@@ -160,14 +160,14 @@ async def test_stopped_or_failed_local_resume_does_not_break_the_chain(config, m
     assert bot._pending_resume_entries == {}
 
 
-def test_local_stagger_default_and_overrides(monkeypatch):
-    monkeypatch.delenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", raising=False)
-    assert maint.local_resume_stagger_from_env() == maint.DEFAULT_LOCAL_RESUME_STAGGER_SECONDS == 60.0
-    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "0")
-    assert maint.local_resume_stagger_from_env() == 0.0
+def test_local_max_wait_default_and_overrides(monkeypatch):
+    monkeypatch.delenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", raising=False)
+    assert maint.local_resume_max_wait_from_env() == maint.DEFAULT_LOCAL_RESUME_MAX_WAIT_SECONDS == 300.0
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "0")
+    assert maint.local_resume_max_wait_from_env() == 0.0
     for junk in ("junk", "-5", "nan", "inf"):
-        monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", junk)
-        assert maint.local_resume_stagger_from_env() == 60.0
+        monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", junk)
+        assert maint.local_resume_max_wait_from_env() == 300.0
 
 
 # --- obs-113: routes still waiting to resume survive the next restart --------
@@ -175,7 +175,7 @@ def test_local_stagger_default_and_overrides(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_waiting_resumes_are_carried_into_the_next_marker_and_shutdown(config, monkeypatch):
-    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "30")
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "30")
     bot = _bot(config)
     order: list[str] = []
     gates = {sid: asyncio.Event() for sid in "abc"}
@@ -212,7 +212,7 @@ async def test_waiting_resumes_are_carried_into_the_next_marker_and_shutdown(con
 
 @pytest.mark.asyncio
 async def test_carried_entry_is_not_duplicated_and_stops_win(config, monkeypatch):
-    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "30")
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "30")
     bot = _bot(config)
     busy = TelegramRoute(chat_id=1, thread_id=2)
     stopped = TelegramRoute(chat_id=1, thread_id=3)
@@ -224,8 +224,10 @@ async def test_carried_entry_is_not_duplicated_and_stops_win(config, monkeypatch
         stopped: maint.ResumeEntry(chat_id=1, thread_id=3, session_id="c", is_local=True),
     }
     entries = bot._collect_maintenance_entries()
-    # The busy route is collected live once; the stopped one is dropped.
-    assert [(e.thread_id, e.session_id) for e in entries] == [(2, "b")]
+    # One entry per route: while a resume entry is not yet handed to its turn
+    # it wins over the live one (whose queued input is not on the route yet);
+    # the stopped one is dropped.
+    assert [(e.thread_id, e.session_id) for e in entries] == [(2, "b-old")]
     assert stopped not in bot._pending_resume_entries
 
 
@@ -265,7 +267,7 @@ async def test_restart_with_carried_entries_resumes_them_and_skips_their_notice(
     # End to end through the files: entries carried into the marker are
     # resumed after the next start, and their parents get no "not resumed"
     # notice (obs-105 skips routes that are in the marker).
-    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "0")
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "0")
     first = _bot(config)
     first._pending_resume_entries = {
         TelegramRoute(chat_id=1, thread_id=n): maint.ResumeEntry(chat_id=1, thread_id=n, session_id=f"s{n}", is_local=True)
@@ -287,6 +289,31 @@ async def test_restart_with_carried_entries_resumes_them_and_skips_their_notice(
     assert started == ["s5", "s6"]
     passed = notices.call_args.args[0]
     assert sorted(e.session_id for e in passed.entries) == ["s5", "s6"]
+
+
+@pytest.mark.asyncio
+async def test_first_model_response_starts_the_next_local_resume(config, monkeypatch):
+    # The pacing signal: the previous resume's first TurnEnd (its restore or
+    # prefill is done), not the end of its whole turn and not a fixed timer.
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "30")
+    bot = _bot(config)
+    order: list[str] = []
+    gates = {sid: asyncio.Event() for sid in "ab"}
+    turns: dict[str, asyncio.Task] = {}
+    marker = _marker(_local_entries("a", "b"))
+    with patch.object(bot, "_resume_maintenance_entry", side_effect=_gated_resume(order, gates, turns)):
+        runner = asyncio.create_task(bot._run_maintenance_resume(marker))
+        await asyncio.sleep(0.1)
+        assert order == ["start:a"]
+        bot._resume_first_response[TelegramRoute(chat_id=1, thread_id=1)].set()  # what TurnEnd does
+        await asyncio.sleep(0.05)
+        assert order == ["start:a", "start:b"]
+        await asyncio.wait_for(runner, 1)
+        assert not turns["a"].done()
+        for gate in gates.values():
+            gate.set()
+        await asyncio.gather(*turns.values())
+    assert bot._resume_first_response == {}
 
 
 # --- the incident, through the real resume path ------------------------------
@@ -336,7 +363,7 @@ async def _start(bot: TelegramBot, turns: _Turns):
 @pytest.mark.asyncio
 async def test_incident_every_route_resumes_once_across_a_second_restart_and_a_shutdown(config, monkeypatch):
     monkeypatch.setenv("OBS_MAINTENANCE_RESUME_STAGGER_SECONDS", "0")
-    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "0.3")
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "0.3")
     first = _bot(config)
     _midturn_fleet(first)
     _path, entries = first.write_maintenance_marker(source="restart-1")
@@ -379,7 +406,7 @@ async def test_incident_every_route_resumes_once_across_a_second_restart_and_a_s
     notices = patch.object(third, "_notify_restart_interrupted_children", AsyncMock())
     notified = notices.start()
     try:
-        monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "0.05")
+        monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "0.05")
         resume = third.start_maintenance_resume(include_crash=False)
         await asyncio.wait_for(resume, 5)
         started3 = [route for _t, route in turns3.started if route in LOCAL]
@@ -400,7 +427,7 @@ async def test_incident_every_route_resumes_once_across_a_second_restart_and_a_s
 @pytest.mark.asyncio
 async def test_incident_shutdown_autoresume_mid_chain_keeps_the_waiting_routes(config, monkeypatch):
     monkeypatch.setenv("OBS_MAINTENANCE_RESUME_STAGGER_SECONDS", "0")
-    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS", "30")
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "30")
     first = _bot(config)
     _midturn_fleet(first)
     first.write_maintenance_marker(source="restart-1")
@@ -424,3 +451,163 @@ async def test_incident_shutdown_autoresume_mid_chain_keeps_the_waiting_routes(c
         for p in patches:
             p.stop()
     await second.shutdown()
+
+
+# --- races found by the independent review ------------------------------------
+
+
+def _three_locals(bot: TelegramBot):
+    routes = LOCAL[:3]
+    for route in routes:
+        _busy_child(bot, route, sid=f"s{route.thread_id}", model=LOCAL_MODEL)
+        bot._get_state(route, create=False).busy = False  # restored routes are idle
+    return routes
+
+
+async def _resume_with(bot, routes, turns, **entry_kwargs):
+    entries = [
+        maint.ResumeEntry(chat_id=r.chat_id, thread_id=r.thread_id, session_id=f"s{r.thread_id}", is_local=True, **entry_kwargs)
+        for r in routes
+    ]
+    return asyncio.create_task(bot._run_maintenance_resume(_marker(entries)))
+
+
+@pytest.mark.asyncio
+async def test_a_wake_while_waiting_ends_the_wait_and_no_second_resume_follows(config, monkeypatch):
+    from obs_agent import telegram as telegram_mod
+
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "0.3")
+    bot = _bot(config)
+    routes = _three_locals(bot)
+    bot._primary_bot = MagicMock()
+    turns = _Turns(bot, forever=routes[0])
+    original = TelegramBot._run_and_send
+
+    async def run_and_send(**kwargs):
+        if kwargs.get("user_text") == "inbox wake":  # a real turn start on the waiting route
+            with patch.object(telegram_mod._event_tap, "emit_route", side_effect=RuntimeError("stop-here")):
+                try:
+                    await original(bot, **kwargs)
+                except RuntimeError:
+                    pass
+            kwargs["state"].busy = False
+            kwargs["state"].hook_state.execution_active = False
+            return
+        await turns(**kwargs)
+
+    activate = AsyncMock()
+    with patch.object(bot, "_send_system_html_message", AsyncMock(return_value=[])), patch.object(
+        bot, "_run_and_send", side_effect=run_and_send
+    ), patch.object(bot, "_activate_route_session", activate):
+        bot._resolve_session_for_trigger = AsyncMock(return_value=(True, None))
+        runner = await _resume_with(bot, routes, turns)
+        await asyncio.sleep(0.05)
+        wake_state = bot._get_state(routes[1], create=False)
+        await bot._run_and_send(state=wake_state, user_text="inbox wake", bot=MagicMock())
+        assert routes[1] not in bot._pending_resume_entries
+        await asyncio.wait_for(runner, 3)
+        turns.release.set()
+    resumed = [route for _t, route in turns.started]
+    assert resumed.count(routes[1]) == 0 and resumed.count(routes[0]) == 1 and resumed.count(routes[2]) == 1
+    activate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_while_waiting_drops_the_resume_without_a_snapshot(config, monkeypatch):
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "0.2")
+    bot = _bot(config)
+    routes = _three_locals(bot)
+    bot._primary_bot = MagicMock()
+    turns = _Turns(bot, forever=routes[0])
+    with patch.object(bot, "_send_system_html_message", AsyncMock(return_value=[])), patch.object(
+        bot, "_run_and_send", turns
+    ):
+        runner = await _resume_with(bot, routes, turns)
+        await asyncio.sleep(0.05)
+        bot._get_state(routes[1], create=False).hook_state.stop_latched_at = time.time()
+        await asyncio.wait_for(runner, 3)
+        turns.release.set()
+    assert [route for _t, route in turns.started] == [routes[0], routes[2]]
+
+
+@pytest.mark.asyncio
+async def test_a_busy_route_is_not_switched_to_the_saved_session(config, monkeypatch):
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "0.2")
+    bot = _bot(config)
+    routes = _three_locals(bot)
+    bot._primary_bot = MagicMock()
+    turns = _Turns(bot, forever=routes[0])
+    activate = AsyncMock()
+    with patch.object(bot, "_send_system_html_message", AsyncMock(return_value=[])), patch.object(
+        bot, "_run_and_send", turns
+    ), patch.object(bot, "_activate_route_session", activate):
+        entries = [
+            maint.ResumeEntry(chat_id=r.chat_id, thread_id=r.thread_id, session_id="saved-other", is_local=True)
+            for r in routes
+        ]
+        runner = asyncio.create_task(bot._run_maintenance_resume(_marker(entries)))
+        await asyncio.sleep(0.05)
+        bot._get_state(routes[1], create=False).busy = True  # another turn holds it
+        await asyncio.wait_for(runner, 3)
+        turns.release.set()
+    switched = [call.args[0].route for call in activate.await_args_list]
+    assert routes[1] not in switched and routes[0] in switched and routes[2] in switched
+
+
+@pytest.mark.asyncio
+async def test_snapshot_during_resume_preparation_keeps_queued_input(config, monkeypatch):
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "0")
+    bot = _bot(config)
+    routes = _three_locals(bot)[:1]
+    bot._primary_bot = MagicMock()
+    turns = _Turns(bot, forever=routes[0])
+    notice_sent = asyncio.Event()
+
+    async def slow_notice(**_kwargs):
+        await notice_sent.wait()
+        return []
+
+    with patch.object(bot, "_send_system_html_message", side_effect=slow_notice), patch.object(bot, "_run_and_send", turns):
+        entries = [
+            maint.ResumeEntry(
+                chat_id=routes[0].chat_id, thread_id=routes[0].thread_id, session_id="s1", is_local=True,
+                inflight_prompt="original request", crash_resume_count=1,
+                queued=[maint.QueuedEntry(text="queued before", telegram_message_id=4)],
+            )
+        ]
+        runner = asyncio.create_task(bot._run_maintenance_resume(_marker(entries)))
+        await asyncio.sleep(0.05)
+        assert bot._get_state(routes[0], create=False).busy  # claimed, notice pending
+        snap = bot._collect_maintenance_entries()
+        assert len(snap) == 1
+        assert snap[0].queued[0].text == "queued before" and snap[0].inflight_prompt == "original request"
+        assert snap[0].crash_resume_count == 1
+        notice_sent.set()
+        await asyncio.wait_for(runner, 2)
+        await asyncio.sleep(0.05)
+        turns.release.set()
+    assert bot._pending_resume_entries == {}
+    assert [route for _t, route in turns.started] == routes
+
+
+@pytest.mark.asyncio
+async def test_failed_notice_still_resumes_and_duplicates_resume_once(config, monkeypatch):
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_STAGGER_SECONDS", "0")
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS", "0")
+    bot = _bot(config)
+    routes = _three_locals(bot)[:2]
+    bot._primary_bot = MagicMock()
+    turns = _Turns(bot, forever=routes[0])
+    entries = [
+        maint.ResumeEntry(chat_id=routes[0].chat_id, thread_id=routes[0].thread_id, session_id="s1", is_local=True),
+        maint.ResumeEntry(chat_id=routes[0].chat_id, thread_id=routes[0].thread_id, session_id="s1", is_local=False),
+        maint.ResumeEntry(chat_id=routes[1].chat_id, thread_id=routes[1].thread_id, session_id="s2", is_local=True),
+    ]
+    with patch.object(bot, "_send_system_html_message", AsyncMock(side_effect=RuntimeError("telegram down"))), patch.object(
+        bot, "_run_and_send", turns
+    ):
+        await asyncio.wait_for(bot._run_maintenance_resume(_marker(entries)), 2)
+        await asyncio.sleep(0.05)
+        turns.release.set()
+    started = [route for _t, route in turns.started]
+    assert started.count(routes[0]) == 1 and started.count(routes[1]) == 1

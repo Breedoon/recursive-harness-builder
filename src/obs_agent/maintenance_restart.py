@@ -496,18 +496,19 @@ def crash_max_consecutive_from_env() -> int:
 
 
 # Local resumes start one at a time (obs-113): the next local route starts when
-# the previous resumed turn ends or this many seconds after it started,
-# whichever comes first. The expensive part of a local resume is its first
-# request (the Spark restores or prefills the whole conversation); after that a
-# resumed agent is an ordinary running agent. Waiting for the whole turn
-# (vault-u3b.86) let one long supervisor turn hold every other local route for
-# hours, and a second restart then dropped them.
-DEFAULT_LOCAL_RESUME_STAGGER_SECONDS = 60.0
+# the previous resumed turn has had its first model response (TurnEnd), or has
+# ended, or this many seconds after it started, whichever comes first. The
+# expensive part of a local resume is its first request (the Spark restores or
+# prefills the whole conversation); after that a resumed agent is an ordinary
+# running agent. Waiting for the whole turn (vault-u3b.86) let one long
+# supervisor turn hold every other local route for hours, and a second restart
+# then dropped them.
+DEFAULT_LOCAL_RESUME_MAX_WAIT_SECONDS = 300.0
 
 
-def local_resume_stagger_from_env(default: float = DEFAULT_LOCAL_RESUME_STAGGER_SECONDS) -> float:
-    """Longest wait between two local resume starts; ``0`` starts them back to back."""
-    raw = (os.environ.get("OBS_MAINTENANCE_RESUME_LOCAL_STAGGER_SECONDS") or "").strip()
+def local_resume_max_wait_from_env(default: float = DEFAULT_LOCAL_RESUME_MAX_WAIT_SECONDS) -> float:
+    """Longest wait for a local resume's first response before the next starts; ``0`` = no wait."""
+    raw = (os.environ.get("OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS") or "").strip()
     try:
         value = float(raw) if raw else float(default)
     except ValueError:
