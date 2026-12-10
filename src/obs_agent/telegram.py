@@ -2295,7 +2295,8 @@ class TelegramBot:
         Persisted status stays ``launched`` until a run finishes; the finish
         path persists the terminal status together with the callback id. An
         inbox wake re-points ``parent_route`` at the child itself, so such runs
-        never owed a parent anything.
+        never owed a parent anything, except a wake by the child's lineage
+        parent, which points it at that parent and is owed like a launch.
         """
         return (
             (record.status or "completed") not in {"completed", "failed", "stopped"}
@@ -13822,6 +13823,9 @@ class TelegramBot:
             record.parent_source_uuid = (
                 self._session_heads.get(reply_session_id or "") or record.parent_source_uuid
             )
+            # The parent asked and is waiting: a launch-time opt-out (ops-1014)
+            # does not silence the answer to its own re-check.
+            record.notify_parent_on_completion = True
             logger.info(
                 "[team_wake] completion will call back the waking parent task_id=%s parent=%s",
                 record.task_id,
@@ -13849,7 +13853,7 @@ class TelegramBot:
         record.child_completion_message_id = None
         record.tool_use_id = None
         record.launch_tool_name = "AgentTask"
-        if reply_state is not None:
+        if reply_state is not None and not owed_callback:
             # The wake notice is in the child's topic; the parent's marker has
             # no message of its own to reply to, so it gets a synthetic generation.
             record.launch_parent_message_id = self._run_generation(None)
@@ -14056,10 +14060,9 @@ class TelegramBot:
             parent_state = self._resolve_route_inbox_target(team_name=team_name, agent_name=sender_name)
             if parent_state is not None:
                 resolved = parent_state.route
-        if sender_route is not None:
-            if resolved is not None and resolved != sender_route:
-                return None
-            return sender_route
+        if sender_route is not None and resolved != sender_route:
+            # Only the parent's own route counts; an unresolvable parent gets no callback.
+            return None
         return resolved
 
     async def _handle_inbox_message_notification(
