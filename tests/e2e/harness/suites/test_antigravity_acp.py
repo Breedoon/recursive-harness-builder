@@ -191,7 +191,9 @@ async def test_antigravity_agent_tool_parameters(lane):
     assert end.get("cli_runtime") == "antigravity-acp", end
     child_topic = int(end["topic_id"])
     text = await _bot_text(lane, child_topic, None)
-    line = next((l for l in text.splitlines() if f"PARAMS-{nonce}" in l), "")
+    # The topic also shows the launch prompt, which names PARAMS-<nonce>; the answer is the agent's own line.
+    line = next((l for l in reversed(text.splitlines())
+                 if f"PARAMS-{nonce}" in l and "Isolated E2E fixture" not in l), "")
     assert line and f"GC-{nonce}" in line, text[-3000:]
 
     with lane.state_db() as db:
