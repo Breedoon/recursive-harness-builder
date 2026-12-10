@@ -814,3 +814,39 @@ def test_only_a_real_model_response_releases_the_next_local_resume(config):
     assert not first.is_set()  # another route's response
     bot._note_resume_first_response(route, TurnEndEvent(jsonl_uuid="a2", message_role="assistant"))
     assert first.is_set()
+
+
+@pytest.mark.asyncio
+async def test_a_running_turn_does_not_hold_up_the_resumes_behind_it(config, monkeypatch):
+    # Live 2026-12-10 06:18-06:23Z: a hosted route woken right after the
+    # restart held its route lock for its whole turn, and the hosted resumes
+    # queued behind it waited ~5 minutes for that lock.
+    monkeypatch.setenv("OBS_MAINTENANCE_RESUME_STAGGER_SECONDS", "0")
+    bot = _bot(config)
+    busy_route, next_route = HOSTED[0], HOSTED[1]
+    for route in (busy_route, next_route):
+        _busy_child(bot, route, sid=f"s{route.thread_id}", model="claude-opus-5-5")
+        bot._get_state(route, create=False).busy = False
+    bot._primary_bot = MagicMock()
+    turns = _Turns(bot, forever=None)
+    entries = [
+        maint.ResumeEntry(chat_id=r.chat_id, thread_id=r.thread_id, session_id=f"s{r.thread_id}", is_local=False)
+        for r in (busy_route, next_route)
+    ]
+    marker = _marker(entries)
+    marker.entries = bot._register_pending_resumes(marker.entries)
+    bot._registered_resume_marker = marker
+    # A wake turn started on busy_route (it clears the pending entry) and holds the lock.
+    bot._pending_resume_entries.pop(busy_route)
+    bot._get_state(busy_route, create=False).busy = True
+    lock = bot._get_route_lock(busy_route)
+    await lock.acquire()
+    try:
+        with patch.object(bot, "_send_system_html_message", AsyncMock(return_value=[])), patch.object(
+            bot, "_run_and_send", turns
+        ):
+            await asyncio.wait_for(bot._run_maintenance_resume(marker), 1)
+            await asyncio.sleep(0.05)
+    finally:
+        lock.release()
+    assert [route for _t, route in turns.started] == [next_route]

@@ -2926,7 +2926,16 @@ class TelegramBot:
             return None
         # Claim the route before touching its session (obs-113 review): a wake
         # or a /stop that got there first wins, and no session is switched
-        # under a turn that is already running.
+        # under a turn that is already running. Checked once before taking the
+        # route lock too: a running turn holds that lock until it ends, and
+        # waiting for it would hold up every resume queued behind this one
+        # (live 2026-12-10 06:18-06:23Z: hosted resumes waited ~5 min).
+        if state.busy:
+            logger.warning("[maintenance_restart] skip route=%s reason=already_busy", route)
+            return None
+        if still_wanted is not None and not still_wanted():
+            logger.warning("[maintenance_restart] skip route=%s reason=superseded_or_stopped", route)
+            return None
         lock = self._get_route_lock(route)
         async with lock:
             if state.busy:
