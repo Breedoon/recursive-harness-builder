@@ -3083,10 +3083,11 @@ class TelegramBot:
             for entry in crash.entries:
                 if entry.crash_resume_count >= limit:
                     if entry.queued:
-                        # vault-b22t.5: not resumed, but its input is kept and
-                        # waits for the next turn (held), like input kept at a stop.
+                        # vault-b22t.5: not resumed, but its input is kept. Latched,
+                        # so even a person's message waits for explicit new input
+                        # instead of waking the route the guard just skipped.
                         crash.kept.append(_dc_replace(
-                            entry, queued=[_dc_replace(item, held=True) for item in entry.queued], latched=False,
+                            entry, queued=[_dc_replace(item, held=True) for item in entry.queued], latched=True,
                         ))
                     logger.warning(
                         "[crash_resume] not resuming route chat=%s thread=%s session=%s: "
@@ -8741,6 +8742,10 @@ class TelegramBot:
 
     async def shutdown(self) -> None:
         """Stop background tasks owned by this adapter."""
+        if self._crash_refresh_handle is not None:
+            # vault-b22t.5: an old instance must not rewrite the snapshot after it.
+            self._crash_refresh_handle.cancel()
+            self._crash_refresh_handle = None
         if self._external_agents is not None:
             try:
                 await self._external_agents.stop()

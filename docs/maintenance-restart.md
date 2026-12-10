@@ -365,7 +365,7 @@ Tests: `tests/test_freeze_guard.py` runs the real vault tool against isolated st
    when queued input is handed to the model (`queue_delivered`) or a turn ends
    with input kept, and its writer logs `kept_routes=N` on its first write.
    A route the crash-loop guard (step 9) does not resume keeps its queued
-   input, held for its next turn; a `/stop` on a route still waiting for its
+   input, latched, so it waits for explicit new input; a `/stop` on a route still waiting for its
    resume keeps that resume's saved messages the same way. Limits: input that
    reaches an idle, stopped route without a turn end (a callback to a latched
    agent) is in the crash snapshot only at the next 15 s write, and a crash
