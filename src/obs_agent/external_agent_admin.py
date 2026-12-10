@@ -17,7 +17,8 @@ import asyncio
 import json
 import sys
 
-from obs_agent.external_agent_runtime import default_providers, journal_path
+from obs_agent import external_agent_runtime
+from obs_agent.external_agent_runtime import journal_path
 from obs_agent.external_agent_service import ExternalAgentService
 from obs_agent.external_agent_store import ExternalAgentStore
 from obs_agent.external_agents import AgentBinding, ProviderIdentity
@@ -57,6 +58,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     journal = journal_path()
+    if args.command != "attach-dot" and not journal.exists():
+        raise SystemExit(f"no external-agent journal at {journal}; run attach-dot first")
     store = ExternalAgentStore(journal)
     try:
         if args.command == "attach-dot":
@@ -96,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
             job = store.job(args.message_id)
             if not job:
                 raise SystemExit("no such job")
-            service = ExternalAgentService(store, default_providers(journal))
+            service = ExternalAgentService(store, external_agent_runtime.default_providers(journal))
             print(json.dumps(asyncio.run(service.reconcile_unknown(
                 ProviderIdentity(job["provider"], job["external_id"]), args.message_id))))
     finally:

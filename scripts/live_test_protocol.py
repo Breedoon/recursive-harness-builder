@@ -1635,6 +1635,8 @@ def _expected_runtime_environment(
         "OBS_TEST_ATTESTATION": str(CONTAINER_ATTESTATION_FILE),
         "OBS_CACHE_PROXY_PORT": str(ports["cache"]),
         "OBS_DAEMON_PORT": str(ports["daemon"]),
+        # ops-826.5: never the production external-agent journal, which drives the real Dot UI.
+        "OBS_EXTERNAL_AGENTS_JOURNAL": str(Path(str(topology["home"])) / "external-agents-disabled" / "journal.sqlite"),
     }
 
 

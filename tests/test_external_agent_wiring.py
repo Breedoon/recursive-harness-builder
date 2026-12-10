@@ -206,3 +206,77 @@ def _noop_stop(runtime):
             runtime._task.cancel()
         runtime.store.close()
     return stop
+
+
+async def test_a_cold_asker_is_not_woken_later_by_the_inbox_poller(journal, config):
+    import time
+    from unittest.mock import AsyncMock
+
+    bot = TelegramBot(config, enable_background_poller=False)
+    route = TelegramRoute(chat_id=-100123, thread_id=9)
+    bot._get_state(route)
+    bot._route_inbox_targets[(TEAM, ASKER)] = route
+
+    def cold_validator(_route):
+        async def validate(_payload):
+            return {"deliverable": False, "cold": True, "reason": "idle past its cache lifetime"}
+        return validate
+
+    bot._make_inbox_recipient_validator = cold_validator
+    bot._handle_inbox_message_notification = AsyncMock()
+    delivery = InboxDelivery("reply:m9", "m9", "corr-m9", "external-agents", "dot", TEAM, ASKER, "the answer\n", time.time())
+    result = await bot._deliver_external_reply(delivery)
+    assert result.payload["wake_state"] == "cold"
+    assert bot._cached_latest_unread_team_inbox_message(team_name=TEAM, agent_name=ASKER) is not None  # it is unread
+    await bot._poll_team_worker_inbox_wakes()
+    bot._handle_inbox_message_notification.assert_not_awaited()
+    await bot.shutdown()
+
+
+async def test_one_failing_job_does_not_stop_reply_delivery(journal):
+    admin(["attach-dot", "--team", "external-agents", "--grant", "*"])
+    deliveries: list[InboxDelivery] = []
+    runtime = runtime_with_sim(journal, deliveries)
+    runtime.enqueue(runtime.route("external-agents", "dot"), sender_team=TEAM, sender_agent=ASKER, content="Q")
+    for _ in range(2):
+        await runtime.step()
+    assert len(deliveries) == 1
+    deliveries.clear()
+    # A reply is queued but the provider channel now raises on every step.
+    store = runtime.store
+    job = store.jobs()[0]["message_id"]
+    store.db.execute("UPDATE deliveries SET state='queued' WHERE message_id=?", (job,))
+
+    async def broken(*_a, **_k):
+        raise RuntimeError("poisoned")
+    runtime._advance = broken
+    await runtime.step()
+    assert len(deliveries) == 1
+    store.close()
+
+
+async def test_enqueue_while_busy_keeps_the_backoff(journal):
+    admin(["attach-dot", "--team", "external-agents", "--grant", "*"])
+    runtime = runtime_with_sim(journal, [])
+    binding = runtime.route("external-agents", "dot")
+    runtime.enqueue(binding, sender_team=TEAM, sender_agent=ASKER, content="first")
+    pace = runtime._pace[binding.identity]
+    pace.busy_streak, pace.due = 3, 500.0
+    runtime.enqueue(binding, sender_team=TEAM, sender_agent=ASKER, content="second")
+    assert pace.due == 500.0
+    runtime.store.close()
+
+
+def test_admin_never_creates_the_journal_except_attach(journal):
+    with pytest.raises(SystemExit):
+        admin(["status"])
+    assert not journal.exists()
+
+
+def test_only_the_production_daemon_uses_the_default_journal(monkeypatch):
+    from obs_agent import external_agent_runtime as rt
+    monkeypatch.delenv("OBS_EXTERNAL_AGENTS_JOURNAL", raising=False)
+    monkeypatch.delenv("OBS_KILLSWITCH_SENTINEL", raising=False)
+    assert rt.daemon_journal() is None
+    monkeypatch.setenv("OBS_KILLSWITCH_SENTINEL", "/x")
+    assert rt.daemon_journal() == rt.DEFAULT_JOURNAL

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -36,6 +37,19 @@ Contains = Callable[[InboxDelivery], Awaitable[bool]]
 
 def journal_path() -> Path:
     return Path(os.environ.get(JOURNAL_ENV) or DEFAULT_JOURNAL)
+
+
+def daemon_journal() -> Path | None:
+    """The journal this daemon may run, or None.
+
+    The default journal drives the real Dot UI, so only the production daemon (started by
+    deploy/obs-telegram-prod-wrapper.sh, which sets OBS_KILLSWITCH_SENTINEL) uses it; any other
+    daemon (live-test lanes, E2E, a test bot) runs external agents only when its launcher names a
+    journal explicitly.
+    """
+    if os.environ.get(JOURNAL_ENV):
+        return Path(os.environ[JOURNAL_ENV])
+    return DEFAULT_JOURNAL if os.environ.get("OBS_KILLSWITCH_SENTINEL") else None
 
 
 def default_providers(journal: Path) -> dict[str, Any]:
@@ -69,8 +83,8 @@ class ExternalAgentRuntime:
 
     @classmethod
     def from_environment(cls, deliver: Deliver, contains: Contains) -> "ExternalAgentRuntime | None":
-        journal = journal_path()
-        if not journal.exists():
+        journal = daemon_journal()
+        if journal is None or not journal.exists():
             return None
         store = ExternalAgentStore(journal)
         return cls(store, default_providers(journal), deliver, contains)
@@ -101,16 +115,18 @@ class ExternalAgentRuntime:
                     "reason": f"team {sender_team} has no grant to message {binding.agent}"}
         try:
             self.store.enqueue(binding.identity, message, expected_binding=binding, expected_grant=grant)
-        except ExternalAgentError as exc:
+        except (ExternalAgentError, sqlite3.Error) as exc:
             return {"success": False, "delivered": False, "outcome": "rejected", "reason": str(exc)}
-        self._pace.setdefault(binding.identity, _Pace()).due = 0.0
+        pace = self._pace.setdefault(binding.identity, _Pace())
+        if pace.busy_streak == 0:  # while the provider is busy with another turn, keep backing off
+            pace.due = 0.0
         self.wake()
         manifest = MANIFESTS.get(binding.identity.provider)
         return {"success": True, "delivered": False, "outcome": "queued", "message_id": message_id,
                 "correlation_id": message.correlation_id, "team_name": binding.team, "recipient": binding.agent,
                 "tier": manifest.tier.value if manifest else "unknown",
                 "note": (f"{binding.agent} is an external agent. Your message is queued for it; its reply arrives "
-                         f"in your inbox from {binding.agent}, usually within minutes. You do not need to wait or poll.")}
+                         f"in your inbox from {binding.agent}, usually within minutes; you do not need to poll. If you are idle long enough to go cold, it waits unread in your inbox instead of waking you.")}
 
     def directory(self, sender_team: str) -> list[dict[str, Any]]:
         """External agents this team may message, with their tier and declared capabilities."""
@@ -169,27 +185,38 @@ class ExternalAgentRuntime:
         for identity in self.store.runnable_identities():
             if identity.provider not in self.providers:
                 continue
-            pace = self._pace.setdefault(identity, _Pace())
-            if now >= pace.next_reconcile:
-                pace.next_reconcile = now + self.reconcile_every
-                for message_id in self.store.unknown_jobs(identity):
-                    try:
-                        outcome = await service.reconcile_unknown(identity, message_id)
-                    except (ChannelBusy, StateConflict):
-                        continue
-                    results.append(outcome)
-                    if outcome["state"] != "send-unknown":
-                        logger.info("external agent job %s reconciled: %s", message_id, outcome["state"])
-            if now < pace.due:
-                continue
             try:
-                outcome = await service.run_once(identity)
-            except ChannelBusy:
-                outcome = {"state": "channel-busy"}
-            results.append(outcome)
-            self._schedule(identity, pace, outcome, now)
+                await self._advance(identity, now, service, results)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # One poisoned job must not stop other providers or the delivery of finished replies.
+                logger.warning("external agent %s/%s step failed", identity.provider, identity.external_id, exc_info=True)
+                self._pace.setdefault(identity, _Pace()).due = now + self.tick
         results.extend(await self._deliver_all())
         return results
+
+    async def _advance(self, identity: ProviderIdentity, now: float, service: ExternalAgentService,
+                       results: list[dict[str, Any]]) -> None:
+        pace = self._pace.setdefault(identity, _Pace())
+        if now >= pace.next_reconcile:
+            pace.next_reconcile = now + self.reconcile_every
+            for message_id in self.store.unknown_jobs(identity):
+                try:
+                    outcome = await service.reconcile_unknown(identity, message_id)
+                except (ChannelBusy, StateConflict):
+                    continue
+                results.append(outcome)
+                if outcome["state"] != "send-unknown":
+                    logger.info("external agent job %s reconciled: %s", message_id, outcome["state"])
+        if now < pace.due:
+            return
+        try:
+            outcome = await service.run_once(identity)
+        except ChannelBusy:
+            outcome = {"state": "channel-busy"}
+        results.append(outcome)
+        self._schedule(identity, pace, outcome, now)
 
     def _schedule(self, identity: ProviderIdentity, pace: _Pace, outcome: dict[str, Any], now: float) -> None:
         state = outcome.get("state")

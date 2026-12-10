@@ -634,12 +634,15 @@ def _team_inbox_path(team_name: str, agent_name: str) -> Path:
 
 
 def _read_inbox_entries(path: Path) -> list[dict]:
+    """Like SendInboxMessage and ReadInbox, an unreadable inbox reads as empty."""
     if not path.exists():
         return []
-    loaded = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(loaded, list):
-        raise ValueError(f"inbox is not a list: {path}")
-    return [item for item in loaded if isinstance(item, dict)]
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        logger.warning("Failed reading inbox JSON: %s", path, exc_info=True)
+        return []
+    return [item for item in loaded if isinstance(item, dict)] if isinstance(loaded, list) else []
 
 
 async def append_inbox_entry_once(team_name: str, agent_name: str, entry: dict, *, delivery_id: str) -> bool:
@@ -655,7 +658,9 @@ async def append_inbox_entry_once(team_name: str, agent_name: str, entry: dict, 
         if any(item.get("_obs_delivery_id") == delivery_id for item in entries):
             return False
         entries.append({**entry, "_obs_delivery_id": delivery_id})
-        path.write_text(json.dumps(entries, ensure_ascii=True), encoding="utf-8")
+        from obs_agent.inbox_file import write_inbox_atomic
+
+        write_inbox_atomic(path, entries)  # a crash mid-write leaves the old inbox, never a torn one
         return True
 
 

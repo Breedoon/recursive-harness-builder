@@ -8254,6 +8254,11 @@ class TelegramBot:
                 wake = "cold"  # kept in its inbox; read at its next wake
             elif not status.get("deliverable"):
                 wake = "failed"
+            if wake in {"cold", "failed"}:
+                # The inbox poller wakes any agent with an unread message it has not seen; mark this one
+                # seen, with the poller's own fingerprint, so a cold asker is not cold-woken a poll later.
+                fingerprint = f"{delivery.from_agent.strip() or None}:{summary.strip() or None}:{delivery.content.strip() or None}"[:200]
+                self._notified_inbox_keys.add((delivery.to_team, delivery.to_agent, fingerprint))
             else:
                 notified = await self._make_inbox_message_notifier(sentinel)({
                     "team_name": delivery.to_team, "recipient": delivery.to_agent, "sender": delivery.from_agent,
