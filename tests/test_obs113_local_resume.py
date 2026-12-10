@@ -690,26 +690,38 @@ async def test_real_stop_handlers_cancel_a_waiting_resume(config, monkeypatch, h
 
 
 @pytest.mark.asyncio
-async def test_a_wake_that_supersedes_the_resume_gets_its_note_and_queued_input(config):
-    from obs_agent import telegram as telegram_mod
-
+async def test_a_wake_that_supersedes_the_resume_carries_its_note_and_input_durably(config):
+    # The handed-over note, original request and saved messages become part of
+    # the wake turn's own input, so a snapshot taken after the turn starts and
+    # before any model response still holds them.
     bot = _bot(config)
-    route = _three_locals(bot)[0]
-    state = bot._get_state(route, create=False)
+    route = LOCAL[0]
+    state = bot._get_state(route, topic_title="Worker")  # no transcript yet: first turn
     bot._pending_resume_meta = (time.time() - 60, "maintenance")
     bot._pending_resume_entries[route] = maint.ResumeEntry(
-        chat_id=route.chat_id, thread_id=route.thread_id, session_id="s1", is_local=True,
+        chat_id=route.chat_id, thread_id=route.thread_id, session_id=None, is_local=True,
         inflight_prompt="original request", queued=[maint.QueuedEntry(text="queued before", telegram_message_id=4)],
     )
     bot._resolve_session_for_trigger = AsyncMock(return_value=(True, None))
-    with patch.object(telegram_mod._event_tap, "emit_route", side_effect=RuntimeError("stop-here")):
-        with pytest.raises(RuntimeError):
+    snapshots = []
+
+    def snapshot_then_stop(*_args, **_kwargs):
+        snapshots.append(bot._collect_maintenance_entries())
+        raise RuntimeError("stop-here")
+
+    with patch.object(bot, "_bind_state_session", side_effect=snapshot_then_stop), patch.object(
+        bot, "_send_system_message", AsyncMock()
+    ), patch.object(bot, "_flush_turn", AsyncMock()):
+        try:
             await bot._run_and_send(state=state, user_text="inbox wake", bot=MagicMock())
-    delivered = []
-    while not state.hook_state.message_queue.empty():
-        delivered.append(state.hook_state.message_queue.get_nowait().text)
-    assert "restarted for maintenance" in delivered[0] and "original request" in delivered[0]
-    assert delivered[1:] == ["queued before"]
+        except Exception:  # the turn's own error handling may re-raise; only the snapshot matters
+            pass
+    [entry] = snapshots[0]
+    assert entry.thread_id == route.thread_id
+    text = entry.inflight_prompt
+    assert "restarted for maintenance" in text and "original request" in text
+    assert text.index("queued before") < text.index("inbox wake")
+    assert bot._pending_resume_entries == {}
 
 
 @pytest.mark.asyncio

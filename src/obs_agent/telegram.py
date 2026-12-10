@@ -2459,28 +2459,30 @@ class TelegramBot:
             queued = list(entry.queued)
             current = (live or {}).get((route.chat_id, route.thread_id))
             if current is not None:
-                seen = {(item.telegram_message_id, item.text) for item in queued}
-                queued += [item for item in current.queued if (item.telegram_message_id, item.text) not in seen]
+                # Only id-carrying messages can be recognised as repeats; id-less
+                # ones are new input on the live route and are kept.
+                seen = {item.telegram_message_id for item in queued if item.telegram_message_id is not None}
+                queued += [
+                    item
+                    for item in current.queued
+                    if item.telegram_message_id is None or item.telegram_message_id not in seen
+                ]
             carried.append(_dc_replace(entry, queued=queued))
         return carried
 
-    def _hand_superseded_resume_to_turn(self, state: TelegramSessionState, entry: _maint.ResumeEntry) -> None:
+    def _superseded_resume_text(self, entry: _maint.ResumeEntry) -> str:
+        """obs-113: what a superseded resume would have carried, for the turn that replaced it."""
         meta = self._pending_resume_meta
-        note = _maint.build_resume_prompt(
-            requested_at=meta[0] if meta else time.time(),
-            queued_count=len(entry.queued),
-            kind=meta[1] if meta else "maintenance",
-            original_prompt=entry.inflight_prompt,
-        )
-        state.hook_state.message_queue.put_nowait(QueuedMessage(text=note))
-        for item in entry.queued:
-            state.hook_state.message_queue.put_nowait(
-                QueuedMessage(
-                    text=item.text,
-                    telegram_message_id=item.telegram_message_id,
-                    reply_to_message_id=item.reply_to_message_id,
-                )
+        parts = [
+            _maint.build_resume_prompt(
+                requested_at=meta[0] if meta else time.time(),
+                queued_count=len(entry.queued),
+                kind=meta[1] if meta else "maintenance",
+                original_prompt=entry.inflight_prompt,
             )
+        ]
+        parts += [item.text for item in entry.queued]
+        return "\n\n".join(parts)
 
     def _register_pending_resumes(self, entries: list[_maint.ResumeEntry]) -> list[_maint.ResumeEntry]:
         """obs-113: one entry per route (first wins); a route already running a turn is left to it."""
@@ -2960,6 +2962,10 @@ class TelegramBot:
         marker_message_id = self._sent_message_id(marker_messages[0]) if marker_messages else None
         if queued:
             state.pending_messages = list(state.pending_messages) + queued
+        if self._pending_resume_entries.get(route) is entry:
+            # obs-113: handed over. From here the live route (its queued input,
+            # the re-armed record below, then the turn) is what snapshots carry.
+            self._pending_resume_entries.pop(route, None)
 
         if record is not None:
             # Re-arm the parent callback so a waiting parent hears about the
@@ -11020,7 +11026,9 @@ class TelegramBot:
             # cut-off turn's original request, messages queued before the
             # restart) is handed to this turn instead.
             logger.warning("[maintenance_restart] pending resume cleared: a turn started route=%s", state.route)
-            self._hand_superseded_resume_to_turn(state, superseded)
+            # Part of this turn's own input, so it is in the transcript (and in
+            # any later snapshot) exactly like the turn's trigger.
+            user_text = self._superseded_resume_text(superseded) + "\n\n" + user_text
         state.last_bot = bot
         state.hook_state.interrupt_flag = False
         state.hook_state.interrupt_requested = False
