@@ -2028,7 +2028,8 @@ class TestBackgroundPoller:
         assert summary_calls, "Expected completion summary call"
         assert summary_calls[-1].kwargs.get("priority") == _PRIORITY_ASSISTANT
 
-    async def test_run_and_send_drops_pending_messages_after_interrupt(self, config):
+    async def test_run_and_send_keeps_pending_messages_after_interrupt(self, config):
+        """vault-b22t: a stop ends the turn, never the queued input."""
         bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
         state = _state(bot)
         assert state is not None
@@ -2051,10 +2052,10 @@ class TestBackgroundPoller:
                 bot=fake_bot,
             )
 
-        assert instance.remaining_pending == [QueuedMessage(text="queued-after-stop")]
-        assert state.pending_messages == []
+        assert state.pending_messages == [QueuedMessage(text="queued-after-stop")]
+        assert state.hold_queued_notices is True
 
-    async def test_run_and_send_completion_summary_reports_interrupt_discard_count(self, config):
+    async def test_run_and_send_completion_summary_reports_interrupt_kept_count(self, config):
         bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
         state = _state(bot)
         assert state is not None
@@ -2086,7 +2087,7 @@ class TestBackgroundPoller:
 
         summary_texts = [str(call.kwargs.get("text", "")) for call in mock_send_system.await_args_list]
         assert any(
-            "interrupted; 2 queued messages discarded" in text and "context:" in text
+            "interrupted; 2 queued messages kept for the next turn" in text and "context:" in text
             for text in summary_texts
         )
 
