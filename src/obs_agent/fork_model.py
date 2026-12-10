@@ -10,7 +10,9 @@ Rules (general, not a reflection special case):
 * No ``model`` (or ``inherit`` / ``source``) -> the child runs on the source session's own model
   and effort. Before this fix an explicit ``session_source`` silently ran on the *launcher's*
   model (a GLM watcher forking an Opus transcript ran on GLM: total cache miss).
-* An explicit ``model`` is honoured when it is in the source's model family.
+* An explicit ``model`` is honoured when it is in the source's model family. Shorthand aliases
+  (``sol``, ``terra``, ``ds``...) are resolved before the family check and the same-model
+  comparison (obs-114 S1-01/S1-02: the raw alias used to slip past both).
 * An explicit model from another family (Claude / GPT / local) is refused loudly: the copied
   transcript is in the source provider's format and its cache lives with that provider.
 * A source whose model cannot be determined is refused loudly; never a silent fallback.
@@ -27,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from obs_agent.cache_readiness import model_family
+from obs_agent.config import resolve_model, split_context_suffix
 
 _TAIL = 2 * 1024 * 1024
 INHERIT_WORDS = {"", "inherit", "source"}
@@ -70,18 +73,50 @@ def jsonl_model(path: Path | None) -> str | None:
     return None
 
 
+def _family(model: str) -> str | None:
+    family = model_family(model)
+    if family is None and "gemini" in model.lower():
+        return "gemini"
+    return family
+
+
+def _resolve(model: str) -> str:
+    try:
+        return resolve_model(model)
+    except ValueError as exc:
+        raise ForkModelError(f"invalid model {model!r}: {exc}") from None
+
+
+def _split(model: str) -> tuple[str, int | None]:
+    try:
+        clean, ctx = split_context_suffix(model)
+    except ValueError:
+        return model.strip(), None
+    return clean.strip(), ctx
+
+
 def choose(requested: str | None, source: SourceModel, *, source_label: str) -> tuple[str, bool]:
     """(model to run, whether it is the source's own model). Raises ForkModelError."""
     raw = (requested or "").strip()
     if raw.lower() in INHERIT_WORDS:
         return source.model, True
-    source_family = model_family(source.model)
-    requested_family = model_family(raw)
+    resolved = _resolve(raw)
+    try:
+        source_resolved = resolve_model(source.model)
+    except ValueError:
+        source_resolved = source.model
+    source_family = _family(source_resolved)
+    requested_family = _family(resolved)
     if source_family and requested_family and source_family != requested_family:
+        shown = raw if raw == resolved else f"{raw} ({resolved})"
         raise ForkModelError(
             f"cannot fork {source_label} (model {source.model}, family {source_family}) onto "
-            f"model {raw} (family {requested_family}): the copied history and its prompt cache "
+            f"model {shown} (family {requested_family}): the copied history and its prompt cache "
             "belong to the source provider. Omit model (the fork then runs on the source's model), "
             "or use fork=false for a fresh session on another model."
         )
-    return raw, raw == source.model
+    req_clean, req_ctx = _split(resolved)
+    src_clean, src_ctx = _split(source_resolved)
+    if req_clean.lower() == src_clean.lower() and (req_ctx is None or req_ctx == src_ctx):
+        return source.model, True
+    return resolved, False

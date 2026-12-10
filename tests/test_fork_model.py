@@ -107,3 +107,66 @@ async def test_cross_family_fork_fails_loudly(config, tmp_path):
                 route=launcher.route,
                 args={"prompt": "x", "fork": True, "session_source": "s", "model": "glm", "allow_cold_wake": True},
             )
+
+
+# obs-114 S1-01/S1-02: aliases are resolved before the family check and the same-model compare.
+from obs_agent.cache_readiness import model_family  # noqa: E402
+from obs_agent.config import MODEL_RESOLUTION, resolve_model  # noqa: E402
+
+_SOURCES = {
+    "claude": fm.SourceModel("claude-opus-5-5[1m]", "high", "route"),
+    "gpt": fm.SourceModel("gpt-6.1-terra", "medium", "route"),
+    "local": fm.SourceModel("local-sparks-glm-5.3-flash-uncensored", None, "jsonl"),
+    "gemini": fm.SourceModel("gemini-4-hydrogen", None, "jsonl"),
+}
+
+
+def _alias_family(alias: str) -> str:
+    target = resolve_model(alias)
+    return model_family(target) or ("gemini" if "gemini" in target else "?")
+
+
+def test_every_alias_has_a_known_family():
+    assert {a: _alias_family(a) for a in MODEL_RESOLUTION if _alias_family(a) == "?"} == {}
+
+
+@pytest.mark.parametrize("source_family", sorted(_SOURCES))
+@pytest.mark.parametrize("alias", sorted(MODEL_RESOLUTION))
+def test_every_alias_is_classified_after_resolution(alias, source_family):
+    src = _SOURCES[source_family]
+    for requested in (alias, alias.upper(), f"{alias}[200k]"):
+        if _alias_family(alias) != source_family:
+            with pytest.raises(fm.ForkModelError, match=f"family {source_family}.*family {_alias_family(alias)}"):
+                fm.choose(requested, src, source_label="s")
+            continue
+        model, same = fm.choose(requested, src, source_label="s")
+        resolved = resolve_model(requested)
+        if same:
+            assert model == src.model
+        else:
+            assert model == resolved
+
+
+def test_alias_of_source_model_counts_as_same_and_keeps_source_suffix():
+    src = _SOURCES["claude"]
+    assert fm.choose("opus", src, source_label="s") == ("claude-opus-5-5[1m]", True)
+    assert fm.choose("claude", src, source_label="s") == ("claude-opus-5-5[1m]", True)
+    assert fm.choose("opus[1m]", src, source_label="s") == ("claude-opus-5-5[1m]", True)
+    assert fm.choose("opus[200k]", src, source_label="s") == ("claude-opus-5-5[200k]", False)
+    assert fm.choose("sonnet", src, source_label="s") == ("claude-sonnet-5-5", False)
+    assert fm.choose("terra", _SOURCES["gpt"], source_label="s") == ("gpt-6.1-terra", True)
+    assert fm.choose("glm", _SOURCES["local"], source_label="s") == ("local-sparks-glm-5.3-flash-uncensored", True)
+    assert fm.choose("ds", _SOURCES["local"], source_label="s") == ("local-sparks-deepseek-v4.1-flash-1017", False)
+
+
+def test_review_repro_sol_from_opus_is_refused():
+    with pytest.raises(fm.ForkModelError, match=r"model sol \(gpt-6.2-sol\) \(family gpt\)"):
+        fm.choose("sol", fm.SourceModel("claude-opus-5-5[1m]", "high", "route"), source_label="s")
+
+
+async def test_alias_fork_on_own_head_inherits_effort(config, tmp_path):
+    bot, launcher = _bot(config)
+    kw = await _launch(bot, launcher, _jsonl(tmp_path / "opus.jsonl", "claude-opus-5-5"), model="opus")
+    assert kw["model"] == "claude-opus-5-5" and kw["effort"] == "auto"
+    with pytest.raises(fm.ForkModelError, match="family claude.*family gpt"):
+        await _launch(bot, launcher, _jsonl(tmp_path / "o2.jsonl", "claude-opus-5-5"), model="sol")
