@@ -2488,6 +2488,17 @@ class TelegramBot:
         parts += [item.text for item in entry.queued]
         return "\n\n".join(parts)
 
+    def _note_resume_first_response(self, route: TelegramRoute, event: TurnEndEvent) -> None:
+        """obs-113: a paced local resume's first model response releases the next resume.
+
+        Only a non-error assistant message counts: the runner also ends a
+        "turn" for init/system messages and user or tool-result echoes, which
+        arrive before the Spark has finished the restore or prefill.
+        """
+        first_response = self._resume_first_response.get(route)
+        if first_response is not None and event.message_role == "assistant" and not event.is_error:
+            first_response.set()
+
     def _clear_superseded_resume(self, route: TelegramRoute) -> None:
         if self._superseded_resume_entries.pop(route, None) is not None:
             logger.info("[maintenance_restart] superseded resume input is in the transcript route=%s", route)
@@ -11285,9 +11296,7 @@ class TelegramBot:
                         "[run_and_send] TurnEnd #%d items=%d route=%s",
                         turn_count, len(turn_items), state.route,
                     )
-                    first_response = self._resume_first_response.get(state.route)
-                    if first_response is not None:
-                        first_response.set()  # obs-113: pace the next local resume
+                    self._note_resume_first_response(state.route, event)
                     mapped_uuid = (
                         event.jsonl_uuid
                         if event.jsonl_uuid and turn_items and not event.is_error

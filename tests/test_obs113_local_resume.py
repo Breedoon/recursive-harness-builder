@@ -793,3 +793,24 @@ async def test_existing_session_wake_keeps_saved_input_until_its_rows_are_writte
     assert bot._collect_maintenance_entries() == [] or all(
         q.text != "queued before" for e in bot._collect_maintenance_entries() for q in e.queued
     )
+
+
+def test_only_a_real_model_response_releases_the_next_local_resume(config):
+    from obs_agent.runner import TurnEndEvent
+
+    bot = _bot(config)
+    route = LOCAL[0]
+    first = asyncio.Event()
+    bot._resume_first_response[route] = first
+    for event in (
+        TurnEndEvent(message_role=None),  # init / system message
+        TurnEndEvent(jsonl_uuid="u1", message_role="user"),  # the resume prompt's own row
+        TurnEndEvent(jsonl_uuid="u2", message_role="user"),  # a tool-result echo
+        TurnEndEvent(jsonl_uuid="a0", message_role="assistant", is_error=True, error_text="overloaded"),
+    ):
+        bot._note_resume_first_response(route, event)
+        assert not first.is_set(), event
+    bot._note_resume_first_response(LOCAL[1], TurnEndEvent(jsonl_uuid="a1", message_role="assistant"))
+    assert not first.is_set()  # another route's response
+    bot._note_resume_first_response(route, TurnEndEvent(jsonl_uuid="a2", message_role="assistant"))
+    assert first.is_set()

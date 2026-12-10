@@ -293,8 +293,9 @@ Tests: `tests/test_freeze_guard.py` runs the real vault tool against isolated st
      own topic, which is not an AgentTask run and has no parent callback.
 8. **Local-model routes** (`local-*`) start their resumes one at a time: the
    next local route starts once the previous resumed turn has had its first
-   model response (its first `TurnEnd`, i.e. the Spark has restored or
-   prefilled the conversation), or has ended, or
+   model response (its first non-error assistant message, i.e. the Spark has
+   restored or prefilled the conversation; init, user and tool-result
+   messages do not count), or has ended, or
    `OBS_MAINTENANCE_RESUME_LOCAL_MAX_WAIT_SECONDS` (default 300 s) after it
    started, whichever is first; `0` starts them back to back. So at most one
    resume's restore/prefill request is in flight at a time, unless one takes
@@ -306,8 +307,9 @@ Tests: `tests/test_freeze_guard.py` runs the real vault tool against isolated st
    the whole resumed turn with a 6 h safety timeout, so one resumed supervisor
    turn held every other local route for hours: at the 2026-12-09 23:30Z
    restart three of ten local routes started 2.5 to 4.3 h late and the rest
-   never did. Its first resumed request took 5 s to 2 min 20 s in the logs of
-   that night, so a fixed 60 s timer would not have spread them.) **Hosted
+   never did. That night the first resumed route's first assistant message
+   came 2 min 19 s after its resume started, so a fixed 60 s timer would
+   not have spread them.) **Hosted
    routes** start `OBS_MAINTENANCE_RESUME_STAGGER_SECONDS` apart (default 3 s).
    **Waiting routes survive the next restart (obs-113, obs-30).** Every entry
    of the consumed marker (one per route; a duplicate is logged and ignored)
