@@ -90,6 +90,7 @@ def proxy(tmp_path, monkeypatch):
     logger = cache_proxy.RequestLogger(str(tmp_path / "requests"), max_bytes=10**9)
     monkeypatch.setattr(cache_proxy, "REQUEST_LOGGER", logger)
     monkeypatch.setattr(cache_proxy, "USAGE_LOG", str(tmp_path / "usage.jsonl"))
+    monkeypatch.setattr(cache_proxy, "AS_IS_LOG", str(tmp_path / "as-is.jsonl"))
     monkeypatch.setattr(cache_proxy, "_effort_pins", cache_proxy.EffortPinStore(None))
     srv = cache_proxy.ThreadedHTTPServer(("127.0.0.1", _free_port()), cache_proxy.ProxyHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -216,6 +217,48 @@ def test_logging_failure_never_breaks_traffic(proxy, monkeypatch):
     finally:
         stop()
     assert r.status_code == 200 and len(rec.bodies) == 1
+
+
+@pytest.mark.parametrize("unwritable", [False, True])
+def test_failed_repair_is_sent_and_alerted(proxy, monkeypatch, unwritable):
+    """obs-117 (C34): a repair step that raises still sends the request, and leaves an alert row."""
+    url, logger, tmp = proxy
+
+    def boom(*a, **k):
+        raise ValueError("pin broke")
+
+    monkeypatch.setattr(cache_proxy, "pin_effort", boom)
+    if unwritable:
+        monkeypatch.setattr(cache_proxy, "AS_IS_LOG", str(tmp / "missing-dir" / "as-is.jsonl"))
+    rec = _Rec()
+    up, stop = _stub(rec)
+    monkeypatch.setattr(cache_proxy, "ANTHROPIC_UPSTREAM", up)
+    try:
+        _, r = _send(url, _body())
+    finally:
+        stop()
+    assert r.status_code == 200 and len(rec.bodies) == 1
+    logger.flush()
+    row = _index(tmp)[0]
+    assert row["norm"]["as_is"] == ["effort pin"]
+    if not unwritable:
+        alert = json.loads((tmp / "as-is.jsonl").read_text().splitlines()[-1])
+        assert alert["stage"] == "effort pin" and alert["session_id"] == SID
+        assert alert["error"] == "ValueError: pin broke" and alert["model"] == "claude-haiku-4-5"
+
+
+def test_clean_request_has_no_as_is(proxy, monkeypatch):
+    url, logger, tmp = proxy
+    rec = _Rec()
+    up, stop = _stub(rec)
+    monkeypatch.setattr(cache_proxy, "ANTHROPIC_UPSTREAM", up)
+    try:
+        _send(url, _body())
+    finally:
+        stop()
+    logger.flush()
+    assert "as_is" not in _index(tmp)[0]["norm"]
+    assert not (tmp / "as-is.jsonl").exists()
 
 
 def test_no_logger_means_no_capture(tmp_path, monkeypatch):

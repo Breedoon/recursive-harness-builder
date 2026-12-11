@@ -190,6 +190,10 @@ LOG_DIR = os.environ.get(
 )
 BODY_DIR = os.path.join(LOG_DIR, "bodies")
 USAGE_LOG = os.path.join(LOG_DIR, "usage.jsonl")
+# obs-117 (register C34): one row per request sent without a repair step. The
+# daily check round counts these (vault compaction_report.py); the request is
+# still sent, since failing it would stop the agent's turn.
+AS_IS_LOG = os.path.join(LOG_DIR, "as-is.jsonl")
 
 SKILL_MARKER = "The following skills are available for use with the Skill tool:"
 CLAUDEMD_MARKER = "As you answer the user's questions, you can use the following context:"
@@ -1991,6 +1995,24 @@ def log(msg: str):
     sys.stderr.flush()
 
 
+def log_as_is(stage: str, exc: BaseException, info: dict | None = None, session_id: str = "",
+              model: str = "", what: str = "sending as-is"):
+    """A repair step failed and the request goes upstream without it: log, mark, alert.
+
+    Never raises and never changes the request bytes.
+    """
+    log(f"{stage} error, {what}: {exc}")
+    if isinstance(info, dict):
+        info.setdefault("as_is", []).append(stage)
+    try:
+        row = {"ts": time.time(), "stage": stage, "error": f"{type(exc).__name__}: {exc}"[:300],
+               "session_id": session_id or "", "model": model or ""}
+        with open(AS_IS_LOG, "a") as f:
+            f.write(json.dumps(row) + "\n")
+    except Exception:
+        pass
+
+
 def log_usage_entry(norm_action: str, usage: dict, model: str = "", route: str = "",
                     req_id: str = "", session_id: str = "", http_status: int | None = None):
     """Append a usage entry to the structured JSONL log.
@@ -2790,14 +2812,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
             try:
                 info["max_tokens"] = raise_default_max_tokens(data)
             except Exception as e:
-                log(f"max_tokens raise error, sending as-is: {e}")
+                log_as_is("max_tokens raise", e, info, self._rl.get("session_id", ""), clean_model)
             if upstream == ANTHROPIC_UPSTREAM:
                 try:
                     media_floor = pin_media_floor(data)
                     if media_floor["media"]:
                         info["media_floor"] = media_floor
                 except Exception as e:
-                    log(f"media floor error, sending as-is: {e}")
+                    log_as_is("media floor", e, info, self._rl.get("session_id", ""), clean_model)
             if is_local:
                 try:
                     info["local_compact"] = share_local_compaction_prefix(
@@ -2805,7 +2827,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     if info["local_compact"] in ("rewritten", "no-shape"):
                         log(f"local compaction request: {info['local_compact']}")
                 except Exception as e:
-                    log(f"local compaction share error, sending as-is: {e}")
+                    log_as_is("local compaction share", e, info, self._rl.get("session_id", ""), clean_model)
             if spark_turn:
                 from obs_agent.turn_priority import HEADER, priority
                 data["priority"] = priority(self.headers.get(HEADER))
@@ -2814,12 +2836,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 try:
                     info["volatile_pin"] = pin_volatile_config(data)
                 except Exception as e:
-                    log(f"variant pin error, sending as-is: {e}")
+                    log_as_is("variant pin", e, info, self._rl.get("session_id", ""), clean_model)
             if upstream == CLI_PROXY_UPSTREAM:
                 try:
                     info["cache_key"] = assign_conversation_cache_key(data)
                 except Exception as e:
-                    log(f"cache key error, sending as-is: {e}")
+                    log_as_is("cache key", e, info, self._rl.get("session_id", ""), clean_model)
             if rlog is not None:
                 try:
                     post_bytes = json.dumps(data, separators=(",", ":")).encode()
@@ -2837,11 +2859,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 try:
                     info["ttl_pin"] = pin_cache_ttl(data)
                 except Exception as e:
-                    log(f"ttl pin error, sending as-is: {e}")
+                    log_as_is("ttl pin", e, info, self._rl.get("session_id", ""), clean_model)
                 try:
                     info["effort_pin"] = pin_effort(data)
                 except Exception as e:
-                    log(f"effort pin error, sending as-is: {e}")
+                    log_as_is("effort pin", e, info, self._rl.get("session_id", ""), clean_model)
 
             pin_beta = bool(info.get("effort_pin", {}).get("beta"))
             body = json.dumps(data, separators=(",", ":")).encode()
@@ -2866,7 +2888,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 f"effort_pin={info.get('effort_pin', {}).get('inserted', 0)})")
 
         except Exception as e:
-            log(f"normalize error, passing through: {e}")
+            log_as_is("normalize", e, info, self._rl.get("session_id", ""), what="passing through")
             body = raw_body
             stats["errors"] += 1
             is_streaming = b'"stream":true' in raw_body or b'"stream": true' in raw_body
@@ -2957,7 +2979,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                      ("action", "billing", "strings", "reminders", "git_status",
                       "tools", "metadata", "effort_stripped", "schema_sanitized",
                       "dynamic_boundary", "ws_trimmed", "volatile_pin", "ttl_pin", "cache_key",
-                      "local_compact", "media_floor", "max_tokens", "turn_priority")
+                      "local_compact", "media_floor", "max_tokens", "turn_priority", "as_is")
                      if isinstance(info, dict) and k in info},
             # which proxy code produced these bytes (load-time hash, short)
             "proxy_source": _LOADED_SOURCE_SHA256[:12],
