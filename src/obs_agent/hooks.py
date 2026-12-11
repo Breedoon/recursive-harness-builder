@@ -171,15 +171,6 @@ def on_pre_tool_use(
     return None
 
 
-async def on_stop(
-    *,
-    config: OBSConfig,
-    fork_runner: ForkRunner,
-) -> None:
-    """Stop hook: trigger memory extraction fork."""
-    await fork_runner.extract_memory()
-
-
 COMPACT_POLICY_ENV = "OBS_COMPACT_POLICY"
 COMPACT_POLICY_HANDOFF = "handoff"
 

@@ -4334,13 +4334,13 @@ class TestCommands:
         assert "Grandchild" in descendants_html
         await bot.shutdown()
 
-    async def test_schedule_command_is_gated_until_schedule_sprint_approval(self, config):
+    async def test_schedule_command_points_to_agents(self, config):
         bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
         update = _make_update("/schedule every hour", chat_id=67890, thread_id=321)
         ctx = _make_context()
         with patch.object(bot, "_send_system_message", new_callable=AsyncMock) as send_system:
             await bot.handle_schedule(update, ctx)
-        assert "gated until Sprint 1" in send_system.await_args.kwargs["text"]
+        assert "not available from Telegram" in send_system.await_args.kwargs["text"]
         await bot.shutdown()
 
     async def test_new_visibility_generates_random_title_and_non_current_emoji(self, config):
@@ -8968,6 +8968,18 @@ class TestTelegramCommandRegistration:
         assert "stop_branch" in names
         assert "stop_tree" in names
         assert "delete" not in names
+
+    async def test_set_bot_commands_one_restart_name_and_no_stale_sprint_text(self):
+        """obs-117 (C52): one restart entry in the menu; no "Sprint 1" text."""
+        app = MagicMock()
+        app.bot.set_my_commands = AsyncMock()
+
+        await _set_bot_commands(app)
+
+        commands = app.bot.set_my_commands.await_args.args[0]
+        names = [command.command for command in commands]
+        assert "restart" in names and "maintenance_restart" not in names
+        assert not any("Sprint" in command.description for command in commands)
 
     async def test_set_bot_commands_describes_tree_children_as_direct_children(self):
         app = MagicMock()

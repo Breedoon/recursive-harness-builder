@@ -142,7 +142,7 @@ Any change to one of these (each carries a `CACHE-PREFIX WARNING` comment;
 - `src/obs_agent/session.py` (resume/reconnect, poisoned-session recovery),
   `telegram.py` (route recovery, wakes, AgentTask fork children),
   `runner.py` (queued messages), `prompt.py`, `hooks.py`, `lineage.py`,
-  `effort.py`, `config.py`, `runtime_env.py`, `fork.py`.
+  `effort.py`, `config.py`, `runtime_env.py`.
 - Upgrading the bundled Claude Code CLI (mechanisms 3 and 7 came from the CLI).
 - Upgrading or reconfiguring CLIProxyAPI (`/workspace/runtime/cliproxy`).
 - `deploy/obs-telegram-prod-wrapper.sh` and `cache_proxy_lifecycle.py` (how the

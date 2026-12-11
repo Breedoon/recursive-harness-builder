@@ -19,7 +19,6 @@ from obs_agent.config import OBSConfig
 from obs_agent.lineage import build_obs_bootstrap_xml
 from obs_agent.hooks import (
     on_pre_tool_use,
-    on_stop,
     _make_pre_compact_callback,
     DEFAULT_COMPACTION_HANDOFF_PROMPT,
     HookState,
@@ -259,26 +258,6 @@ class TestPreToolUseAllowed:
             config=config,
         )
         assert result is None or result == {}
-
-
-# --- Stop Hook: Memory Extraction ---
-
-
-class TestStopHook:
-    """Stop hook triggers memory extraction via fork runner."""
-
-    @pytest.mark.asyncio
-    async def test_stop_triggers_extraction(self, config):
-        """Stop hook calls fork runner's extract_memory method."""
-        mock_fork_runner = MagicMock()
-        mock_fork_runner.extract_memory = AsyncMock()
-
-        await on_stop(
-            config=config,
-            fork_runner=mock_fork_runner,
-        )
-
-        mock_fork_runner.extract_memory.assert_called_once()
 
 
 # --- PreCompact Hook: opt-in handoff policy ---
