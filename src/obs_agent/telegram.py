@@ -926,6 +926,8 @@ class TelegramBot:
         # keeps only a weak reference to a running task, so a bare
         # create_task(...) can be garbage-collected mid-flight.
         self._detached_wake_tasks: set[asyncio.Task] = set()
+        # obs-121: replay task per record of a parent-owed pending wake.
+        self._parent_owed_wake_tasks: dict[str, asyncio.Task] = {}
         # Opt-in maintenance restart (see obs_agent.maintenance_restart).
         self._maintenance_resume_task: asyncio.Task | None = None
         self._maintenance_restart_requested = False
@@ -2673,6 +2675,41 @@ class TelegramBot:
             inbox_key=list(item.inbox_key) if item.inbox_key else None,
         )
 
+    def _pending_parent_wake_items(self, route: TelegramRoute) -> list[tuple[QueuedMessage, bool]]:
+        """obs-121: a parent-owed wake still pending is kept as the queued notice it replaced.
+
+        The pending flag lives only in memory, so across a restart the message
+        comes back as an ordinary queued notice: the callback is lost, the
+        message is not (the guarantee the queued notice had before obs-121).
+        Read-only; the live record is not changed.
+        """
+        task_id = self._fork_task_by_child_route.get(route)
+        record = self._fork_tasks_by_id.get(task_id) if task_id else None
+        if record is None or not record.wake_requested or record.wake_source_route is None:
+            return []
+        team_name = (record.team_name or "").strip()
+        agent_name = (record.agent_name or "").strip()
+        if not team_name or not agent_name:
+            return []
+
+        def _norm(value: str | None) -> str | None:
+            return (value or "").strip() or None
+
+        sender = record.wake_source_sender
+        summary = record.wake_source_summary
+        content = record.wake_source_content
+        notice = QueuedMessage(
+            text=self._build_running_team_worker_prompt(
+                team_name=team_name,
+                agent_name=agent_name,
+                sender=sender,
+                summary=summary,
+                content=content,
+            ),
+            inbox_key=(team_name, agent_name, f"{_norm(sender)}:{_norm(summary)}:{_norm(content)}"[:200]),
+        )
+        return [(notice, False)]
+
     def _collect_kept_entries(self, resumed: list[_maint.ResumeEntry]) -> list[_maint.ResumeEntry]:
         """vault-b22t.5: queued input of every route that is not resumed.
 
@@ -2685,7 +2722,7 @@ class TelegramBot:
         resumed_by_key = {(e.chat_id, e.thread_id): e for e in resumed}
         kept: list[_maint.ResumeEntry] = []
         for route, state in list(self._states_by_route.items()):
-            items = self._route_kept_items(state)
+            items = self._route_kept_items(state) + self._pending_parent_wake_items(route)
             if not items:
                 continue
             entry = resumed_by_key.get((route.chat_id, route.thread_id))
@@ -12566,7 +12603,7 @@ class TelegramBot:
                 or self._chat_pending_ops.get(child_state.route.chat_id, 0) > 0
             ):
                 continue
-            pending = self.__dict__.setdefault("_parent_owed_wake_tasks", {})
+            pending = self._parent_owed_wake_tasks
             existing = pending.get(record.task_id)
             if existing is not None and not existing.done():
                 continue
@@ -12574,6 +12611,13 @@ class TelegramBot:
             pending[record.task_id] = task
             self._detached_wake_tasks.add(task)
             task.add_done_callback(self._on_detached_wake_done)
+            task.add_done_callback(
+                lambda done, task_id=record.task_id: (
+                    self._parent_owed_wake_tasks.pop(task_id, None)
+                    if self._parent_owed_wake_tasks.get(task_id) is done
+                    else None
+                )
+            )
 
     async def _poll_background_queues_once(self) -> None:
         """Dispatch queued delivery without awaiting any recipient's full turn."""
@@ -14613,6 +14657,18 @@ class TelegramBot:
 
         # Always try to wake regardless of record status (completed, failed,
         # stopped, etc.).  Over-deliver rather than under-deliver.
+        reply_route = self._lineage_parent_wake_route(
+            team_name=team_name,
+            recipient=recipient,
+            sender=raw_sender,
+            sender_team=sender_team,
+            sender_route=sender_route if payload.get("_direct_send") else None,
+        )
+        if reply_route is None and record.wake_requested:
+            # obs-121: this run also answers a parent re-check still pending on
+            # the record (the woken agent reads every unread message), so it
+            # keeps that parent's callback.
+            reply_route = record.wake_source_route
         record.idle_ready = True
         if child_state is not None:
             child_state.busy = True
@@ -14623,13 +14679,7 @@ class TelegramBot:
                 sender=sender,
                 summary=summary,
                 content=content,
-                reply_route=self._lineage_parent_wake_route(
-                    team_name=team_name,
-                    recipient=recipient,
-                    sender=raw_sender,
-                    sender_team=sender_team,
-                    sender_route=sender_route if payload.get("_direct_send") else None,
-                ),
+                reply_route=reply_route,
             )
             wake_scheduled = True
             _mark_direct_send_notified()
@@ -14787,6 +14837,17 @@ class TelegramBot:
         record.child_completion_message_id = None
         child_state.last_bot = state.last_bot
         record.idle_ready = False
+        if record.wake_requested and record.wake_source_route is not None:
+            # obs-121: hand a pending parent re-check to this run as a queued
+            # notice; the resumer gets this run's callback.
+            self._queue_running_team_worker_notice(
+                state=child_state,
+                team_name=(record.team_name or "").strip(),
+                agent_name=(record.agent_name or "").strip(),
+                sender=record.wake_source_sender,
+                summary=record.wake_source_summary,
+                content=record.wake_source_content,
+            )
         record.wake_requested = False
         record.wake_source_sender = None
         record.wake_source_summary = None

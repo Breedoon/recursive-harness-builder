@@ -157,3 +157,40 @@ async def _drain(bot, timeout: float = 2.0):
     await asyncio.sleep(0)
     while bot._detached_wake_tasks and asyncio.get_running_loop().time() < deadline:
         await asyncio.sleep(0.01)
+
+
+class TestReviewFollowUps:
+    async def test_pending_parent_wake_survives_restart_as_queued_notice(self, config):
+        """Review item 1: the restart marker keeps the message (callback lost, message not)."""
+        bot, parent_state, child_state, record = _setup(config, base_thread=200)
+        bot._chat_pending_ops[_CHAT_ID] = 1
+        await _send(bot, sender="parent", sender_route=parent_state.route)
+        assert record.wake_requested
+        kept = bot._collect_kept_entries([])
+        entry = [e for e in kept if e.thread_id == child_state.route.thread_id]
+        assert entry, "pending parent re-check not kept for the restart"
+        assert any("please re-check" in q.text for q in entry[0].queued)
+        assert record.wake_requested, "collecting for the marker must not consume the live wake"
+        await bot.shutdown()
+
+    async def test_peer_wake_keeps_pending_parent_callback(self, config):
+        """Review item 2: a peer message that wakes the child first keeps the parent's callback."""
+        bot, parent_state, child_state, record = _setup(config, base_thread=210)
+        bot._route_inbox_targets[("t", "peer")] = TelegramRoute(chat_id=_CHAT_ID, thread_id=219)
+        bot._chat_pending_ops[_CHAT_ID] = 1
+        await _send(bot, sender="parent", sender_route=parent_state.route)
+        bot._chat_pending_ops[_CHAT_ID] = 0
+        with patch.object(bot, "_start_idle_team_worker_wake", new_callable=AsyncMock) as wake:
+            await _send(bot, sender="peer", sender_route=TelegramRoute(chat_id=_CHAT_ID, thread_id=219))
+        wake.assert_awaited_once()
+        assert wake.call_args.kwargs["reply_route"] == parent_state.route
+        await bot.shutdown()
+
+    async def test_stop_requested_busy_child_keeps_old_queue(self, config):
+        bot, parent_state, child_state, record = _setup(config, base_thread=220)
+        child_state.busy = True
+        child_state.hook_state.stop_requested_at = 1.0
+        await _send(bot, sender="parent", sender_route=parent_state.route)
+        assert not record.wake_requested
+        assert child_state.hook_state.post_stop_messages or child_state.hook_state.message_queue.qsize() == 1
+        await bot.shutdown()
