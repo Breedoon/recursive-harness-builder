@@ -5655,9 +5655,15 @@ class TelegramBot:
                 continue
             if record.trigger_kind != "interval" or record.interval_seconds is None:
                 continue
-            if record.reset_session and record.max_runs == 1 and record.next_run_at is not None:
-                # vault-efwln: a one-shot checkpoint reset keeps its time; moving
-                # it behind every turn end let other schedules sort ahead of it.
+            if (
+                record.reset_session
+                and record.max_runs == 1
+                and record.next_run_at is not None
+                and record.next_run_at <= now
+            ):
+                # vault-efwln: a one-shot reset that is already due keeps its time;
+                # moving it behind every turn end let other schedules sort ahead of
+                # it. One not yet due stays inactivity-based.
                 continue
             if self._schedule_is_exhausted(record, now):
                 record.enabled = False

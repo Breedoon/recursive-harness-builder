@@ -45,3 +45,16 @@ async def test_due_reset_starts_before_older_overdue_one_shots(config):
     assert started[0] == "reset"
     assert started[1:] == ["old-dayclose", "old-interval"]
     await bot.shutdown()
+
+
+async def test_not_yet_due_reset_stays_inactivity_based(config):
+    bot = TelegramBot(config, fragment_gap=0.05, enable_background_poller=False)
+    route = TelegramRoute(chat_id=67890, thread_id=9103)
+    bot._get_state(route)
+    rec = _rec("idle-reset", route, next_run_at=2000.0, reset=True, max_runs=1)
+    rec.interval_seconds = 3600
+    bot._register_topic_schedule(rec)
+    with patch("obs_agent.telegram.time.time", return_value=1000.0):
+        bot._reanchor_interval_schedules_for_route(route=route, base_ts=1000.0)
+    assert bot._topic_schedules_by_id["idle-reset"].next_run_at == 4600.0
+    await bot.shutdown()
