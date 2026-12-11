@@ -32,22 +32,11 @@ The example shows the intended pattern: describe coordination behavior in markdo
 
 ## Quick start
 
-For repository development, use the canonical isolated testing protocol in
-[`docs/testing.md`](docs/testing.md). Formal tests must run through the
-host-managed `obs-live-test` service, never inside the production-serving
-`obs-test` container or by relying on `OBS_PROFILE=test` alone. The authored
-command is intentionally parked and unrun in this slice:
-
-```text
-python -m scripts.isolated_test_runner --phase host-preflight --host-observation /workspace/runtime/obs-live-test-host-observation.json --compose-file deploy/obs-live-test/compose.yaml --lane unit --scenario focused --dry-run
-```
-
-This command performs only host preflight against an independently produced
-host observation; it does not create a service. Legacy live launch through
-`--test`, `--test-instance`, `--profile test`, or the parallel live-smoke script
-fails closed before runtime side effects. The protocol candidate is
-**UNVERIFIED / UNRESOLVED** for runtime, container, credential, test, live,
-integration, release, and production-readiness claims.
+For repository development, tests are end-to-end only and run through the E2E
+harness launcher, never in the production-serving `obs-test` container; see
+[`AGENTS.md`](AGENTS.md) and [`docs/testing.md`](docs/testing.md). The earlier
+`obs-live-test` design (`scripts/isolated_test_runner.py`) was never run and is
+superseded.
 
 The recommended setup path is to let an agent install it for you.
 
