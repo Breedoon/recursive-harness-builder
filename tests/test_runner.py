@@ -25,7 +25,6 @@ from obs_agent.queueing import QueuedMessage
 from obs_agent.runner import (
     ConversationRunner,
     DoneEvent,
-    SessionReconnectFailed,
     SilentResponseError,
     TextEvent,
     TurnEndEvent,
@@ -996,26 +995,30 @@ class TestRunnerSilentCompletionRecovery:
 class TestRunnerGetClientRecovery:
     @patch("obs_agent.session.SessionManager.async_reset")
     @patch("obs_agent.session.SessionManager.get_client")
-    async def test_second_get_client_failure_keeps_session_and_reports(
+    async def test_second_recoverable_get_client_failure_drops_session_and_starts_fresh(
         self, mock_get_client, mock_async_reset, config
     ):
-        """obs-117 (C35): a second failed reconnect is an explicit error that keeps the session."""
         failing = CLIJSONDecodeError("big json", ValueError("too big"))
-        mock_get_client.side_effect = [failing, failing]
+
+        recovery_msg = MagicMock()
+        recovery_msg.content = [TextBlock(text="Fresh session")]
+        recovery_msg.session_id = "sess-fresh"
+        fresh_client = _make_mock_client([recovery_msg])
+
+        mock_get_client.side_effect = [failing, failing, fresh_client]
 
         hook_state = HookState()
         from obs_agent.session import SessionManager
 
         session_mgr = SessionManager(config=config, hook_state=hook_state)
-        session_mgr._session_id = "sess-kept"
-        with patch.object(session_mgr, "disconnect", new_callable=AsyncMock):
+        with patch.object(session_mgr, "disconnect", new_callable=AsyncMock) as mock_disconnect:
             runner = ConversationRunner(session_mgr, hook_state, config)
-            with pytest.raises(SessionReconnectFailed, match="sess-kept kept"):
-                await _collect_events(runner, "hello")
+            events = await _collect_events(runner, "hello")
 
-        mock_async_reset.assert_not_awaited()
-        assert session_mgr.session_id == "sess-kept"
-        assert mock_get_client.call_count == 2
+        text_events = [e for e in events if isinstance(e, TextEvent)]
+        assert any("Fresh session" in e.text for e in text_events)
+        mock_disconnect.assert_awaited_once()
+        mock_async_reset.assert_awaited_once()
 
     @patch("obs_agent.session.SessionManager.reconnect")
     @patch("obs_agent.session.SessionManager.get_client")
