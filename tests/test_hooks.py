@@ -514,12 +514,44 @@ class TestStopDecisionPassThrough:
         state = HookState(cli_pid=os.getpid())  # this test process stands in for the CLI
         matchers = create_hook_matchers(config, state, user_hooks={"PreToolUse": f"{hook_file}::check"})
         sibling = subprocess.Popen(["sleep", "0.6"])
+        reaped = asyncio.ensure_future(asyncio.to_thread(sibling.wait))  # the CLI reaps its hooks at once
         started = time.monotonic()
         result = await matchers["PreToolUse"][0].hooks[0](_make_pre_tool_use_input(), "t1", {})
         waited = time.monotonic() - started
-        sibling.wait()
+        await reaped
         assert result["hookSpecificOutput"]["permissionDecisionReason"] == "why"
-        assert waited >= 0.5
+        assert 0.5 <= waited < 2.0  # outlasted the sibling, did not run to the 6 s cap
+
+    @pytest.mark.asyncio
+    async def test_deny_wait_catches_a_sibling_spawned_after_the_callback(self):
+        import subprocess, time
+        from obs_agent.hooks import _outlast_sibling_hooks, _uptime_seconds
+        entered = _uptime_seconds()
+
+        async def late():
+            await asyncio.sleep(0.03)
+            child = subprocess.Popen(["sleep", "0.5"])
+            await asyncio.to_thread(child.wait)
+        spawner = asyncio.ensure_future(late())
+        started = time.monotonic()
+        await _outlast_sibling_hooks(os.getpid(), entered)
+        waited = time.monotonic() - started
+        await spawner
+        assert 0.5 <= waited < 2.0
+
+    @pytest.mark.asyncio
+    async def test_deny_wait_ignores_older_children_and_a_missing_cli(self):
+        import subprocess, time
+        from obs_agent.hooks import _outlast_sibling_hooks, _uptime_seconds
+        old = subprocess.Popen(["sleep", "5"])
+        try:
+            await asyncio.sleep(1.2)  # started before the spawn margin
+            started = time.monotonic()
+            await _outlast_sibling_hooks(os.getpid(), _uptime_seconds())
+            await _outlast_sibling_hooks(2 ** 22 + 7, _uptime_seconds())  # no such pid
+            assert time.monotonic() - started < 1.0
+        finally:
+            old.kill(); old.wait()
 
     @pytest.mark.asyncio
     async def test_pre_tool_allow_does_not_wait(self, config):

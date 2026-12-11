@@ -483,7 +483,7 @@ class HookState:
 # it the last hook to finish, and stock then puts the reason in the tool
 # result, which is persisted, so live and resumed requests stay identical.
 # obs-cli keeps the reason regardless; the wait only delays its denials.
-DENY_REASON_WAIT_CAP_SECONDS = 6.0  # vault command hooks time out at 5 s
+DENY_REASON_WAIT_CAP_SECONDS = 6.0  # the vault's command hooks finish well under 1 s; most time out at 5 s
 _DENY_REASON_SPAWN_MARGIN_SECONDS = 1.0
 _DENY_REASON_SETTLE_SECONDS = 0.1
 
@@ -494,38 +494,54 @@ def _uptime_seconds() -> float:
 
 
 def _recent_children(parent_pid: int, since: float) -> list[int]:
-    """Pids whose parent is *parent_pid* and that started at or after *since*
-    (seconds since boot). Zombies count: the CLI has not read their exit yet."""
+    """Children of *parent_pid* that started at or after *since* (seconds since
+    boot). Zombies count: the CLI has not read their exit yet. Reads only the
+    kernel's per-thread children lists and those children's stat lines."""
     tick = os.sysconf("SC_CLK_TCK")
-    found = []
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
-            continue
+    children: set[int] = set()
+    for tid in os.listdir(f"/proc/{parent_pid}/task"):
         try:
-            with open(f"/proc/{name}/stat", encoding="ascii", errors="replace") as handle:
+            with open(f"/proc/{parent_pid}/task/{tid}/children", encoding="ascii") as handle:
+                children.update(int(pid) for pid in handle.read().split())
+        except OSError:
+            continue
+    found = []
+    for pid in children:
+        try:
+            with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as handle:
                 fields = handle.read().rsplit(")", 1)[1].split()
         except (OSError, IndexError):
             continue
         # fields[0] is stat field 3 (state); ppid is field 4, starttime field 22.
         if int(fields[1]) == parent_pid and int(fields[19]) / tick >= since:
-            found.append(int(name))
+            found.append(pid)
     return found
 
 
 async def _outlast_sibling_hooks(cli_pid: int | None, entered: float | None) -> None:
+    """Return once this CLI has had no fresh child for two polls in a row (so a
+    hook spawned a moment after the callback is still caught), plus a short
+    settle for the CLI to read the last exit. Scope: a hook still running at the
+    cap (one hung past its own timeout) can still overwrite the reason; that is
+    logged and is the pre-fix behaviour, never a wrong decision."""
     if not cli_pid or entered is None:
         return
     since = entered - _DENY_REASON_SPAWN_MARGIN_SECONDS
     deadline = time.monotonic() + DENY_REASON_WAIT_CAP_SECONDS
+    quiet = 0
     try:
-        while _recent_children(cli_pid, since):
-            if time.monotonic() >= deadline:
-                _log.warning("[deny_reason_wait] cli_pid=%s hooks still running after %.0fs; "
-                             "the denial may reach the model without its reason",
-                             cli_pid, DENY_REASON_WAIT_CAP_SECONDS)
-                return
+        while quiet < 2:
+            if _recent_children(cli_pid, since):
+                quiet = 0
+                if time.monotonic() >= deadline:
+                    _log.warning("[deny_reason_wait] cli_pid=%s hooks still running after %.0fs; "
+                                 "the denial may reach the model without its reason",
+                                 cli_pid, DENY_REASON_WAIT_CAP_SECONDS)
+                    return
+            else:
+                quiet += 1
             await asyncio.sleep(0.05)
-    except OSError:
+    except OSError:  # the CLI is gone; nothing to outlast
         return
     await asyncio.sleep(_DENY_REASON_SETTLE_SECONDS)
 
