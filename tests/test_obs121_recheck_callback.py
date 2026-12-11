@@ -194,3 +194,17 @@ class TestReviewFollowUps:
         assert not record.wake_requested
         assert child_state.hook_state.post_stop_messages or child_state.hook_state.message_queue.qsize() == 1
         await bot.shutdown()
+
+    async def test_busy_child_pending_parent_wake_kept_in_resume_entry(self, config):
+        """Review-2 item 1: a busy (mid-turn) child's pending parent re-check rides its resume entry."""
+        bot, parent_state, child_state, record = _setup(config, base_thread=230)
+        child_state.busy = True
+        await _send(bot, sender="parent", sender_route=parent_state.route)
+        assert record.wake_requested
+        entries = bot._collect_maintenance_entries()
+        mine = [e for e in entries if e.thread_id == child_state.route.thread_id]
+        assert mine, "busy child not in the resume entries"
+        assert sum("please re-check" in q.text for q in mine[0].queued) == 1
+        kept = bot._collect_kept_entries(entries)
+        assert not [e for e in kept if e.thread_id == child_state.route.thread_id]
+        await bot.shutdown()

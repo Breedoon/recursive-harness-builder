@@ -2597,7 +2597,10 @@ class TelegramBot:
             # vault-b22t: input still queued for a busy turn is carried too,
             # not only the route's pending list. Idle and stopped routes are
             # carried by _collect_kept_entries (vault-b22t.5).
-            queued = [self._queued_entry(item) for item, _held in self._route_kept_items(state)]
+            queued = [
+                self._queued_entry(item)
+                for item, _held in self._route_kept_items(state) + self._pending_parent_wake_items(route)
+            ]
             entries.append(
                 _maint.ResumeEntry(
                     chat_id=route.chat_id,
