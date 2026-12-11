@@ -78,41 +78,59 @@ class TestParentRecheckWhileChatBusy:
         assert wake.call_args.kwargs["reply_route"] == parent_state.route
         await bot.shutdown()
 
-    async def test_busy_chat_keeps_parent_recheck_as_owed_wake(self, config):
+    async def test_busy_chat_queues_as_before_and_owes_the_parent(self, config):
         bot, parent_state, child_state, record = _setup(config, base_thread=110)
         bot._chat_pending_ops[_CHAT_ID] = 1  # another topic's Telegram send is in flight
         with patch.object(bot, "_start_idle_team_worker_wake", new_callable=AsyncMock) as wake:
             assert await _send(bot, sender="parent", sender_route=parent_state.route) == {"delivered": True}
-            wake.assert_not_awaited()
-            assert child_state.hook_state.message_queue.qsize() == 0, "re-check fell into the owe-nobody queue"
-            assert record.wake_requested and record.wake_source_route == parent_state.route
-
-            bot._replay_parent_owed_wakes_once()  # still busy: nothing starts
-            await _drain(bot)
-            wake.assert_not_awaited()
-
-            bot._chat_pending_ops[_CHAT_ID] = 0
-            bot._replay_parent_owed_wakes_once()
-            await _drain(bot)
-        wake.assert_awaited_once()
-        assert wake.call_args.kwargs["reply_route"] == parent_state.route
-        assert "please re-check" in wake.call_args.kwargs["content"]
+        wake.assert_not_awaited()
+        assert child_state.hook_state.message_queue.qsize() == 1, "delivery path must stay the queued notice"
+        assert not record.wake_requested
+        # A turn that has not taken the notice yet does not call back.
+        bot._fire_owed_route_callbacks(child_state, assistant_text="unrelated", failed=False, error_text=None)
+        assert parent_state.hook_state.message_queue.qsize() == 0
+        # The turn that takes it calls the parent back with that turn's answer.
+        child_state.hook_state.message_queue.get_nowait()
+        bot._fire_owed_route_callbacks(child_state, assistant_text="PASS: re-checked", failed=False, error_text=None)
+        assert parent_state.hook_state.message_queue.qsize() == 1
+        payload = parent_state.hook_state.message_queue.get_nowait()
+        text = payload if isinstance(payload, str) else payload.text
+        assert "PASS: re-checked" in text and "<task-notification>" in text
+        assert child_state.route not in bot._owed_route_callbacks
         await bot.shutdown()
 
-    async def test_replayed_wake_points_completion_at_parent(self, config):
-        """Through the real wake: the run's completion is owed to the waiting parent."""
+    async def test_busy_child_message_is_still_injected_mid_turn(self, config):
+        """The parent's correction reaches a busy child's running turn as before."""
         bot, parent_state, child_state, record = _setup(config, base_thread=120)
         child_state.busy = True
         await _send(bot, sender="parent", sender_route=parent_state.route)
-        child_state.busy = False
-        with patch.object(bot, "_schedule_fork_task", new_callable=AsyncMock) as sched:
-            bot._replay_parent_owed_wakes_once()
-            await _drain(bot)
-        sched.assert_awaited_once()
-        assert record.parent_route == parent_state.route
-        assert record.emit_parent_callback is True
-        assert record.notify_parent_on_completion is True
-        assert record.wake_requested is False and record.wake_source_route is None
+        assert child_state.hook_state.message_queue.qsize() == 1
+        assert bot._owed_route_callbacks[child_state.route][0][2] == parent_state.route
+        await bot.shutdown()
+
+    async def test_running_peer_woken_run_owes_the_parent(self, config):
+        """Residual case: a running fork-task turn that owes nobody now owes the messaging parent."""
+        bot, parent_state, child_state, record = _setup(config, base_thread=125)
+        import asyncio as _a
+        blocker = _a.get_running_loop().create_future()
+        bot._fork_task_tasks[record.task_id] = _a.ensure_future(blocker)
+        record.parent_route = record.child_route  # peer-woken run
+        record.emit_parent_callback = False
+        await _send(bot, sender="parent", sender_route=parent_state.route)
+        assert child_state.hook_state.message_queue.qsize() == 1
+        assert bot._owed_route_callbacks[child_state.route][0][2] == parent_state.route
+        blocker.cancel()
+        await bot.shutdown()
+
+    async def test_running_run_already_owing_the_parent_is_not_doubled(self, config):
+        bot, parent_state, child_state, record = _setup(config, base_thread=127)
+        import asyncio as _a
+        blocker = _a.get_running_loop().create_future()
+        bot._fork_task_tasks[record.task_id] = _a.ensure_future(blocker)
+        record.emit_parent_callback = True  # launched by this parent; its finish calls back
+        await _send(bot, sender="parent", sender_route=parent_state.route)
+        assert child_state.route not in bot._owed_route_callbacks
+        blocker.cancel()
         await bot.shutdown()
 
     async def test_peer_message_keeps_queued_behaviour(self, config):
@@ -123,6 +141,7 @@ class TestParentRecheckWhileChatBusy:
         await _send(bot, sender="peer", sender_route=TelegramRoute(chat_id=_CHAT_ID, thread_id=139))
         assert child_state.hook_state.message_queue.qsize() == 1
         assert not record.wake_requested
+        assert child_state.route not in bot._owed_route_callbacks
         await bot.shutdown()
 
     async def test_replay_keeps_parent_owed_wake_pending_when_child_busy(self, config):
@@ -160,51 +179,53 @@ async def _drain(bot, timeout: float = 2.0):
 
 
 class TestReviewFollowUps:
-    async def test_pending_parent_wake_survives_restart_as_queued_notice(self, config):
-        """Review item 1: the restart marker keeps the message (callback lost, message not)."""
+    async def test_pending_parent_wake_is_kept_for_restart(self, config):
+        """A record-level pending parent wake (running child with no route state) survives a restart as a notice."""
         bot, parent_state, child_state, record = _setup(config, base_thread=200)
-        bot._chat_pending_ops[_CHAT_ID] = 1
-        await _send(bot, sender="parent", sender_route=parent_state.route)
-        assert record.wake_requested
+        record.wake_requested = True
+        record.wake_source_sender = "parent"
+        record.wake_source_content = "please re-check"
+        record.wake_source_route = parent_state.route
         kept = bot._collect_kept_entries([])
         entry = [e for e in kept if e.thread_id == child_state.route.thread_id]
-        assert entry, "pending parent re-check not kept for the restart"
-        assert any("please re-check" in q.text for q in entry[0].queued)
-        assert record.wake_requested, "collecting for the marker must not consume the live wake"
+        assert entry and any("please re-check" in q.text for q in entry[0].queued)
+        assert record.wake_requested
         await bot.shutdown()
 
     async def test_peer_wake_keeps_pending_parent_callback(self, config):
-        """Review item 2: a peer message that wakes the child first keeps the parent's callback."""
         bot, parent_state, child_state, record = _setup(config, base_thread=210)
         bot._route_inbox_targets[("t", "peer")] = TelegramRoute(chat_id=_CHAT_ID, thread_id=219)
-        bot._chat_pending_ops[_CHAT_ID] = 1
-        await _send(bot, sender="parent", sender_route=parent_state.route)
-        bot._chat_pending_ops[_CHAT_ID] = 0
+        record.wake_requested = True
+        record.wake_source_route = parent_state.route
         with patch.object(bot, "_start_idle_team_worker_wake", new_callable=AsyncMock) as wake:
             await _send(bot, sender="peer", sender_route=TelegramRoute(chat_id=_CHAT_ID, thread_id=219))
         wake.assert_awaited_once()
         assert wake.call_args.kwargs["reply_route"] == parent_state.route
         await bot.shutdown()
 
-    async def test_stop_requested_busy_child_keeps_old_queue(self, config):
-        bot, parent_state, child_state, record = _setup(config, base_thread=220)
+    async def test_run_and_send_tail_fires_owed_callback(self, config):
+        """End to end through the real _run_and_send: the turn that takes the notice calls back."""
+        from obs_agent.runner import DoneEvent, TextEvent, TurnEndEvent
+        bot, parent_state, child_state, record = _setup(config, base_thread=240)
         child_state.busy = True
-        child_state.hook_state.stop_requested_at = 1.0
         await _send(bot, sender="parent", sender_route=parent_state.route)
-        assert not record.wake_requested
-        assert child_state.hook_state.post_stop_messages or child_state.hook_state.message_queue.qsize() == 1
-        await bot.shutdown()
+        child_state.busy = False
+        fake_bot = MagicMock()
+        fake_bot.send_message = AsyncMock(return_value=MagicMock(message_id=901))
+        with patch("obs_agent.telegram.ConversationRunner") as mock_runner:
+            instance = mock_runner.return_value
 
-    async def test_busy_child_pending_parent_wake_kept_in_resume_entry(self, config):
-        """Review-2 item 1: a busy (mid-turn) child's pending parent re-check rides its resume entry."""
-        bot, parent_state, child_state, record = _setup(config, base_thread=230)
-        child_state.busy = True
-        await _send(bot, sender="parent", sender_route=parent_state.route)
-        assert record.wake_requested
-        entries = bot._collect_maintenance_entries()
-        mine = [e for e in entries if e.thread_id == child_state.route.thread_id]
-        assert mine, "busy child not in the resume entries"
-        assert sum("please re-check" in q.text for q in mine[0].queued) == 1
-        kept = bot._collect_kept_entries(entries)
-        assert not [e for e in kept if e.thread_id == child_state.route.thread_id]
+            async def mock_run(msg):
+                child_state.hook_state.message_queue.get_nowait()  # the turn takes the notice
+                yield TextEvent(text="PASS after re-check")
+                yield TurnEndEvent()
+                yield DoneEvent()
+
+            instance.run = mock_run
+            instance.remaining_pending = []
+            await bot._run_and_send(state=child_state, user_text="(queued updates)", bot=fake_bot)
+        assert parent_state.hook_state.message_queue.qsize() == 1
+        payload = parent_state.hook_state.message_queue.get_nowait()
+        text = payload if isinstance(payload, str) else payload.text
+        assert "PASS after re-check" in text
         await bot.shutdown()

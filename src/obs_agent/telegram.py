@@ -928,6 +928,10 @@ class TelegramBot:
         self._detached_wake_tasks: set[asyncio.Task] = set()
         # obs-121: replay task per record of a parent-owed pending wake.
         self._parent_owed_wake_tasks: dict[str, asyncio.Task] = {}
+        # obs-121 (mid-turn design): per child route, notices a lineage parent
+        # sent while the child was busy, owed a callback when the turn that
+        # took them ends: (notice, task_id, parent_route).
+        self._owed_route_callbacks: dict[TelegramRoute, list[tuple[QueuedMessage, str, TelegramRoute]]] = {}
         # Opt-in maintenance restart (see obs_agent.maintenance_restart).
         self._maintenance_resume_task: asyncio.Task | None = None
         self._maintenance_restart_requested = False
@@ -12357,6 +12361,12 @@ class TelegramBot:
             error_text=error_text,
             assistant_text=assistant_text,
         )
+        try:
+            self._fire_owed_route_callbacks(
+                state, assistant_text=assistant_text, failed=failed, error_text=error_text
+            )
+        except Exception:
+            logger.exception("Failed to settle owed parent callbacks route=%s", state.route)
         return _RunOutcome(
             assistant_text=assistant_text,
             failed=failed,
@@ -12579,6 +12589,77 @@ class TelegramBot:
                 break
             except Exception:
                 logger.exception("Schedule poller iteration failed")
+
+    def _owe_parent_callback(
+        self,
+        state: TelegramSessionState,
+        notice: QueuedMessage,
+        record: _ForkTaskRecord,
+        parent_route: TelegramRoute,
+    ) -> None:
+        if parent_route == record.child_route:
+            return
+        self._owed_route_callbacks.setdefault(state.route, []).append((notice, record.task_id, parent_route))
+        logger.info(
+            "[team_wake] parent message queued for a busy child; the turn that takes it calls back task_id=%s parent=%s",
+            record.task_id,
+            parent_route,
+        )
+
+    def _fire_owed_route_callbacks(
+        self,
+        state: TelegramSessionState,
+        *,
+        assistant_text: str,
+        failed: bool,
+        error_text: str | None,
+    ) -> None:
+        """obs-121: call back each parent whose queued message this turn took."""
+        owed = self._owed_route_callbacks.get(state.route)
+        if not owed:
+            return
+        still_queued = [raw for raw, _held in self._route_kept_items(state)]
+        remaining: list[tuple[QueuedMessage, str, TelegramRoute]] = []
+        due: dict[TelegramRoute, str] = {}
+        for notice, task_id, parent_route in owed:
+            if any(raw is notice for raw in still_queued):
+                remaining.append((notice, task_id, parent_route))
+                continue
+            due.setdefault(parent_route, task_id)
+        if remaining:
+            self._owed_route_callbacks[state.route] = remaining
+        else:
+            self._owed_route_callbacks.pop(state.route, None)
+        for parent_route, task_id in due.items():
+            record = self._fork_tasks_by_id.get(task_id)
+            parent_state = self._get_state(parent_route, create=False)
+            if record is None or parent_state is None:
+                continue
+            if parent_state.hook_state.stop_requested_at is not None:
+                continue
+            if parent_state.last_bot is None:
+                parent_state.last_bot = self._bot_for_state(parent_state)
+            view = _dc_replace(
+                record,
+                parent_route=parent_route,
+                status="failed" if failed else "completed",
+                result_text=assistant_text or None,
+                error=error_text if failed else None,
+                tool_use_id=None,
+                child_completion_message_id=None,
+                usage_total_tokens=None,
+                usage_tool_uses=None,
+                usage_duration_ms=None,
+            )
+            try:
+                parent_state.hook_state.enqueue(self._build_fork_task_callback_payload(view))
+                logger.info(
+                    "[team_wake] called back parent after the turn that took its message task_id=%s parent=%s",
+                    task_id,
+                    parent_route,
+                )
+            except Exception:
+                logger.exception("Failed owed parent callback task_id=%s parent=%s", task_id, parent_route)
 
     def _replay_parent_owed_wakes_once(self) -> None:
         """obs-121: start pending wakes that owe a lineage parent once the child is free.
@@ -13817,7 +13898,7 @@ class TelegramBot:
         sender: str | None,
         summary: str | None,
         content: str | None,
-    ) -> None:
+    ) -> QueuedMessage:
         # A teammate message sent to a stopped agent is new input: it wakes the
         # agent once the stopped turn has ended (agents are idle, not dead).
         self._clear_stop_latch(state, "inbox_message")
@@ -13841,8 +13922,9 @@ class TelegramBot:
             # The stopped turn discards its leftover queue when it ends; keep
             # this later notice out of that discard.
             state.hook_state.post_stop_messages.append(notice)
-            return
+            return notice
         state.hook_state.enqueue(notice)
+        return notice
 
     @staticmethod
     def _team_inbox_path(team_name: str, agent_name: str) -> Path:
@@ -14585,7 +14667,7 @@ class TelegramBot:
         if running is not None and not running.done():
             child_state = self._get_state(record.child_route, create=False)
             if child_state is not None:
-                self._queue_running_team_worker_notice(
+                notice = self._queue_running_team_worker_notice(
                     state=child_state,
                     team_name=team_name,
                     agent_name=recipient,
@@ -14593,6 +14675,20 @@ class TelegramBot:
                     summary=summary,
                     content=content,
                 )
+                parent_reply_route = self._lineage_parent_wake_route(
+                    team_name=team_name,
+                    recipient=recipient,
+                    sender=raw_sender,
+                    sender_team=sender_team,
+                    sender_route=sender_route if payload.get("_direct_send") else None,
+                )
+                if parent_reply_route is not None and not (
+                    record.emit_parent_callback and record.parent_route == parent_reply_route
+                ):
+                    # obs-121: this run's own completion does not reach the
+                    # parent (a peer-woken run owes nobody, or it owes another
+                    # agent); the turn that takes the notice owes the parent.
+                    self._owe_parent_callback(child_state, notice, record, parent_reply_route)
             else:
                 record.wake_requested = True
                 record.wake_source_sender = sender
@@ -14616,38 +14712,7 @@ class TelegramBot:
             or self._get_route_lock(child_state.route).locked()
             or self._chat_pending_ops.get(child_state.route.chat_id, 0) > 0
         ):
-            parent_reply_route = None
-            if not (child_state.busy and child_state.hook_state.stop_requested_at is not None):
-                parent_reply_route = self._lineage_parent_wake_route(
-                    team_name=team_name,
-                    recipient=recipient,
-                    sender=raw_sender,
-                    sender_team=sender_team,
-                    sender_route=sender_route if payload.get("_direct_send") else None,
-                )
-            if parent_reply_route is not None:
-                # obs-121: the idle child cannot start a turn this instant (its
-                # route or the chat's Telegram transport is busy). A plain queued
-                # notice would later run as an ordinary route turn that owes
-                # nobody, so the parent waiting on its re-check was never woken
-                # (2026-12-11, twelve parents). Keep it as a pending wake that
-                # remembers the parent; the background poller replays it through
-                # the team-worker wake, which calls the parent back.
-                self._clear_stop_latch(child_state, "inbox_message")
-                record.wake_requested = True
-                record.wake_source_sender = sender
-                record.wake_source_summary = summary
-                record.wake_source_content = content
-                record.wake_source_route = parent_reply_route
-                self._persist_task_handle_record(record)
-                logger.info(
-                    "[team_wake] parent re-check deferred until the child can start task_id=%s parent=%s",
-                    record.task_id,
-                    parent_reply_route,
-                )
-                _mark_direct_send_notified()
-                return {"delivered": True}
-            self._queue_running_team_worker_notice(
+            notice = self._queue_running_team_worker_notice(
                 state=child_state,
                 team_name=team_name,
                 agent_name=recipient,
@@ -14655,6 +14720,18 @@ class TelegramBot:
                 summary=summary,
                 content=content,
             )
+            parent_reply_route = self._lineage_parent_wake_route(
+                team_name=team_name,
+                recipient=recipient,
+                sender=raw_sender,
+                sender_team=sender_team,
+                sender_route=sender_route if payload.get("_direct_send") else None,
+            )
+            if parent_reply_route is not None:
+                # obs-121: the notice is delivered as before (mid-turn into a
+                # running turn, or as the next queued turn); the turn that takes
+                # it now owes the waiting parent a callback when it ends.
+                self._owe_parent_callback(child_state, notice, record, parent_reply_route)
             _mark_direct_send_notified()
             return {"delivered": True}
 
