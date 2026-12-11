@@ -67,6 +67,35 @@ removed from the queue. A successful hook receipt did not prove message delivery
   failure/shutdown cancellation retains unaccepted work.
   When the latest queued message targets a reply, the batch and its metadata stay
   pending for the adapter's existing latest-message routing policy.
+- A lineage parent's message to its child is a re-check whose answer the
+  parent waits for (ops-1100, obs-121). If the child is idle and can start at
+  once, the team-worker wake routes that run's completion to the parent.
+  Otherwise the message is delivered as any queued input is: injected into the
+  child's running turn at its next tool boundary, or run as the child's next
+  queued turn when its route, its lock or the chat is busy
+  (`_chat_pending_ops` counts the whole chat). `_owe_parent_callback` then
+  records the notice as owed to that parent (`_owed_route_callbacks`, per
+  child route), unless the running turn already owes the parent its
+  completion. When a turn on that route ends, `_run_and_send` calls
+  `_fire_owed_route_callbacks`: each owed notice that turn took gets one
+  task-notification to its parent with the turn's answer (status `failed`
+  with the error if the turn failed). A notice still queued stays owed to
+  the turn that takes it. The log shows `[team_wake] parent message queued
+  for a busy child; the turn that takes it calls back` at the send and
+  `[team_wake] called back parent after the turn that took its message` at
+  the end. This also covers a running turn that owes nobody (a peer woke the
+  child) or owes another agent. Before obs-121 such a turn owed nobody and the
+  parent was never woken: from 2026-12-10 23:43Z to 2026-12-11 13:17Z, of 55
+  re-checks the child answered, 25 woke the parent, 11 were queued with no
+  wake and 19 could not be told apart from the log.
+  Limits: the owed list lives only in memory, so a restart keeps the message
+  (vault-b22t.5) but not the callback. A parent with a stop requested is not
+  called back. Only the lineage parent is owed; a peer's or a grandparent's
+  message is not. A running record whose child route has no state still takes
+  the older pending-wake path (`wake_requested` + `wake_source_route`,
+  replayed by `_replay_parent_owed_wakes_once`). A queued turn does not update
+  the child's task record, so `AgentTaskOutput` still shows an older run
+  (obs-121.4).
 - The continuation limit and background wait policy remain bounded. Remaining
   queued input is returned to the adapter for the next eligible turn; Telegram's
   route-isolated background delivery handles idle queued work without serializing
