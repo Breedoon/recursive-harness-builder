@@ -406,6 +406,9 @@ def log_bypass(*, reason: str, source: str, result: GateResult | None) -> None:
         "at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "source": source,
         "reason": reason,
+        # obs-117 (DRC-22): who decided. The vault's daily check round lists every
+        # bypass with its owner for a follow-up check of the release it let through.
+        "owner": os.environ.get("CLAUDE_CODE_AGENT_NAME") or os.environ.get("USER") or None,
         "touched": result.touched if result else None,
         "head": (result.target or {}).get("head") if result else None,
         "code": result.target if result else None,
