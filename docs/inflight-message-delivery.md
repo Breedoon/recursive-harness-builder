@@ -67,6 +67,29 @@ removed from the queue. A successful hook receipt did not prove message delivery
   failure/shutdown cancellation retains unaccepted work.
   When the latest queued message targets a reply, the batch and its metadata stay
   pending for the adapter's existing latest-message routing policy.
+- A lineage parent's message to its idle child is a re-check whose answer the
+  parent waits for (ops-1100, obs-121). If the child can start at once, the
+  team-worker wake routes that run's completion to the parent. If the child's
+  route is busy, locked or paused, or the chat has Telegram sends pending
+  (`_chat_pending_ops` counts the whole chat), the message must not become a
+  plain queued notice. A queued notice runs as a turn that owes nobody, so the
+  parent was never woken (11 of 32 logged re-checks, 2026-12-10 23:43Z to
+  2026-12-11 12:40Z). Instead it stays
+  on the worker record as a pending wake (`wake_requested` +
+  `wake_source_route`). `_replay_parent_owed_wakes_once` starts it from the
+  background poller once the child and the chat are free, and
+  `_replay_pending_team_worker_wake` keeps it pending while the child is busy.
+  If a peer's message wakes the child first, that run keeps the parent's
+  callback; a resume hands the re-check to the resumed run. The flag lives
+  only in memory, so `_collect_maintenance_entries` and `_collect_kept_entries`
+  carry it across a restart as the queued notice it replaced: the message
+  survives, the callback does not. Peers' messages, and a re-check to a child
+  stopping its turn, keep the queued notice. Trade-off: a parent's message to a
+  child busy in an ordinary turn waits for that turn's end instead of the next
+  tool boundary. Not covered: a child already running a turn that owes nobody
+  (a peer woke it) gets the parent's message mid-turn, and no callback follows.
+  `AgentTaskOutput` shows only runs that went through the task record, so after
+  a queued turn it shows an older run (obs-121.4).
 - The continuation limit and background wait policy remain bounded. Remaining
   queued input is returned to the adapter for the next eligible turn; Telegram's
   route-isolated background delivery handles idle queued work without serializing
