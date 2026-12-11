@@ -61,10 +61,11 @@ an effort change returns an error rather than silently ignoring the change; use
 `MODEL_EFFORT_LEVELS` lives beside `MODEL_CONTEXT_WINDOWS` in
 `src/obs_agent/config.py`. They apply only where nothing else chose an effort: sessions
 older than the new-session default below, and forks that pick a different model
-without an `effort`. A new topic or `fork=false` child saves `high` at creation. Built-in per-model fallbacks are `medium` for the configured
-GPT models and local Qwen; `high` for the configured modern Claude models,
-except Opus 4.7 (`xhigh`). Other models, including Haiku and unlisted local
-models, use provider `auto`. Aliases and context suffixes resolve before the
+without an `effort`. A new topic or `fork=false` child saves `high` at creation. Built-in per-model fallbacks (`MODEL_EFFORT_LEVELS`) are `medium` for the configured
+GPT models and local Qwen 3.8; `high` for the configured modern Claude models,
+except Opus 4.7 (`xhigh`) and Haiku 5.5 and the Spark Qwen model (`max`).
+Models not in the table, such as unlisted local models, use provider `auto`.
+The table in `config.py` is authoritative. Aliases and context suffixes resolve before the
 default lookup.
 
 Override them without editing Python:

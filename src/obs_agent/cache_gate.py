@@ -408,7 +408,9 @@ def log_bypass(*, reason: str, source: str, result: GateResult | None) -> None:
         "reason": reason,
         # obs-117 (DRC-22): who decided. The vault's daily check round lists every
         # bypass with its owner for a follow-up check of the release it let through.
-        "owner": os.environ.get("CLAUDE_CODE_AGENT_NAME") or os.environ.get("USER") or None,
+        # The OBS process has no agent name: fall back to the source, which names
+        # the Telegram user for /restart skip-cache-gate.
+        "owner": os.environ.get("CLAUDE_CODE_AGENT_NAME") or os.environ.get("USER") or source,
         "touched": result.touched if result else None,
         "head": (result.target or {}).get("head") if result else None,
         "code": result.target if result else None,

@@ -889,10 +889,10 @@ class ConversationRunner:
                         retry_exc,
                     )
                     await self._session_mgr.soft_reset()
+                    # Kept under the adapter's 200-character error cut (telegram.py).
                     raise SessionReconnectFailed(
-                        f"could not reconnect to session {kept} after two tries "
-                        f"({type(retry_exc).__name__}). The session is kept, not replaced: "
-                        "send again to retry it, or /new to start a fresh one."
+                        f"reconnect failed twice; session {kept} kept. "
+                        "Send again to retry, or /new for a fresh one."
                     ) from retry_exc
                 logger.warning(
                     "Reconnect on get_client also failed before a session existed; starting fresh: %s",

@@ -1010,7 +1010,7 @@ class TestRunnerGetClientRecovery:
         session_mgr._session_id = "sess-kept"
         with patch.object(session_mgr, "disconnect", new_callable=AsyncMock):
             runner = ConversationRunner(session_mgr, hook_state, config)
-            with pytest.raises(SessionReconnectFailed, match="sess-kept.*kept, not replaced"):
+            with pytest.raises(SessionReconnectFailed, match="sess-kept kept"):
                 await _collect_events(runner, "hello")
 
         mock_async_reset.assert_not_awaited()
