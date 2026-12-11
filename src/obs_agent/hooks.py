@@ -521,9 +521,11 @@ def _recent_children(parent_pid: int, since: float) -> list[int]:
 async def _outlast_sibling_hooks(cli_pid: int | None, entered: float | None) -> None:
     """Return once this CLI has had no fresh child for two polls in a row (so a
     hook spawned a moment after the callback is still caught), plus a short
-    settle for the CLI to read the last exit. Scope: a hook still running at the
-    cap (one hung past its own timeout) can still overwrite the reason; that is
-    logged and is the pre-fix behaviour, never a wrong decision."""
+    settle for the CLI to read the last exit. A timing mitigation, not a
+    barrier: a hook still running at the cap, or one whose result the CLI reads
+    only after this returns, can still overwrite the reason (the pre-fix
+    behaviour, never a wrong decision). The deterministic fix is obs-cli, which
+    keeps the reason; bead obs-85 stays open for 2.1.59."""
     if not cli_pid or entered is None:
         return
     since = entered - _DENY_REASON_SPAWN_MARGIN_SECONDS
