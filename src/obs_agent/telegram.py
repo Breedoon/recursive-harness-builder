@@ -14683,7 +14683,9 @@ class TelegramBot:
                     sender_route=sender_route if payload.get("_direct_send") else None,
                 )
                 if parent_reply_route is not None and not (
-                    record.emit_parent_callback and record.parent_route == parent_reply_route
+                    record.emit_parent_callback
+                    and record.notify_parent_on_completion
+                    and record.parent_route == parent_reply_route
                 ):
                     # obs-121: this run's own completion does not reach the
                     # parent (a peer-woken run owes nobody, or it owes another

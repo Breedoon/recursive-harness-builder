@@ -229,3 +229,16 @@ class TestReviewFollowUps:
         text = payload if isinstance(payload, str) else payload.text
         assert "PASS after re-check" in text
         await bot.shutdown()
+
+    async def test_launch_opt_out_does_not_silence_a_recheck(self, config):
+        """Review nit 2: a run launched with notify opt-out still owes the parent its re-check answer."""
+        bot, parent_state, child_state, record = _setup(config, base_thread=250)
+        import asyncio as _a
+        blocker = _a.get_running_loop().create_future()
+        bot._fork_task_tasks[record.task_id] = _a.ensure_future(blocker)
+        record.emit_parent_callback = True
+        record.notify_parent_on_completion = False
+        await _send(bot, sender="parent", sender_route=parent_state.route)
+        assert bot._owed_route_callbacks[child_state.route][0][2] == parent_state.route
+        blocker.cancel()
+        await bot.shutdown()
