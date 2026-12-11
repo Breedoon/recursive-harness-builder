@@ -10,6 +10,7 @@ See implementation-plan.md Step 4 and decisions D018, D022.
 """
 
 import asyncio
+import os
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch, call
 
@@ -498,6 +499,40 @@ class TestStopDecisionPassThrough:
         matchers = create_hook_matchers(config, state, user_hooks={"Stop": f"{hook_file}::check"})
         result = await matchers["Stop"][0].hooks[0]({"hook_event_name": "Stop", "session_id": "s"}, None, {})
         assert result["decision"] == "block" and result["reason"] == "not yet"
+
+    # vault-1935: a denial is answered only after the CLI's fresh children
+    # (its command hooks) exit, so 2.1.59 keeps the denial's reason.
+    @pytest.mark.asyncio
+    async def test_pre_tool_deny_waits_for_cli_command_hooks(self, config, commit_hook):
+        import subprocess, time
+        hook_file = commit_hook(
+            config.vault_path, _TRUSTED_HOOK_DIRS[0] + "/new_chat_guard.py",
+            "def check(hook_input, tool_use_id, context):\n"
+            "    return {'hookSpecificOutput': {'hookEventName': 'PreToolUse',\n"
+            "            'permissionDecision': 'deny', 'permissionDecisionReason': 'why'}}\n"
+        )
+        state = HookState(cli_pid=os.getpid())  # this test process stands in for the CLI
+        matchers = create_hook_matchers(config, state, user_hooks={"PreToolUse": f"{hook_file}::check"})
+        sibling = subprocess.Popen(["sleep", "0.6"])
+        started = time.monotonic()
+        result = await matchers["PreToolUse"][0].hooks[0](_make_pre_tool_use_input(), "t1", {})
+        waited = time.monotonic() - started
+        sibling.wait()
+        assert result["hookSpecificOutput"]["permissionDecisionReason"] == "why"
+        assert waited >= 0.5
+
+    @pytest.mark.asyncio
+    async def test_pre_tool_allow_does_not_wait(self, config):
+        import subprocess, time
+        state = HookState(cli_pid=os.getpid())
+        matchers = create_hook_matchers(config, state)
+        sibling = subprocess.Popen(["sleep", "1"])
+        try:
+            started = time.monotonic()
+            await matchers["PreToolUse"][0].hooks[0](_make_pre_tool_use_input(), "t1", {})
+            assert time.monotonic() - started < 0.5
+        finally:
+            sibling.kill(); sibling.wait()
 
 
 # ---------------------------------------------------------------------------

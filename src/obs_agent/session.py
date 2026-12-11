@@ -1010,6 +1010,9 @@ class SessionManager:
             self._client = client
             self._connected = True
             _raise_cli_oom_score(client)
+            # A PreToolUse denial waits for this CLI's command hooks (vault-1935).
+            self.hook_state.cli_pid = getattr(
+                getattr(getattr(client, "_transport", None), "_process", None), "pid", None)
             # The PreCompact handoff policy (hooks._make_pre_compact_callback)
             # interrupts the CLI process that is about to compact.
             self.hook_state.client_interrupter = client.interrupt

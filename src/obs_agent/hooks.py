@@ -23,7 +23,9 @@ import asyncio
 import importlib.util
 import inspect
 import logging
+import os
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Awaitable
@@ -400,6 +402,8 @@ class HookState:
     compaction_intercepted: bool = False
     compaction_handoff_prompt: str | None = None
     compaction_intercept_info: dict[str, Any] | None = None
+    # pid of the live CLI; SessionManager sets it after connect (vault-1935).
+    cli_pid: int | None = None
 
     def queue_delivery_enabled(self) -> bool:
         return not (self.pause_queue_delivery or self.interrupt_requested or self.interrupt_flag
@@ -468,6 +472,64 @@ class HookState:
         self.compaction_intercept_info = None
 
 
+# vault-1935. Claude Code 2.1.59 runs every PreToolUse hook at once and, once
+# one has denied, lets each hook that finishes later overwrite the denial's
+# reason with its own (none for an ordinary command hook). The model then gets
+# the bare "Hook PreToolUse:<tool> denied this tool"; the reason survives only
+# as a system reminder, which the cache proxy must strip. OBS's callback
+# answers in milliseconds while the vault's command hooks take hundreds, so an
+# OBS denial almost always lost its reason. Answering a denial only after this
+# CLI's freshly started child processes (the command hooks) have exited makes
+# it the last hook to finish, and stock then puts the reason in the tool
+# result, which is persisted, so live and resumed requests stay identical.
+# obs-cli keeps the reason regardless; the wait only delays its denials.
+DENY_REASON_WAIT_CAP_SECONDS = 6.0  # vault command hooks time out at 5 s
+_DENY_REASON_SPAWN_MARGIN_SECONDS = 1.0
+_DENY_REASON_SETTLE_SECONDS = 0.1
+
+
+def _uptime_seconds() -> float:
+    with open("/proc/uptime", encoding="ascii") as handle:
+        return float(handle.read().split()[0])
+
+
+def _recent_children(parent_pid: int, since: float) -> list[int]:
+    """Pids whose parent is *parent_pid* and that started at or after *since*
+    (seconds since boot). Zombies count: the CLI has not read their exit yet."""
+    tick = os.sysconf("SC_CLK_TCK")
+    found = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", encoding="ascii", errors="replace") as handle:
+                fields = handle.read().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        # fields[0] is stat field 3 (state); ppid is field 4, starttime field 22.
+        if int(fields[1]) == parent_pid and int(fields[19]) / tick >= since:
+            found.append(int(name))
+    return found
+
+
+async def _outlast_sibling_hooks(cli_pid: int | None, entered: float | None) -> None:
+    if not cli_pid or entered is None:
+        return
+    since = entered - _DENY_REASON_SPAWN_MARGIN_SECONDS
+    deadline = time.monotonic() + DENY_REASON_WAIT_CAP_SECONDS
+    try:
+        while _recent_children(cli_pid, since):
+            if time.monotonic() >= deadline:
+                _log.warning("[deny_reason_wait] cli_pid=%s hooks still running after %.0fs; "
+                             "the denial may reach the model without its reason",
+                             cli_pid, DENY_REASON_WAIT_CAP_SECONDS)
+                return
+            await asyncio.sleep(0.05)
+    except OSError:
+        return
+    await asyncio.sleep(_DENY_REASON_SETTLE_SECONDS)
+
+
 class HookPipeline:
     """Chains multiple check functions into a single SDK HookCallback.
 
@@ -478,10 +540,29 @@ class HookPipeline:
     Accumulates additionalContext from all checks that run.
     """
 
-    def __init__(self, checks: list[CheckFn]) -> None:
+    def __init__(self, checks: list[CheckFn], state: "HookState | None" = None) -> None:
         self._checks = list(checks)
+        # Given for PreToolUse: a denial waits out this CLI's command hooks (vault-1935).
+        self._deny_wait_state = state
 
     async def __call__(
+        self,
+        hook_input: HookInput,
+        tool_use_id: str | None,
+        context: HookContext,
+    ) -> SyncHookJSONOutput:
+        if self._deny_wait_state is None:
+            return await self._run(hook_input, tool_use_id, context)
+        try:
+            entered = _uptime_seconds()
+        except OSError:
+            entered = None
+        result = await self._run(hook_input, tool_use_id, context)
+        if (result.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny":
+            await _outlast_sibling_hooks(self._deny_wait_state.cli_pid, entered)
+        return result
+
+    async def _run(
         self,
         hook_input: HookInput,
         tool_use_id: str | None,
@@ -1119,7 +1200,7 @@ def create_hook_matchers(
         checks = list(builtin)
         if event in _resolved_user_checks:
             checks.append(_resolved_user_checks[event])
-        return HookPipeline(checks)
+        return HookPipeline(checks, state if event == "PreToolUse" else None)
 
     pre_tool_pipeline = _pipeline([interrupt_check, immutable_check, tool_state_check], "PreToolUse")
     post_tool_pipeline = _pipeline([tool_state_check], "PostToolUse")
