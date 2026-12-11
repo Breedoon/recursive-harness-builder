@@ -1017,35 +1017,6 @@ class TestRunnerGetClientRecovery:
         assert session_mgr.session_id == "sess-kept"
         assert mock_get_client.call_count == 2
 
-    @patch("obs_agent.session.SessionManager.async_reset")
-    @patch("obs_agent.session.SessionManager.get_client")
-    async def test_second_get_client_failure_without_session_starts_fresh(
-        self, mock_get_client, mock_async_reset, config
-    ):
-        """With no session yet there is nothing to keep: a fresh start is not a drop."""
-        failing = CLIJSONDecodeError("big json", ValueError("too big"))
-
-        recovery_msg = MagicMock()
-        recovery_msg.content = [TextBlock(text="Fresh session")]
-        recovery_msg.session_id = "sess-fresh"
-        fresh_client = _make_mock_client([recovery_msg])
-
-        mock_get_client.side_effect = [failing, failing, fresh_client]
-
-        hook_state = HookState()
-        from obs_agent.session import SessionManager
-
-        session_mgr = SessionManager(config=config, hook_state=hook_state)
-        assert session_mgr.session_id is None
-        with patch.object(session_mgr, "disconnect", new_callable=AsyncMock) as mock_disconnect:
-            runner = ConversationRunner(session_mgr, hook_state, config)
-            events = await _collect_events(runner, "hello")
-
-        text_events = [e for e in events if isinstance(e, TextEvent)]
-        assert any("Fresh session" in e.text for e in text_events)
-        mock_disconnect.assert_awaited_once()
-        mock_async_reset.assert_awaited_once()
-
     @patch("obs_agent.session.SessionManager.reconnect")
     @patch("obs_agent.session.SessionManager.get_client")
     async def test_process_error_attempts_reconnect(

@@ -8969,18 +8969,6 @@ class TestTelegramCommandRegistration:
         assert "stop_tree" in names
         assert "delete" not in names
 
-    async def test_set_bot_commands_one_restart_name_and_no_stale_sprint_text(self):
-        """obs-117 (C52): one restart entry in the menu; no "Sprint 1" text."""
-        app = MagicMock()
-        app.bot.set_my_commands = AsyncMock()
-
-        await _set_bot_commands(app)
-
-        commands = app.bot.set_my_commands.await_args.args[0]
-        names = [command.command for command in commands]
-        assert "restart" in names and "maintenance_restart" not in names
-        assert not any("Sprint" in command.description for command in commands)
-
     async def test_set_bot_commands_describes_tree_children_as_direct_children(self):
         app = MagicMock()
         app.bot.set_my_commands = AsyncMock()

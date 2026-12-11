@@ -1,16 +1,21 @@
 # OBS testing protocol
 
-> **Authoring status:** this bounded repository-side correction is parked
-> uncommitted and is **UNVERIFIED / UNRESOLVED**. No syntax check, import, test,
-> hook, build, container, credential, network, Telegram, model, cleanup,
-> integration, release, or production-readiness claim has been executed.
-
-Formal OBS testing is canonical only through a separately created Ubuntu service
-named `obs-live-test` with marker `obs-live-test-v1`. The current container named
-`obs-test` is production-serving and is never a formal-test boundary. Legacy
-`--test`, `--test-instance`, `--profile test`, `OBS_PROFILE=test`, and
-`scripts/run_parallel_live_smoke.py` live entry points fail closed and redirect
-to this protocol; only pure unit/library helpers retain compatibility.
+> **Read first (2026-12-11, obs-117): this file is out of date.** The rule is the
+> vault note `Projects/Personal Projects/OBS Platform/E2E Harness/Testing
+> Protocol.md`, which wins where they differ:
+> - end-to-end tests are the only evidence; no new unit tests (Daniel, 2026-10-21
+>   and 2026-11-10);
+> - never run `pytest` (collection, a file or a single test) on obs-test, the
+>   container production runs in: not in `/workspace/obs`, not in any worktree;
+> - tests run only through the E2E launcher,
+>   `deploy/obs-e2e/obs-e2e run --code /workspace/obs/worktrees/<worktree> ...`,
+>   which lives on the E2E branches until they merge;
+> - releases add the live pre-deploy smoke (`vm-obs-16`) and the live cache
+>   regression ([cache-proxy-safety.md](cache-proxy-safety.md)).
+>
+> The `obs-live-test` design and the "Unit lane" command below were never the
+> working route and must not be run on obs-test; they stay only until branch
+> `obs-22-tp`, which replaces this file, merges.
 
 ## Unit tests share obs-test with production
 

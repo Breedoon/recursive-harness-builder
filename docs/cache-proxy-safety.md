@@ -4,6 +4,29 @@
 conversation history.** It is easy to break, and when it breaks nothing fails:
 the agents keep working while the bill quietly multiplies.
 
+## The proxy is temporary: when it goes
+
+The cache proxy is a sanctioned interim, not a permanent part of OBS. The OBS
+Successor North Star says "the cache proxy goes", and the December 2026
+architecture review settled how (vault: `Projects/Personal Projects/OBS
+Platform/Architecture Review/2026-12-10 Architecture Map and Refactor Plan/`,
+register C34; Decision Log A13–A15):
+
+- Conversations born on obs-cli bypass the proxy once obs-cli shapes the whole
+  request itself (billing block, cache markers, TTL, effort and `max_tokens`
+  pins, media floor, reminders) and the paired live cache gate passes on both
+  providers without the proxy (binary track B3).
+- Conversations born on Claude Code 2.1.59 stay on it and on the proxy, and are
+  not moved while their cache is warm. When the pinned binary is deleted (B4),
+  each remaining one moves at a point where its cache has already expired, or
+  pays the one miss A14 accepts if it must move warm.
+- The proxy is deleted when no conversation uses it.
+
+Until then this checklist applies in full. A repair step that raises still sends
+the request unrepaired ("sending as-is"); since obs-117 it also writes a row to
+`as-is.jsonl` beside `usage.jsonl` and `norm.as_is` in the request index, which
+the vault's daily check round counts. It never fails the request.
+
 ## Why it is fragile (two-minute version)
 
 A few terms, used throughout:
