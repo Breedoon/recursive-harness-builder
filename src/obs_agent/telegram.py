@@ -12540,6 +12540,41 @@ class TelegramBot:
             except Exception:
                 logger.exception("Schedule poller iteration failed")
 
+    def _replay_parent_owed_wakes_once(self) -> None:
+        """obs-121: start pending wakes that owe a lineage parent once the child is free.
+
+        A parent's re-check that reached an idle child whose route or chat was
+        momentarily busy is kept on the record (``wake_requested`` with
+        ``wake_source_route``) rather than queued, so its answer still calls the
+        parent back. Nothing else replays such a wake while the child is idle.
+        """
+        for record in list(self._fork_tasks_by_id.values()):
+            if not record.wake_requested or record.wake_source_route is None:
+                continue
+            if record.terminal_request is not None:
+                continue
+            running = self._fork_task_tasks.get(record.task_id)
+            if running is not None and not running.done():
+                continue
+            child_state = self._get_state(record.child_route, create=False)
+            if child_state is None:
+                continue
+            if (
+                child_state.busy
+                or child_state.hook_state.pause_queue_delivery
+                or self._get_route_lock(child_state.route).locked()
+                or self._chat_pending_ops.get(child_state.route.chat_id, 0) > 0
+            ):
+                continue
+            pending = self.__dict__.setdefault("_parent_owed_wake_tasks", {})
+            existing = pending.get(record.task_id)
+            if existing is not None and not existing.done():
+                continue
+            task = asyncio.create_task(self._replay_pending_team_worker_wake(record))
+            pending[record.task_id] = task
+            self._detached_wake_tasks.add(task)
+            task.add_done_callback(self._on_detached_wake_done)
+
     async def _poll_background_queues_once(self) -> None:
         """Dispatch queued delivery without awaiting any recipient's full turn."""
         if self._maintenance_restart_requested:
@@ -12560,6 +12595,7 @@ class TelegramBot:
             self._inbox_wake_poll_task = task
             self._detached_wake_tasks.add(task)
             task.add_done_callback(self._on_detached_wake_done)
+        self._replay_parent_owed_wakes_once()
         for state in list(self._states_by_route.values()):
             delivery = self._background_delivery_tasks.get(state.route)
             if delivery is not None and not delivery.done():
@@ -14533,6 +14569,37 @@ class TelegramBot:
             or self._get_route_lock(child_state.route).locked()
             or self._chat_pending_ops.get(child_state.route.chat_id, 0) > 0
         ):
+            parent_reply_route = None
+            if not (child_state.busy and child_state.hook_state.stop_requested_at is not None):
+                parent_reply_route = self._lineage_parent_wake_route(
+                    team_name=team_name,
+                    recipient=recipient,
+                    sender=raw_sender,
+                    sender_team=sender_team,
+                    sender_route=sender_route if payload.get("_direct_send") else None,
+                )
+            if parent_reply_route is not None:
+                # obs-121: the idle child cannot start a turn this instant (its
+                # route or the chat's Telegram transport is busy). A plain queued
+                # notice would later run as an ordinary route turn that owes
+                # nobody, so the parent waiting on its re-check was never woken
+                # (2026-12-11, twelve parents). Keep it as a pending wake that
+                # remembers the parent; the background poller replays it through
+                # the team-worker wake, which calls the parent back.
+                self._clear_stop_latch(child_state, "inbox_message")
+                record.wake_requested = True
+                record.wake_source_sender = sender
+                record.wake_source_summary = summary
+                record.wake_source_content = content
+                record.wake_source_route = parent_reply_route
+                self._persist_task_handle_record(record)
+                logger.info(
+                    "[team_wake] parent re-check deferred until the child can start task_id=%s parent=%s",
+                    record.task_id,
+                    parent_reply_route,
+                )
+                _mark_direct_send_notified()
+                return {"delivered": True}
             self._queue_running_team_worker_notice(
                 state=child_state,
                 team_name=team_name,
@@ -15521,6 +15588,14 @@ class TelegramBot:
             or self._get_route_lock(child_state.route).locked()
             or self._chat_pending_ops.get(child_state.route.chat_id, 0) > 0
         ):
+            if record.wake_source_route is not None and not (
+                child_state.busy and child_state.hook_state.stop_requested_at is not None
+            ):
+                # obs-121: a lineage parent waits on this wake's answer. Converting
+                # it to a queued notice would drop the callback; leave it pending
+                # for the background poller, which replays it once the route is free.
+                self._persist_task_handle_record(record)
+                return
             # Keep the wake recoverable until this recipient and its transport
             # are ready. Other agents do not affect admission.
             record.wake_requested = False
@@ -15553,6 +15628,9 @@ class TelegramBot:
                 record.status,
                 exc_info=True,
             )
+            # obs-121: a failed replay is reported by bounce-back, not retried by the poller.
+            record.wake_requested = False
+            record.wake_source_route = None
             await self._send_bounce_backs_for_dead_agent(record.child_route)
         finally:
             if child_state is not None and not wake_scheduled:
