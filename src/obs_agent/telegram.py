@@ -5699,6 +5699,16 @@ class TelegramBot:
                 continue
             if record.trigger_kind != "interval" or record.interval_seconds is None:
                 continue
+            if (
+                record.reset_session
+                and record.max_runs == 1
+                and record.next_run_at is not None
+                and record.next_run_at <= now
+            ):
+                # vault-efwln: a one-shot reset that is already due keeps its time;
+                # moving it behind every turn end let other schedules sort ahead of
+                # it. One not yet due stays inactivity-based.
+                continue
             if self._schedule_is_exhausted(record, now):
                 record.enabled = False
                 record.next_run_at = None
@@ -6144,7 +6154,12 @@ class TelegramBot:
             and record.next_run_at is not None
             and record.next_run_at <= now
         ]
-        due_records.sort(key=lambda record: float(record.next_run_at or now))
+        # vault-efwln: a due context reset (reset_session) starts before the
+        # route's other due schedules, so overdue one-shots no longer take its
+        # turn on the oversized context it exists to drop.
+        due_records.sort(
+            key=lambda record: (0 if record.reset_session else 1, float(record.next_run_at or now))
+        )
         for record in due_records:
             self._start_topic_schedule_task(record)
 
