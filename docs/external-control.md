@@ -6,12 +6,16 @@ the reflection watcher) can wake or launch agents without an agent in the loop.
 ```text
 obs-agentctl --as error-monitor ping
 obs-agentctl --as error-monitor message --team <root_team_key> --to <agent_name> --text "..." [--summary ..] [--allow-cold-wake]
-obs-agentctl --as nightly-check launch --parent-team <team> --parent <agent> --name "Fix X" --prompt "..." [--fresh] [--model ..] [--prompt-file ..] [--hooks '{..}'] [--session-source ..] [--allow-cold-wake]
+obs-agentctl --as nightly-check launch --parent-team <team> --parent <agent> --name "Fix X" --prompt "..." [--fresh] [--model ..] [--prompt-file ..] [--hooks '{..}'] [--session-source ..] [--allow-cold-wake] [--no-notify-parent]
 obs-agentctl --as nightly-check new-tree --title "Disk alert" (--prompt "..." | --prompt-file P) [--chat NAME|ID | --chat-id N] [--model ..] [--effort ..] [--hooks '{..}'] [--env '{..}'] [--origin-team T --origin-agent A]
 ```
 
 - Wrapper: `/workspace/runtime/bin/obs-agentctl` = `/workspace/obs/.venv/bin/python -m obs_agent.control`.
 - Exit 0 done, 1 refused or failed (reason printed), 2 cannot reach or authenticate to OBS.
+- `launch --no-notify-parent`: a child that finishes successfully does not wake its parent (AgentTask's
+  `notify_parent_on_completion=false`); failures and stops still do (obs-119).
+- `launch` works under a parent that has had no turn since the last OBS restart: the route is
+  given the bot any other send to it would use (vault-fipd).
 - `--json` prints the full response; `--idempotency-key K` returns the earlier result for a repeated key
   (until the next OBS restart).
 

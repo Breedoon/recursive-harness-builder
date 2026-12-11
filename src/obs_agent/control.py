@@ -319,6 +319,8 @@ def _parser() -> argparse.ArgumentParser:
     la.add_argument("--hooks", default=None, help="JSON hook map, as for AgentTask")
     la.add_argument("--session-source", default=None)
     la.add_argument("--allow-cold-wake", action="store_true")
+    la.add_argument("--no-notify-parent", dest="notify_parent_on_completion", action="store_false", default=None,
+                    help="a successful finish does not wake the parent (failures and stops still do); obs-119")
     st = sub.add_parser("stop", parents=[common], help="stop an exact native child generation as PARENT; report cleanup separately")
     st.add_argument("--parent-team", required=True)
     st.add_argument("--parent", dest="parent_agent", required=True)

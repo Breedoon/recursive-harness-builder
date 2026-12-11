@@ -8037,6 +8037,13 @@ class TelegramBot:
             parent = self._control_agent_state(str(args["parent_team"]).strip(), str(args["parent_agent"]).strip())
             if parent is None:
                 return {"ok": False, "error": "parent agent has no current route binding"}
+            if parent.last_bot is None:
+                # vault-fipd: a parent restored from the store after a restart, with no
+                # turn since, has no last_bot; the launch path needs one to open the
+                # child's topic. Use the bot any other send to that route would use.
+                parent.last_bot = self._bot_for_state(parent)
+                if parent.last_bot is None:
+                    return {"ok": False, "error": "no Telegram bot is available to open the child's topic"}
             fork = bool(args.get("fork", True))
             allow_cold_wake = bool(args.get("allow_cold_wake"))
             if fork and not args.get("session_source") and not allow_cold_wake:
@@ -8066,6 +8073,8 @@ class TelegramBot:
             for key in ("prompt_file", "model", "effort", "hooks", "session_source"):
                 if args.get(key):
                     payload[key] = args[key]
+            if args.get("notify_parent_on_completion") is not None:  # obs-119
+                payload["notify_parent_on_completion"] = args["notify_parent_on_completion"]
             tools = self._control_tools(hook_state=hook_state, session_id=parent.session_id)
             return tool_result_to_control(await tools["AgentTask"](payload))
         if op == "new_tree":

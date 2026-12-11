@@ -7053,6 +7053,7 @@ class TestForkTaskRuntime:
             sender="worker-b",
             summary="handoff",
             content="process item 9",
+            reply_route=None,
         )
         await bot.shutdown()
 
