@@ -59,7 +59,9 @@ an effort change returns an error rather than silently ignoring the change; use
 ## Defaults and precedence
 
 `MODEL_EFFORT_LEVELS` lives beside `MODEL_CONTEXT_WINDOWS` in
-`src/obs_agent/config.py`. Built-in OBS defaults are `medium` for the configured
+`src/obs_agent/config.py`. They apply only where nothing else chose an effort: sessions
+older than the new-session default below, and forks that pick a different model
+without an `effort`. A new topic or `fork=false` child saves `high` at creation. Built-in per-model fallbacks are `medium` for the configured
 GPT models and local Qwen; `high` for the configured modern Claude models,
 except Opus 4.7 (`xhigh`). Other models, including Haiku and unlisted local
 models, use provider `auto`. Aliases and context suffixes resolve before the
@@ -73,10 +75,16 @@ OBS_MODEL_EFFORT_LEVELS='{"gpt":"xhigh","sonnet":"low"}'
 OBS_EFFORT_LEVEL=high
 ```
 
-### New-session default (2026-10-21)
+### New-session default (high since 2026-11-04)
 
-`OBSConfig.new_session_effort_level` (default `max`; env
-`OBS_NEW_SESSION_EFFORT_LEVEL`, `auto` or empty disables) is stamped as the
+**The one default to remember: a session OBS creates without an explicit
+effort starts at `high`.** Daniel, 2026-11-04: "default effort for all models
+to high and only keep max for high stakes things". Pass `effort` explicitly for
+anything else (`max` for procedure editing and other high-stakes work).
+
+`OBSConfig.new_session_effort_level` (default `high`; env
+`OBS_NEW_SESSION_EFFORT_LEVEL`, `auto` or empty disables; production also sets
+`OBS_PROD_NEW_SESSION_EFFORT_LEVEL=high`) is stamped as the
 saved selection on sessions OBS creates from then on: brand-new Telegram topics
 and `fork=false` AgentTask children launched without an explicit `effort` or
 `env.CLAUDE_CODE_EFFORT_LEVEL`. It is *not* a global override: sessions that
@@ -85,9 +93,8 @@ prompt-cache key and a changed level would silently re-bill their whole
 conversation. Forks keep inheriting the parent's effort for the same reason.
 Provider capability still clamps: CLIProxyAPI maps `max` to the nearest
 supported level (max → xhigh → high) for GPT/Codex; local Qwen maps every level
-above `low` to `medium`; GLM ignores it. Cost: max reasons longest, so new
-Claude and GPT sessions spend more tokens per turn than the old high/medium
-defaults.
+above `low` to `medium`; GLM ignores it. It was `max` from 2026-10-21 to
+2026-11-04 (production) and in code until obs-117 (2026-12-11).
 
 Precedence is: session `/effort` or AgentTask selection, per-session Claude env,
 `OBS_EFFORT_LEVEL`, process `CLAUDE_CODE_EFFORT_LEVEL`, then per-model defaults.

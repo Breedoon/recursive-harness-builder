@@ -119,8 +119,8 @@ class TestSenderTeam:
 
 
 class TestNewSessionEffort:
-    def test_default_is_max_and_env_can_disable(self, monkeypatch):
-        assert OBSConfig.__dataclass_fields__["new_session_effort_level"].default == "max"
+    def test_default_is_high_and_env_can_disable(self, monkeypatch):
+        assert OBSConfig.__dataclass_fields__["new_session_effort_level"].default == "high"
         monkeypatch.setenv("OBS_NEW_SESSION_EFFORT_LEVEL", "auto")
         assert OBSConfig.from_env().new_session_effort_level is None
         monkeypatch.setenv("OBS_NEW_SESSION_EFFORT_LEVEL", "xhigh")

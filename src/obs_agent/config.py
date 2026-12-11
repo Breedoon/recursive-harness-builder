@@ -443,10 +443,11 @@ class OBSConfig:
     # Effort stamped onto sessions OBS creates from now on (new topics and
     # fork=false children) when none is chosen. It is saved as that session's
     # selection, so sessions that already exist keep their current effort and
-    # their prompt cache (effort is part of the cache key). Daniel 2026-10-21:
-    # default effort max for all models. OBS_NEW_SESSION_EFFORT_LEVEL=auto
-    # (or empty) turns it off.
-    new_session_effort_level: str | None = "max"
+    # their prompt cache (effort is part of the cache key). Daniel 2026-11-04:
+    # "default effort for all models to high and only keep max for high stakes
+    # things" (obs-74; production had it as OBS_PROD_NEW_SESSION_EFFORT_LEVEL=high
+    # since 2026-11-04). OBS_NEW_SESSION_EFFORT_LEVEL=auto (or empty) turns it off.
+    new_session_effort_level: str | None = "high"
     user_timezone: str = "Europe/Warsaw"
     model_effort_levels: dict[str, str] = field(default_factory=dict)
     claude_dir: str = ".claude"
