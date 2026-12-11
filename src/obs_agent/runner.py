@@ -121,6 +121,14 @@ class SilentResponseError(RuntimeError):
     """Raised when Claude Code completes a turn without visible assistant text."""
 
 
+class SessionReconnectFailed(RuntimeError):
+    """Raised when the CLI could not be reconnected to an existing session twice.
+
+    The session id is kept so the next turn retries it; it is never silently
+    replaced by a fresh session (obs-117, register C35).
+    """
+
+
 # ---------------------------------------------------------------------------
 # Error classification
 # ---------------------------------------------------------------------------
@@ -869,8 +877,25 @@ class ConversationRunner:
             except Exception as retry_exc:
                 if not _is_recoverable(retry_exc):
                     raise
+                kept = self._session_mgr.session_id
+                if kept is not None:
+                    # obs-117 (C35, NS-CF4): never a silent drop. The session is kept
+                    # and reachable; the adapter reports the error and the next
+                    # message retries the same session (as 2c8be25 did before the
+                    # 2026-05-31 bulk revert).
+                    logger.error(
+                        "[session_reconnect_failed] get_client failed twice; keeping session_id=%s: %s",
+                        kept,
+                        retry_exc,
+                    )
+                    await self._session_mgr.soft_reset()
+                    raise SessionReconnectFailed(
+                        f"could not reconnect to session {kept} after two tries "
+                        f"({type(retry_exc).__name__}). The session is kept, not replaced: "
+                        "send again to retry it, or /new to start a fresh one."
+                    ) from retry_exc
                 logger.warning(
-                    "Reconnect on get_client also failed, dropping session and starting fresh: %s",
+                    "Reconnect on get_client also failed before a session existed; starting fresh: %s",
                     retry_exc,
                 )
                 await self._session_mgr.async_reset()

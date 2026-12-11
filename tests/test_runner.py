@@ -25,6 +25,7 @@ from obs_agent.queueing import QueuedMessage
 from obs_agent.runner import (
     ConversationRunner,
     DoneEvent,
+    SessionReconnectFailed,
     SilentResponseError,
     TextEvent,
     TurnEndEvent,
@@ -995,9 +996,33 @@ class TestRunnerSilentCompletionRecovery:
 class TestRunnerGetClientRecovery:
     @patch("obs_agent.session.SessionManager.async_reset")
     @patch("obs_agent.session.SessionManager.get_client")
-    async def test_second_recoverable_get_client_failure_drops_session_and_starts_fresh(
+    async def test_second_get_client_failure_keeps_session_and_reports(
         self, mock_get_client, mock_async_reset, config
     ):
+        """obs-117 (C35): a second failed reconnect is an explicit error that keeps the session."""
+        failing = CLIJSONDecodeError("big json", ValueError("too big"))
+        mock_get_client.side_effect = [failing, failing]
+
+        hook_state = HookState()
+        from obs_agent.session import SessionManager
+
+        session_mgr = SessionManager(config=config, hook_state=hook_state)
+        session_mgr._session_id = "sess-kept"
+        with patch.object(session_mgr, "disconnect", new_callable=AsyncMock):
+            runner = ConversationRunner(session_mgr, hook_state, config)
+            with pytest.raises(SessionReconnectFailed, match="sess-kept.*kept, not replaced"):
+                await _collect_events(runner, "hello")
+
+        mock_async_reset.assert_not_awaited()
+        assert session_mgr.session_id == "sess-kept"
+        assert mock_get_client.call_count == 2
+
+    @patch("obs_agent.session.SessionManager.async_reset")
+    @patch("obs_agent.session.SessionManager.get_client")
+    async def test_second_get_client_failure_without_session_starts_fresh(
+        self, mock_get_client, mock_async_reset, config
+    ):
+        """With no session yet there is nothing to keep: a fresh start is not a drop."""
         failing = CLIJSONDecodeError("big json", ValueError("too big"))
 
         recovery_msg = MagicMock()
@@ -1011,6 +1036,7 @@ class TestRunnerGetClientRecovery:
         from obs_agent.session import SessionManager
 
         session_mgr = SessionManager(config=config, hook_state=hook_state)
+        assert session_mgr.session_id is None
         with patch.object(session_mgr, "disconnect", new_callable=AsyncMock) as mock_disconnect:
             runner = ConversationRunner(session_mgr, hook_state, config)
             events = await _collect_events(runner, "hello")
