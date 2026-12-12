@@ -65,7 +65,7 @@ MODEL_RESOLUTION: dict[str, str] = {
     # IDs from the native Codex catalog on his Pro account.
     "gpt": "gpt-6.1-terra",
     "gpt-pro": "gpt-6.2-sol",
-    "astra": "gpt-6.2-astra",
+    "astra": "gpt-6.3-astra",
     "sol": "gpt-6.2-sol",
     "gpt-sol": "gpt-6.2-sol",
     "terra": "gpt-6.1-terra",
@@ -128,7 +128,8 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     "local-sparks-glm-5.3-flash-exl3-abliterated": 1_048_576,
     "local-sparks-glm-5.3-flash-exl3-4bpw": 1_048_576,
     "local-gemma4-31b": 48_000,
-    # 6.2 Astra/Sol: native Codex catalog max_context_window 872K (2026-11-17).
+    # 6.3 Astra and 6.2 Astra/Sol: native Codex catalog max_context_window 872K.
+    "gpt-6.3-astra": 872_000,
     "gpt-6.2-astra": 872_000,
     "gpt-6.2-sol": 872_000,
     "gpt-6-astra": 900_000,
@@ -166,6 +167,7 @@ MODEL_EFFORT_LEVELS: dict[str, str] = {
     "claude-haiku-5-5": "max",
     "local-qwen3.8-27b": "medium",
     SPARK_QWEN_MODEL: "max",
+    "gpt-6.3-astra": "medium",
     "gpt-6.2-astra": "medium",
     "gpt-6.2-sol": "medium",
     "gpt-6-astra": "medium",

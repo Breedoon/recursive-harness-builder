@@ -112,7 +112,7 @@ Supported shorthands in current code include:
 
 - `claude` and `opus` → `claude-opus-5-5`
 - `sonnet` → `claude-sonnet-5-5` (1M context, 128K output); `fable` → `claude-fable-5-2` (1M context, 128K output; `claude-fable-5-1` stays addressable by its full name); `haiku` → `claude-haiku-5-5`
-- `gpt`/`terra`/`openai`/`chatgpt` → `gpt-6.1-terra` (ordinary-work default); `sol`/`gpt-sol`/`gpt-pro` → `gpt-6.2-sol`; `astra` → `gpt-6.2-astra` (both since 2026-11-17); `luna` → `gpt-6-luna`. Older model IDs, including `gpt-6.1-sol`, `gpt-6-astra` and `gpt-5.6-terra`, remain available by full name.
+- `gpt`/`terra`/`openai`/`chatgpt` → `gpt-6.1-terra` (ordinary-work default); `sol`/`gpt-sol`/`gpt-pro` → `gpt-6.2-sol`; `astra` → `gpt-6.3-astra` (2026-12-12); `luna` → `gpt-6-luna`. Older model IDs, including `gpt-6.1-sol`, `gpt-6-astra` and `gpt-5.6-terra`, remain available by full name.
 - `gpt-mini`
 - Local Qwen: `qwen`/`qwen-fn`/`qwen-flash-next`/`qwen3.8-flash-next` → the DGX Sparks Qwen3.8 Flash Next (`local-sparks-qwen3.8-flash-next-abliterated`); `qwen-27b`/`qwen3.8-27b`/`local-qwen` → the 3090 Qwen (`local-qwen3.8-27b`). Plain `qwen` is a single switch, `DEFAULT_QWEN_MODEL` in `config.py`.
 - Local GLM: `glm`/`glm-flash`/`glm-5.3-flash`/`glm-5.3-flash-uncensored` → the Sparks GLM (`local-sparks-glm-5.3-flash-uncensored`). The hosted `glm-5.3` (Z.AI through CLIProxyAPI) is a different model and keeps its own name.

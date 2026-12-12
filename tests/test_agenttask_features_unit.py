@@ -57,7 +57,7 @@ class TestModelResolution:
         assert resolve_model("openai") == resolve_model("gpt")
 
     @pytest.mark.parametrize(("alias", "model"), [
-        ("astra", "gpt-6.2-astra"),
+        ("astra", "gpt-6.3-astra"),
         ("sol", "gpt-6.2-sol"),
         ("gpt-sol", "gpt-6.2-sol"),
         ("terra", "gpt-6.1-terra"),
@@ -163,8 +163,8 @@ class TestModelContextBoundary:
         assert model_window_tokens(model) == 900_000
         assert normalize_model_for_claude_code(model) == f"{model}[500k]"
 
-    @pytest.mark.parametrize("alias,model", [("astra", "gpt-6.2-astra"), ("sol", "gpt-6.2-sol")])
-    def test_62_astra_sol_use_native_codex_context_budget(self, alias, model):
+    @pytest.mark.parametrize("alias,model", [("astra", "gpt-6.3-astra"), ("sol", "gpt-6.2-sol")])
+    def test_astra_sol_use_native_codex_context_budget(self, alias, model):
         resolved = resolve_model_context(alias)
         assert resolved.model == model
         assert model_window_tokens(alias) == 872_000
