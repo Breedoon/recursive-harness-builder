@@ -39,6 +39,11 @@ async def test_limit_ended_turn_is_resumed_after_reset(config):
     bot._resume_limit_ended_routes_once(now=due + 1)
     assert state.hook_state.message_queue.qsize() == 1
     assert state.hook_state.message_queue.get_nowait().text == _LIMIT_RESUME_PROMPT
+    # kept (in flight) until the resumed turn settles, and not resumed twice meanwhile
+    assert route in bot._route_limit_resume_at
+    bot._resume_limit_ended_routes_once(now=due + 2)
+    assert state.hook_state.message_queue.qsize() == 0
+    await _turn(bot, state, "carried on")
     assert route not in bot._route_limit_resume_at
     await bot.shutdown()
 
@@ -80,16 +85,61 @@ async def test_waiting_input_is_the_resume(config):
     await bot.shutdown()
 
 
-async def test_repeated_stale_reset_does_not_loop(config):
+async def test_repeated_stale_reset_backs_off_then_gives_up(config):
+    from obs_agent.telegram import _LIMIT_RESUME_MAX_ATTEMPTS, _LIMIT_RESUME_BACKOFF_SECONDS
     bot, route, state = _bot(config, 506)
+    await _turn(bot, state, _LIMIT)
+    t = bot._route_limit_resume_at[route] + 1
+    for attempt in range(1, _LIMIT_RESUME_MAX_ATTEMPTS + 1):
+        bot._resume_limit_ended_routes_once(now=t)
+        assert state.hook_state.message_queue.get_nowait().text == _LIMIT_RESUME_PROMPT
+        bot._route_credit_limit_until.pop(route, None)
+        # the resumed turn hits the same stated reset again
+        with patch("obs_agent.telegram.time.time", return_value=t + 30):
+            await _turn(bot, state, _LIMIT)
+        if attempt < _LIMIT_RESUME_MAX_ATTEMPTS:
+            due = bot._route_limit_resume_at[route]
+            assert due >= t + 30 + _LIMIT_RESUME_BACKOFF_SECONDS * 3 ** (attempt - 1) - 1
+            t = due + 1
+    assert route not in bot._route_limit_resume_at
+    await bot.shutdown()
+
+
+async def test_stop_then_restart_does_not_resume(config):
+    bot, route, state = _bot(config, 510)
+    await _turn(bot, state, _LIMIT)
+    due = bot._route_limit_resume_at[route]
+    bot._latch_task_stop(state)
+    assert route not in bot._route_limit_resume_at
+    await bot.shutdown()
+    bot2 = TelegramBot(config, fragment_gap=0.05, enable_background_poller=False)
+    assert route not in bot2._route_limit_resume_at
+    state2 = bot2._get_state(route)
+    bot2._resume_limit_ended_routes_once(now=due + 1)
+    assert state2.hook_state.message_queue.qsize() == 0
+    await bot2.shutdown()
+
+
+async def test_crash_after_resume_enqueued_resumes_again(config):
+    bot, route, state = _bot(config, 511)
     await _turn(bot, state, _LIMIT)
     due = bot._route_limit_resume_at[route]
     bot._resume_limit_ended_routes_once(now=due + 1)
-    state.hook_state.message_queue.get_nowait()
-    # the resumed turn hits the same stated reset again
-    with patch("obs_agent.telegram.time.time", return_value=due + 30):
-        await _turn(bot, state, _LIMIT)
-    assert route not in bot._route_limit_resume_at
+    assert state.hook_state.message_queue.qsize() == 1
+    # crash before the resumed turn ran: the queued prompt is lost, the deadline is not
+    bot2 = TelegramBot(config, fragment_gap=0.05, enable_background_poller=False)
+    assert route in bot2._route_limit_resume_at
+    state2 = bot2._get_state(route)
+    bot2._resume_limit_ended_routes_once(now=due + 2)
+    assert state2.hook_state.message_queue.qsize() == 1
+    await bot2.shutdown()
+    await bot.shutdown()
+
+
+async def test_resume_file_is_per_state_db(config):
+    bot, route, state = _bot(config, 512)
+    assert bot._limit_resume_path.name.endswith(".limit-resume.json")
+    assert bot._limit_resume_path.name != "limit-resume.json"
     await bot.shutdown()
 
 
@@ -127,3 +177,17 @@ async def test_pending_resume_survives_restart(config):
     bot2._resume_limit_ended_routes_once(now=due + 1)
     assert state2.hook_state.message_queue.qsize() == 1
     await bot2.shutdown()
+
+
+_CODEX_LIMIT = (
+    'API Error: 429 {"error":{"type":"usage_limit_reached","message":"The usage limit has been reached",'
+    '"plan_type":"pro","resets_in_seconds":3600}}'
+)
+
+
+async def test_codex_limit_shape_is_resumed(config):
+    # Shape of the Codex/ChatGPT usage-limit error as relayed by CLIProxyAPI (no live sample in logs).
+    bot, route, state = _bot(config, 513)
+    await _turn(bot, state, _CODEX_LIMIT)
+    assert route in bot._route_limit_resume_at
+    await bot.shutdown()
