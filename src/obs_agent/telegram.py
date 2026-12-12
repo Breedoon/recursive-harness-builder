@@ -12,6 +12,7 @@ and sends chronological per-turn updates. Key behavior:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import html
 import json
@@ -152,6 +153,8 @@ _SAFE_AGENT_IDENTITY_RE = re.compile(
 )
 
 # Prompt used when auto-delivering queued background results while user is idle.
+# obs-121: the fork task whose own run is executing this _run_and_send call (if any).
+_FORK_TURN_TASK_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar("_FORK_TURN_TASK_ID", default=None)
 _LIMIT_RESUME_PROMPT = (
     "(System: your previous turn ended on a usage-limit message. The limit has "
     "reset; continue where you left off.)"
@@ -1010,6 +1013,11 @@ class TelegramBot:
         # vault-gqcu: routes whose ordinary turn ended on a usage-limit message,
         # resumed once the limit resets unless other input reaches them first.
         self._route_limit_resume_at: dict[TelegramRoute, float] = {}
+        # reset time a pending resume waits for, and the last reset already resumed for
+        self._route_limit_resume_reset: dict[TelegramRoute, float] = {}
+        self._route_limit_resumed_reset: dict[TelegramRoute, float] = {}
+        self._limit_resume_path = Path(str(config.telegram_state_db_path)).with_name("limit-resume.json")
+        self._load_limit_resumes()
         self._schedule_limit_streak: dict[str, int] = {}
         self._primary_bot: Any | None = None
         self._media_group_receipt_ids: dict[tuple[int, int, int | None, str], list[int]] = {}
@@ -11707,6 +11715,10 @@ class TelegramBot:
         quiet_error: bool = False,
         direct_human: bool = False,
     ) -> _RunOutcome:
+        # obs-121: whose fork run this turn is; cleared so tasks spawned inside
+        # this turn (e.g. a detached inbox wake) are not mistaken for it.
+        fork_turn_task_id = _FORK_TURN_TASK_ID.get()
+        _FORK_TURN_TASK_ID.set(None)
         pending_messages = list(state.pending_messages)
         if extra_pending:
             pending_messages.extend(extra_pending)
@@ -12377,41 +12389,36 @@ class TelegramBot:
             state.inbox_wake_content = None
 
         assistant_text = "\n".join(part for part in captured_text_parts if part).strip()
-        self._note_route_credit_limit(
+        limit_now = time.time()
+        hold_until = self._note_route_credit_limit(
             route=state.route,
             failed=failed,
             error_text=error_text,
             assistant_text=assistant_text,
+            now=limit_now,
         )
         try:
             self._fire_owed_route_callbacks(
-                state, assistant_text=assistant_text, failed=failed, error_text=error_text
+                state,
+                assistant_text=assistant_text,
+                failed=failed,
+                error_text=error_text,
+                fork_turn_task_id=fork_turn_task_id,
             )
         except Exception:
             logger.exception("Failed to settle owed parent callbacks route=%s", state.route)
-        # vault-gqcu: a turn that ended on a usage limit is resumed after the
-        # reset; any later turn on the route (input arrived) cancels that.
-        hold_until = self._route_credit_limit_until.get(state.route)
-        limit_text = _credit_limit.turn_limit_text(
-            failed=failed, error_text=error_text, assistant_text=assistant_text
-        )
-        parsed_limit = (
-            _credit_limit.parse_credit_limit(limit_text, time.time()) if limit_text is not None else None
-        )
-        if (
-            triggered_schedule_id is None
-            and hold_until is not None
-            and parsed_limit is not None
-            and parsed_limit.reset_at is not None  # no stated reset: no blind retry loop
-        ):
-            self._route_limit_resume_at[state.route] = hold_until
-            logger.info(
-                "[credit_limit_resume] route=%s will be resumed at %s",
+        try:
+            self._settle_limit_resume(
                 state.route,
-                self._schedule_iso_timestamp(hold_until),
+                schedule_turn=triggered_schedule_id is not None,
+                hold_until=hold_until,
+                limit_text=_credit_limit.turn_limit_text(
+                    failed=failed, error_text=error_text, assistant_text=assistant_text
+                ),
+                now=limit_now,
             )
-        else:
-            self._route_limit_resume_at.pop(state.route, None)
+        except Exception:
+            logger.exception("Failed to settle limit resume route=%s", state.route)
         return _RunOutcome(
             assistant_text=assistant_text,
             failed=failed,
@@ -12658,6 +12665,7 @@ class TelegramBot:
         assistant_text: str,
         failed: bool,
         error_text: str | None,
+        fork_turn_task_id: str | None = None,
     ) -> None:
         """obs-121: call back each parent whose queued message this turn took."""
         owed = self._owed_route_callbacks.get(state.route)
@@ -12680,10 +12688,8 @@ class TelegramBot:
             parent_state = self._get_state(parent_route, create=False)
             if record is None or parent_state is None:
                 continue
-            running = self._fork_task_tasks.get(record.task_id)
             if (
-                running is not None
-                and not running.done()
+                fork_turn_task_id == record.task_id
                 and record.child_route == state.route
                 and record.emit_parent_callback
                 and record.notify_parent_on_completion
@@ -12718,6 +12724,84 @@ class TelegramBot:
             except Exception:
                 logger.exception("Failed owed parent callback task_id=%s parent=%s", task_id, parent_route)
 
+    def _load_limit_resumes(self) -> None:
+        """vault-gqcu: pending resumes survive a restart (they are idle routes, not in the marker)."""
+        try:
+            raw = json.loads(self._limit_resume_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except Exception:
+            logger.warning("[credit_limit_resume] unreadable %s; ignored", self._limit_resume_path, exc_info=True)
+            return
+        for item in raw if isinstance(raw, list) else []:
+            try:
+                route = TelegramRoute(chat_id=int(item["chat_id"]), thread_id=item.get("thread_id"))
+                self._route_limit_resume_at[route] = float(item["due_at"])
+                self._route_limit_resume_reset[route] = float(item["reset_at"])
+            except Exception:
+                continue
+
+    def _save_limit_resumes(self) -> None:
+        items = [
+            {
+                "chat_id": route.chat_id,
+                "thread_id": route.thread_id,
+                "due_at": due,
+                "reset_at": self._route_limit_resume_reset.get(route, due),
+            }
+            for route, due in self._route_limit_resume_at.items()
+        ]
+        try:
+            tmp = self._limit_resume_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(items), encoding="utf-8")
+            tmp.replace(self._limit_resume_path)
+        except Exception:
+            logger.warning("[credit_limit_resume] could not save %s", self._limit_resume_path, exc_info=True)
+
+    def _drop_limit_resume(self, route: TelegramRoute) -> None:
+        if self._route_limit_resume_at.pop(route, None) is not None:
+            self._route_limit_resume_reset.pop(route, None)
+            self._save_limit_resumes()
+
+    def _settle_limit_resume(
+        self,
+        route: TelegramRoute,
+        *,
+        schedule_turn: bool,
+        hold_until: float | None,
+        limit_text: str | None,
+        now: float,
+    ) -> None:
+        """vault-gqcu: record, keep or cancel the post-reset resume after one finished turn."""
+        if schedule_turn:
+            # Schedules keep their own re-arm (vault-ns5) and are not the
+            # ordinary work a pending resume continues: leave it as it is.
+            return
+        parsed = _credit_limit.parse_credit_limit(limit_text, now) if limit_text is not None else None
+        if parsed is None or parsed.reset_at is None or hold_until is None:
+            # An ordinary turn ran without a (dated) limit: the work moved on.
+            self._drop_limit_resume(route)
+            if parsed is None:
+                self._route_limit_resumed_reset.pop(route, None)
+            return
+        already = self._route_limit_resumed_reset.get(route)
+        if already is not None and abs(parsed.reset_at - already) < 300:
+            # The provider repeats a reset we already resumed for: do not loop.
+            logger.warning(
+                "[credit_limit_resume] route=%s hit the same reset again after resuming; not resuming again",
+                route,
+            )
+            self._drop_limit_resume(route)
+            return
+        self._route_limit_resume_at[route] = hold_until
+        self._route_limit_resume_reset[route] = parsed.reset_at
+        self._save_limit_resumes()
+        logger.info(
+            "[credit_limit_resume] route=%s will be resumed at %s",
+            route,
+            self._schedule_iso_timestamp(hold_until),
+        )
+
     def _resume_limit_ended_routes_once(self, now: float | None = None) -> None:
         """vault-gqcu: after a usage-limit reset, resume a route whose turn ended on the limit."""
         if not self._route_limit_resume_at:
@@ -12728,21 +12812,23 @@ class TelegramBot:
                 continue
             state = self._get_state(route, create=False)
             if state is None:
-                self._route_limit_resume_at.pop(route, None)
-                continue
+                continue  # not restored yet (or gone); keep it
             if state.hook_state.stop_latched_at is not None or state.hook_state.stop_requested_at is not None:
                 # A stopped agent waits for new input (obs-2).
-                self._route_limit_resume_at.pop(route, None)
+                self._drop_limit_resume(route)
                 continue
             if state.busy or self._get_route_lock(route).locked():
                 continue
             hold = self._route_credit_limit_until.get(route)
             if hold is not None and ts < hold:
                 self._route_limit_resume_at[route] = hold
+                self._save_limit_resumes()
                 continue
-            self._route_limit_resume_at.pop(route, None)
-            if state.hook_state.message_queue.qsize() or state.pending_messages:
-                # Input is already waiting; its delivery is the resume.
+            reset_at = self._route_limit_resume_reset.get(route, due_at)
+            self._drop_limit_resume(route)
+            self._route_limit_resumed_reset[route] = reset_at
+            if self._has_wake_worthy_queue(state):
+                # Input that will start a turn is already waiting; its delivery is the resume.
                 continue
             state.hook_state.enqueue(QueuedMessage(text=_LIMIT_RESUME_PROMPT))
             logger.info("[credit_limit_resume] resuming route=%s after the usage-limit reset", route)
@@ -15595,22 +15681,27 @@ class TelegramBot:
                         f"(System: complete this task in at most {record.max_turns} turns.)\n\n"
                         f"{child_prompt}"
                     )
-                outcome_coro = self._run_and_send(
-                    state=child_state,
-                    user_text=child_prompt,
-                    bot=bot,
-                    trigger_message=QueuedMessage(
-                        text=child_prompt,
-                        telegram_message_id=record.launch_child_message_id,
-                    ),
-                )
-                if record.timeout_ms is not None:
-                    outcome = await asyncio.wait_for(
-                        outcome_coro,
-                        timeout=record.timeout_ms / 1000.0,
+                # obs-121: mark this run's own turn (a wait_for task copies the context).
+                fork_turn_token = _FORK_TURN_TASK_ID.set(record.task_id)
+                try:
+                    outcome_coro = self._run_and_send(
+                        state=child_state,
+                        user_text=child_prompt,
+                        bot=bot,
+                        trigger_message=QueuedMessage(
+                            text=child_prompt,
+                            telegram_message_id=record.launch_child_message_id,
+                        ),
                     )
-                else:
-                    outcome = await outcome_coro
+                    if record.timeout_ms is not None:
+                        outcome = await asyncio.wait_for(
+                            outcome_coro,
+                            timeout=record.timeout_ms / 1000.0,
+                        )
+                    else:
+                        outcome = await outcome_coro
+                finally:
+                    _FORK_TURN_TASK_ID.reset(fork_turn_token)
             record.result_text = outcome.assistant_text or None
             if record.terminal_request:
                 record.status = record.terminal_request

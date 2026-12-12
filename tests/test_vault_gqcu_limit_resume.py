@@ -78,3 +78,52 @@ async def test_waiting_input_is_the_resume(config):
     bot._resume_limit_ended_routes_once(now=due + 1)
     assert state.hook_state.message_queue.qsize() == 1
     await bot.shutdown()
+
+
+async def test_repeated_stale_reset_does_not_loop(config):
+    bot, route, state = _bot(config, 506)
+    await _turn(bot, state, _LIMIT)
+    due = bot._route_limit_resume_at[route]
+    bot._resume_limit_ended_routes_once(now=due + 1)
+    state.hook_state.message_queue.get_nowait()
+    # the resumed turn hits the same stated reset again
+    with patch("obs_agent.telegram.time.time", return_value=due + 30):
+        await _turn(bot, state, _LIMIT)
+    assert route not in bot._route_limit_resume_at
+    await bot.shutdown()
+
+
+async def test_schedule_turn_does_not_cancel_a_pending_resume(config):
+    bot, route, state = _bot(config, 507)
+    await _turn(bot, state, _LIMIT)
+    await _turn(bot, state, "schedule ran fine", triggered_schedule_id="sched-x")
+    assert route in bot._route_limit_resume_at
+    await _turn(bot, state, _LIMIT, triggered_schedule_id="sched-y")
+    assert route in bot._route_limit_resume_at
+    await bot.shutdown()
+
+
+async def test_held_notice_does_not_swallow_the_resume(config):
+    bot, route, state = _bot(config, 508)
+    await _turn(bot, state, _LIMIT)
+    due = bot._route_limit_resume_at[route]
+    from obs_agent.queueing import QueuedMessage
+    held = QueuedMessage(text="held at a stop")
+    state.hook_state.enqueue(held)
+    state.held_notices.append(held)
+    bot._resume_limit_ended_routes_once(now=due + 1)
+    assert state.hook_state.message_queue.qsize() == 2
+    await bot.shutdown()
+
+
+async def test_pending_resume_survives_restart(config):
+    bot, route, state = _bot(config, 509)
+    await _turn(bot, state, _LIMIT)
+    due = bot._route_limit_resume_at[route]
+    await bot.shutdown()
+    bot2 = TelegramBot(config, fragment_gap=0.05, enable_background_poller=False)
+    assert bot2._route_limit_resume_at.get(route) == due
+    state2 = bot2._get_state(route)
+    bot2._resume_limit_ended_routes_once(now=due + 1)
+    assert state2.hook_state.message_queue.qsize() == 1
+    await bot2.shutdown()

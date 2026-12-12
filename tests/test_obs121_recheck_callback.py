@@ -131,8 +131,24 @@ class TestParentRecheckWhileChatBusy:
         record.emit_parent_callback = True  # launched by this parent; its finish calls back
         await _send(bot, sender="parent", sender_route=parent_state.route)
         child_state.hook_state.message_queue.get_nowait()  # this run takes it
-        bot._fire_owed_route_callbacks(child_state, assistant_text="x", failed=False, error_text=None)
+        bot._fire_owed_route_callbacks(
+            child_state, assistant_text="x", failed=False, error_text=None, fork_turn_task_id=record.task_id
+        )
         assert parent_state.hook_state.message_queue.qsize() == 0
+        blocker.cancel()
+        await bot.shutdown()
+
+    async def test_ordinary_turn_while_fork_still_finishing_calls_back(self, config):
+        """Review (Terra) blocking: the fork task still running (sending completion) is not this turn."""
+        bot, parent_state, child_state, record = _setup(config, base_thread=129)
+        import asyncio as _a
+        blocker = _a.get_running_loop().create_future()
+        bot._fork_task_tasks[record.task_id] = _a.ensure_future(blocker)
+        record.emit_parent_callback = True
+        await _send(bot, sender="parent", sender_route=parent_state.route)
+        child_state.hook_state.message_queue.get_nowait()  # a queued ordinary turn takes it
+        bot._fire_owed_route_callbacks(child_state, assistant_text="answer", failed=False, error_text=None)
+        assert parent_state.hook_state.message_queue.qsize() == 1
         blocker.cancel()
         await bot.shutdown()
 
