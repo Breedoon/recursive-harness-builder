@@ -191,3 +191,55 @@ async def test_codex_limit_shape_is_resumed(config):
     await _turn(bot, state, _CODEX_LIMIT)
     assert route in bot._route_limit_resume_at
     await bot.shutdown()
+
+
+async def test_stop_withdraws_a_queued_resume_prompt(config):
+    from obs_agent.queueing import QueuedMessage
+    bot, route, state = _bot(config, 514)
+    await _turn(bot, state, _LIMIT)
+    due = bot._route_limit_resume_at[route]
+    bot._resume_limit_ended_routes_once(now=due + 1)
+    state.hook_state.enqueue(QueuedMessage(text="teammate message"))
+    bot._mark_stop_requested(state)  # plain /stop of the idle route
+    texts = [m.text for m in list(state.hook_state.message_queue._queue)] + [m.text for m in state.pending_messages]
+    assert texts == ["teammate message"]
+    assert route not in bot._route_limit_resume_at
+    await bot.shutdown()
+
+
+async def test_refused_resume_turn_is_retried_not_stranded(config):
+    from obs_agent.telegram import _LIMIT_RESUME_STALE_SECONDS
+    bot, route, state = _bot(config, 515)
+    await _turn(bot, state, _LIMIT)
+    due = bot._route_limit_resume_at[route]
+    bot._resume_limit_ended_routes_once(now=due + 1)
+    # the prompt was taken but its turn was refused at preflight: nothing settled
+    state.hook_state.message_queue.get_nowait()
+    bot._resume_limit_ended_routes_once(now=due + 2)
+    assert state.hook_state.message_queue.qsize() == 0, "re-resumed before the reservation went stale"
+    bot._resume_limit_ended_routes_once(now=due + 1 + _LIMIT_RESUME_STALE_SECONDS + 1)
+    assert state.hook_state.message_queue.get_nowait().text == _LIMIT_RESUME_PROMPT
+    assert bot._route_limit_resume_attempts[route] == 2
+    await bot.shutdown()
+
+
+async def test_giving_up_tells_the_topic(config):
+    from obs_agent.telegram import _LIMIT_RESUME_MAX_ATTEMPTS
+    bot, route, state = _bot(config, 516)
+    await _turn(bot, state, _LIMIT)
+    bot._route_limit_resume_attempts[route] = _LIMIT_RESUME_MAX_ATTEMPTS
+    sent = []
+
+    async def fake_send(**kw):
+        sent.append(kw["text"])
+
+    with patch.object(bot, "_bot_for_state", return_value=MagicMock()), patch.object(
+        bot, "_send_plain_with_retry", side_effect=fake_send
+    ):
+        with patch("obs_agent.telegram.time.time", return_value=bot._route_limit_resume_at[route] + 30):
+            await _turn(bot, state, _LIMIT)
+        import asyncio
+        await asyncio.sleep(0)
+    assert route not in bot._route_limit_resume_at
+    assert any("send it a message to continue" in text for text in sent)
+    await bot.shutdown()

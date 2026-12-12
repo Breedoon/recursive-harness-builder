@@ -157,6 +157,11 @@ _SAFE_AGENT_IDENTITY_RE = re.compile(
 _FORK_TURN_TASK_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar("_FORK_TURN_TASK_ID", default=None)
 _LIMIT_RESUME_MAX_ATTEMPTS = 3
 _LIMIT_RESUME_BACKOFF_SECONDS = 600.0
+_LIMIT_RESUME_STALE_SECONDS = 600.0
+_LIMIT_RESUME_GAVE_UP_TEXT = (
+    "This agent's turn ended on a usage limit, and {attempts} automatic resumes after the stated reset "
+    "hit the same limit again. It is idle with its work unfinished: send it a message to continue."
+)
 _LIMIT_RESUME_PROMPT = (
     "(System: your previous turn ended on a usage-limit message. The limit has "
     "reset; continue where you left off.)"
@@ -1020,7 +1025,7 @@ class TelegramBot:
         self._route_limit_resume_attempts: dict[TelegramRoute, int] = {}
         # resumes handed to the route's queue whose turn has not ended yet; they stay
         # on disk until that turn settles, so a crash in between resumes them again
-        self._route_limit_resume_inflight: set[TelegramRoute] = set()
+        self._route_limit_resume_inflight: dict[TelegramRoute, float] = {}
         _db_path = Path(str(config.telegram_state_db_path))
         self._limit_resume_path = _db_path.with_name(f"{_db_path.stem}.limit-resume.json")
         self._load_limit_resumes()
@@ -7419,6 +7424,7 @@ class TelegramBot:
         self._superseded_resume_entries.pop(state.route, None)
         # vault-gqcu: a stopped agent waits for new input, not for the usage-limit reset.
         self._drop_limit_resume(state.route)
+        self._remove_limit_resume_prompts(state)
         cancelled = self._pending_resume_entries.pop(state.route, None)
         if cancelled is not None:
             # obs-113: a stop also cancels a restart resume still waiting its turn.
@@ -12768,8 +12774,47 @@ class TelegramBot:
         except Exception:
             logger.warning("[credit_limit_resume] could not save %s", self._limit_resume_path, exc_info=True)
 
+    @staticmethod
+    def _is_limit_resume_prompt(item) -> bool:
+        return getattr(item, "text", None) == _LIMIT_RESUME_PROMPT
+
+    def _remove_limit_resume_prompts(self, state: TelegramSessionState) -> None:
+        """vault-gqcu: a stop also withdraws a resume prompt queued but not yet delivered."""
+        queued = _drain_queue(state.hook_state.message_queue)
+        for item in queued:
+            if not self._is_limit_resume_prompt(item):
+                state.hook_state.enqueue(item)
+        state.pending_messages = [m for m in state.pending_messages if not self._is_limit_resume_prompt(m)]
+
+    def _limit_resume_prompt_waiting(self, state: TelegramSessionState) -> bool:
+        if any(self._is_limit_resume_prompt(m) for m in state.pending_messages):
+            return True
+        return any(self._is_limit_resume_prompt(m) for m in list(state.hook_state.message_queue._queue))
+
+    def _give_up_limit_resume(self, route: TelegramRoute, state: TelegramSessionState | None, attempts: int) -> None:
+        """vault-gqcu: after the bounded retries, tell the topic so a person or parent can continue it."""
+        logger.warning(
+            "[credit_limit_resume] route=%s still limited after %d resumes for the same reset; giving up",
+            route,
+            attempts,
+        )
+        self._drop_limit_resume(route)
+        bot = self._bot_for_state(state) if state is not None else None
+        if bot is None:
+            return
+        task = asyncio.create_task(
+            self._send_plain_with_retry(
+                route=route,
+                bot=bot,
+                text=_LIMIT_RESUME_GAVE_UP_TEXT.format(attempts=attempts),
+                disable_notification=False,
+            )
+        )
+        self._detached_wake_tasks.add(task)
+        task.add_done_callback(self._on_detached_wake_done)
+
     def _drop_limit_resume(self, route: TelegramRoute) -> None:
-        self._route_limit_resume_inflight.discard(route)
+        self._route_limit_resume_inflight.pop(route, None)
         self._route_limit_resume_attempts.pop(route, None)
         if self._route_limit_resume_at.pop(route, None) is not None:
             self._route_limit_resume_reset.pop(route, None)
@@ -12794,19 +12839,14 @@ class TelegramBot:
             # An ordinary turn ran without a (dated) limit: the work moved on.
             self._drop_limit_resume(route)
             return
-        self._route_limit_resume_inflight.discard(route)
+        self._route_limit_resume_inflight.pop(route, None)
         attempts = self._route_limit_resume_attempts.get(route, 0)
         previous = self._route_limit_resume_reset.get(route)
         due = hold_until
         if attempts and previous is not None and abs(parsed.reset_at - previous) < 300:
             # The provider repeats a reset we already resumed for: back off, bounded.
             if attempts >= _LIMIT_RESUME_MAX_ATTEMPTS:
-                logger.warning(
-                    "[credit_limit_resume] route=%s still limited after %d resumes for the same reset; giving up",
-                    route,
-                    attempts,
-                )
-                self._drop_limit_resume(route)
+                self._give_up_limit_resume(route, self._get_state(route, create=False), attempts)
                 return
             due = max(hold_until, now + _LIMIT_RESUME_BACKOFF_SECONDS * (3 ** (attempts - 1)))
         else:
@@ -12828,7 +12868,7 @@ class TelegramBot:
             return
         ts = now if now is not None else time.time()
         for route, due_at in list(self._route_limit_resume_at.items()):
-            if route in self._route_limit_resume_inflight or ts < due_at:
+            if ts < due_at:
                 continue
             state = self._get_state(route, create=False)
             if state is None:
@@ -12839,13 +12879,28 @@ class TelegramBot:
                 continue
             if state.busy or self._get_route_lock(route).locked():
                 continue
+            reserved_at = self._route_limit_resume_inflight.get(route)
+            if reserved_at is not None:
+                if (
+                    ts - reserved_at < _LIMIT_RESUME_STALE_SECONDS
+                    or self._limit_resume_prompt_waiting(state)
+                    or self._has_wake_worthy_queue(state)
+                ):
+                    continue
+                # The resumed turn never settled (refused preflight, failure):
+                # release the reservation and try again, within the same bound.
+                self._route_limit_resume_inflight.pop(route, None)
+                attempts = self._route_limit_resume_attempts.get(route, 0)
+                if attempts >= _LIMIT_RESUME_MAX_ATTEMPTS:
+                    self._give_up_limit_resume(route, state, attempts)
+                    continue
             hold = self._route_credit_limit_until.get(route)
             if hold is not None and ts < hold:
                 self._route_limit_resume_at[route] = hold
                 self._save_limit_resumes()
                 continue
             # Kept on disk until the next ordinary turn on this route settles it.
-            self._route_limit_resume_inflight.add(route)
+            self._route_limit_resume_inflight[route] = ts
             if self._has_wake_worthy_queue(state):
                 # Input that will start a turn is already waiting; its delivery is the resume.
                 continue
