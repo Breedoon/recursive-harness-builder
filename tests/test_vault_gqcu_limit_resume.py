@@ -310,3 +310,50 @@ async def test_undelivered_give_up_notice_survives_restart_and_is_resent(config)
     bot3 = TelegramBot(config, fragment_gap=0.05, enable_background_poller=False)
     assert route not in bot3._route_limit_gave_up
     await bot3.shutdown()
+
+
+async def test_give_up_replaces_the_resume_in_one_write(config):
+    import json
+    bot, route, state = _bot(config, 519)
+    await _turn(bot, state, _LIMIT)
+    writes = []
+    real_save = bot._save_limit_resumes
+
+    def spy():
+        real_save()
+        writes.append(json.loads(bot._limit_resume_path.read_text(encoding="utf-8")))
+
+    with patch.object(bot, "_save_limit_resumes", side_effect=spy), patch.object(
+        bot, "_bot_for_state", return_value=None
+    ):
+        bot._give_up_limit_resume(route, state, 3, reason="same_limit")
+    # exactly one write, and it already holds the notice instead of the resume:
+    # no moment on disk where both are gone
+    assert len(writes) == 1
+    assert [bool(item.get("gave_up")) for item in writes[0] if item["thread_id"] == 519] == [True]
+    await bot.shutdown()
+
+
+async def test_give_up_save_failure_keeps_the_notice_in_memory(config):
+    import asyncio
+    bot, route, state = _bot(config, 520)
+    await _turn(bot, state, _LIMIT)
+    sent = []
+
+    async def fake_send(**kw):
+        sent.append(kw["text"])
+        return MagicMock()
+
+    with patch("pathlib.Path.replace", side_effect=OSError("disk full")), patch.object(
+        bot, "_bot_for_state", return_value=None
+    ):
+        bot._give_up_limit_resume(route, state, 3, reason="same_limit")
+    assert route in bot._route_limit_gave_up
+    with patch.object(bot, "_bot_for_state", return_value=MagicMock()), patch.object(
+        bot, "_send_plain_with_retry", side_effect=fake_send
+    ):
+        bot._resume_limit_ended_routes_once(now=1.0)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    assert sent
+    await bot.shutdown()

@@ -12820,10 +12820,14 @@ class TelegramBot:
             attempts,
             reason,
         )
-        self._drop_limit_resume(route)
         text = (
             _LIMIT_RESUME_GAVE_UP_SAME_LIMIT if reason == "same_limit" else _LIMIT_RESUME_GAVE_UP_NO_TURN
         ).format(attempts=attempts)
+        # Replace the resume with the notice in memory, then write both in one file replacement.
+        self._route_limit_resume_inflight.pop(route, None)
+        self._route_limit_resume_attempts.pop(route, None)
+        self._route_limit_resume_at.pop(route, None)
+        self._route_limit_resume_reset.pop(route, None)
         self._route_limit_gave_up[route] = text
         self._save_limit_resumes()
         self._send_limit_gave_up_notices()
