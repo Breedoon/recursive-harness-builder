@@ -158,9 +158,14 @@ _FORK_TURN_TASK_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 _LIMIT_RESUME_MAX_ATTEMPTS = 3
 _LIMIT_RESUME_BACKOFF_SECONDS = 600.0
 _LIMIT_RESUME_STALE_SECONDS = 600.0
-_LIMIT_RESUME_GAVE_UP_TEXT = (
+_LIMIT_RESUME_GAVE_UP_SAME_LIMIT = (
     "This agent's turn ended on a usage limit, and {attempts} automatic resumes after the stated reset "
     "hit the same limit again. It is idle with its work unfinished: send it a message to continue."
+)
+_LIMIT_RESUME_GAVE_UP_NO_TURN = (
+    "This agent's turn ended on a usage limit. After the reset it was resumed {attempts} times, but "
+    "the resumed turn never ran to its end (refused or failed before finishing). It is idle with its "
+    "work unfinished: send it a message to continue."
 )
 _LIMIT_RESUME_PROMPT = (
     "(System: your previous turn ended on a usage-limit message. The limit has "
@@ -1026,6 +1031,9 @@ class TelegramBot:
         # resumes handed to the route's queue whose turn has not ended yet; they stay
         # on disk until that turn settles, so a crash in between resumes them again
         self._route_limit_resume_inflight: dict[TelegramRoute, float] = {}
+        # routes given up on whose topic notice is not delivered yet (kept on disk until it is)
+        self._route_limit_gave_up: dict[TelegramRoute, str] = {}
+        self._route_limit_gave_up_sending: set[TelegramRoute] = set()
         _db_path = Path(str(config.telegram_state_db_path))
         self._limit_resume_path = _db_path.with_name(f"{_db_path.stem}.limit-resume.json")
         self._load_limit_resumes()
@@ -12750,6 +12758,9 @@ class TelegramBot:
         for item in raw if isinstance(raw, list) else []:
             try:
                 route = TelegramRoute(chat_id=int(item["chat_id"]), thread_id=item.get("thread_id"))
+                if item.get("gave_up"):
+                    self._route_limit_gave_up[route] = str(item["gave_up"])
+                    continue
                 self._route_limit_resume_at[route] = float(item["due_at"])
                 self._route_limit_resume_reset[route] = float(item["reset_at"])
                 self._route_limit_resume_attempts[route] = int(item.get("attempts", 0))
@@ -12767,6 +12778,10 @@ class TelegramBot:
             }
             for route, due in self._route_limit_resume_at.items()
         ]
+        items.extend(
+            {"chat_id": route.chat_id, "thread_id": route.thread_id, "gave_up": text}
+            for route, text in self._route_limit_gave_up.items()
+        )
         try:
             tmp = self._limit_resume_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(items), encoding="utf-8")
@@ -12791,27 +12806,56 @@ class TelegramBot:
             return True
         return any(self._is_limit_resume_prompt(m) for m in list(state.hook_state.message_queue._queue))
 
-    def _give_up_limit_resume(self, route: TelegramRoute, state: TelegramSessionState | None, attempts: int) -> None:
-        """vault-gqcu: after the bounded retries, tell the topic so a person or parent can continue it."""
+    def _give_up_limit_resume(
+        self, route: TelegramRoute, state: TelegramSessionState | None, attempts: int, *, reason: str
+    ) -> None:
+        """vault-gqcu: after the bounded retries, tell the topic so a person or parent can continue it.
+
+        The notice is kept on disk until Telegram has taken it, so a failed send
+        or a restart in between does not strand the work silently.
+        """
         logger.warning(
-            "[credit_limit_resume] route=%s still limited after %d resumes for the same reset; giving up",
+            "[credit_limit_resume] route=%s gave up after %d resumes reason=%s",
             route,
             attempts,
+            reason,
         )
         self._drop_limit_resume(route)
-        bot = self._bot_for_state(state) if state is not None else None
-        if bot is None:
-            return
-        task = asyncio.create_task(
-            self._send_plain_with_retry(
-                route=route,
-                bot=bot,
-                text=_LIMIT_RESUME_GAVE_UP_TEXT.format(attempts=attempts),
-                disable_notification=False,
+        text = (
+            _LIMIT_RESUME_GAVE_UP_SAME_LIMIT if reason == "same_limit" else _LIMIT_RESUME_GAVE_UP_NO_TURN
+        ).format(attempts=attempts)
+        self._route_limit_gave_up[route] = text
+        self._save_limit_resumes()
+        self._send_limit_gave_up_notices()
+
+    def _send_limit_gave_up_notices(self) -> None:
+        for route, text in list(self._route_limit_gave_up.items()):
+            if route in self._route_limit_gave_up_sending:
+                continue
+            state = self._get_state(route, create=False)
+            bot = self._bot_for_state(state) if state is not None else None
+            if bot is None:
+                continue  # kept; tried again on a later poll
+            self._route_limit_gave_up_sending.add(route)
+            task = asyncio.create_task(self._deliver_limit_gave_up_notice(route, bot, text))
+            self._detached_wake_tasks.add(task)
+            task.add_done_callback(self._on_detached_wake_done)
+
+    async def _deliver_limit_gave_up_notice(self, route: TelegramRoute, bot, text: str) -> None:
+        try:
+            sent = await self._send_plain_with_retry(
+                route=route, bot=bot, text=text, disable_notification=False
             )
-        )
-        self._detached_wake_tasks.add(task)
-        task.add_done_callback(self._on_detached_wake_done)
+            if sent is None:
+                raise RuntimeError("notice not delivered")
+        except Exception:
+            logger.warning("[credit_limit_resume] give-up notice not delivered route=%s; kept", route, exc_info=True)
+            return
+        finally:
+            self._route_limit_gave_up_sending.discard(route)
+        if self._route_limit_gave_up.get(route) == text:
+            del self._route_limit_gave_up[route]
+            self._save_limit_resumes()
 
     def _drop_limit_resume(self, route: TelegramRoute) -> None:
         self._route_limit_resume_inflight.pop(route, None)
@@ -12846,7 +12890,9 @@ class TelegramBot:
         if attempts and previous is not None and abs(parsed.reset_at - previous) < 300:
             # The provider repeats a reset we already resumed for: back off, bounded.
             if attempts >= _LIMIT_RESUME_MAX_ATTEMPTS:
-                self._give_up_limit_resume(route, self._get_state(route, create=False), attempts)
+                self._give_up_limit_resume(
+                    route, self._get_state(route, create=False), attempts, reason="same_limit"
+                )
                 return
             due = max(hold_until, now + _LIMIT_RESUME_BACKOFF_SECONDS * (3 ** (attempts - 1)))
         else:
@@ -12864,6 +12910,8 @@ class TelegramBot:
 
     def _resume_limit_ended_routes_once(self, now: float | None = None) -> None:
         """vault-gqcu: after a usage-limit reset, resume a route whose turn ended on the limit."""
+        if self._route_limit_gave_up:
+            self._send_limit_gave_up_notices()
         if not self._route_limit_resume_at:
             return
         ts = now if now is not None else time.time()
@@ -12892,7 +12940,7 @@ class TelegramBot:
                 self._route_limit_resume_inflight.pop(route, None)
                 attempts = self._route_limit_resume_attempts.get(route, 0)
                 if attempts >= _LIMIT_RESUME_MAX_ATTEMPTS:
-                    self._give_up_limit_resume(route, state, attempts)
+                    self._give_up_limit_resume(route, state, attempts, reason="no_turn")
                     continue
             hold = self._route_credit_limit_until.get(route)
             if hold is not None and ts < hold:

@@ -232,6 +232,7 @@ async def test_giving_up_tells_the_topic(config):
 
     async def fake_send(**kw):
         sent.append(kw["text"])
+        return MagicMock()
 
     with patch.object(bot, "_bot_for_state", return_value=MagicMock()), patch.object(
         bot, "_send_plain_with_retry", side_effect=fake_send
@@ -241,5 +242,71 @@ async def test_giving_up_tells_the_topic(config):
         import asyncio
         await asyncio.sleep(0)
     assert route not in bot._route_limit_resume_at
-    assert any("send it a message to continue" in text for text in sent)
+    assert any("hit the same limit again" in text for text in sent)
+    assert route not in bot._route_limit_gave_up, "delivered notice is cleared"
     await bot.shutdown()
+
+
+async def test_give_up_after_unsettled_turns_names_that_reason(config):
+    import asyncio
+    from obs_agent.telegram import _LIMIT_RESUME_MAX_ATTEMPTS, _LIMIT_RESUME_STALE_SECONDS
+    bot, route, state = _bot(config, 517)
+    await _turn(bot, state, _LIMIT)
+    due = bot._route_limit_resume_at[route]
+    bot._route_limit_resume_attempts[route] = _LIMIT_RESUME_MAX_ATTEMPTS
+    bot._route_limit_resume_inflight[route] = due
+    sent = []
+
+    async def fake_send(**kw):
+        sent.append(kw["text"])
+        return MagicMock()
+
+    with patch.object(bot, "_bot_for_state", return_value=MagicMock()), patch.object(
+        bot, "_send_plain_with_retry", side_effect=fake_send
+    ):
+        bot._resume_limit_ended_routes_once(now=due + _LIMIT_RESUME_STALE_SECONDS + 1)
+        await asyncio.sleep(0)
+    assert route not in bot._route_limit_resume_at
+    assert any("never ran to its end" in text for text in sent)
+    assert not any("hit the same limit again" in text for text in sent)
+    await bot.shutdown()
+
+
+async def test_undelivered_give_up_notice_survives_restart_and_is_resent(config):
+    import asyncio
+    bot, route, state = _bot(config, 518)
+    with patch.object(bot, "_bot_for_state", return_value=None):
+        bot._give_up_limit_resume(route, state, 3, reason="same_limit")
+    assert route in bot._route_limit_gave_up
+    # send attempt that fails is kept too
+    async def failing_send(**kw):
+        raise RuntimeError("telegram down")
+
+    with patch.object(bot, "_bot_for_state", return_value=MagicMock()), patch.object(
+        bot, "_send_plain_with_retry", side_effect=failing_send
+    ):
+        bot._resume_limit_ended_routes_once(now=1.0)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    assert route in bot._route_limit_gave_up
+    await bot.shutdown()
+    bot2 = TelegramBot(config, fragment_gap=0.05, enable_background_poller=False)
+    assert route in bot2._route_limit_gave_up
+    bot2._get_state(route)
+    sent = []
+
+    async def fake_send(**kw):
+        sent.append(kw["text"])
+        return MagicMock()
+
+    with patch.object(bot2, "_bot_for_state", return_value=MagicMock()), patch.object(
+        bot2, "_send_plain_with_retry", side_effect=fake_send
+    ):
+        bot2._resume_limit_ended_routes_once(now=1.0)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    assert sent and route not in bot2._route_limit_gave_up
+    await bot2.shutdown()
+    bot3 = TelegramBot(config, fragment_gap=0.05, enable_background_poller=False)
+    assert route not in bot3._route_limit_gave_up
+    await bot3.shutdown()
