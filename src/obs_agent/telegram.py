@@ -152,6 +152,10 @@ _SAFE_AGENT_IDENTITY_RE = re.compile(
 )
 
 # Prompt used when auto-delivering queued background results while user is idle.
+_LIMIT_RESUME_PROMPT = (
+    "(System: your previous turn ended on a usage-limit message. The limit has "
+    "reset; continue where you left off.)"
+)
 _AUTO_DELIVERY_PROMPT = (
     "(System: queued updates arrived while idle. Process and summarize them.)"
 )
@@ -1003,6 +1007,9 @@ class TelegramBot:
         # vault-ns5: a route whose last turn hit a provider credit limit holds its
         # schedules until this epoch time, so outage fires neither run nor count.
         self._route_credit_limit_until: dict[TelegramRoute, float] = {}
+        # vault-gqcu: routes whose ordinary turn ended on a usage-limit message,
+        # resumed once the limit resets unless other input reaches them first.
+        self._route_limit_resume_at: dict[TelegramRoute, float] = {}
         self._schedule_limit_streak: dict[str, int] = {}
         self._primary_bot: Any | None = None
         self._media_group_receipt_ids: dict[tuple[int, int, int | None, str], list[int]] = {}
@@ -12382,6 +12389,29 @@ class TelegramBot:
             )
         except Exception:
             logger.exception("Failed to settle owed parent callbacks route=%s", state.route)
+        # vault-gqcu: a turn that ended on a usage limit is resumed after the
+        # reset; any later turn on the route (input arrived) cancels that.
+        hold_until = self._route_credit_limit_until.get(state.route)
+        limit_text = _credit_limit.turn_limit_text(
+            failed=failed, error_text=error_text, assistant_text=assistant_text
+        )
+        parsed_limit = (
+            _credit_limit.parse_credit_limit(limit_text, time.time()) if limit_text is not None else None
+        )
+        if (
+            triggered_schedule_id is None
+            and hold_until is not None
+            and parsed_limit is not None
+            and parsed_limit.reset_at is not None  # no stated reset: no blind retry loop
+        ):
+            self._route_limit_resume_at[state.route] = hold_until
+            logger.info(
+                "[credit_limit_resume] route=%s will be resumed at %s",
+                state.route,
+                self._schedule_iso_timestamp(hold_until),
+            )
+        else:
+            self._route_limit_resume_at.pop(state.route, None)
         return _RunOutcome(
             assistant_text=assistant_text,
             failed=failed,
@@ -12688,6 +12718,35 @@ class TelegramBot:
             except Exception:
                 logger.exception("Failed owed parent callback task_id=%s parent=%s", task_id, parent_route)
 
+    def _resume_limit_ended_routes_once(self, now: float | None = None) -> None:
+        """vault-gqcu: after a usage-limit reset, resume a route whose turn ended on the limit."""
+        if not self._route_limit_resume_at:
+            return
+        ts = now if now is not None else time.time()
+        for route, due_at in list(self._route_limit_resume_at.items()):
+            if ts < due_at:
+                continue
+            state = self._get_state(route, create=False)
+            if state is None:
+                self._route_limit_resume_at.pop(route, None)
+                continue
+            if state.hook_state.stop_latched_at is not None or state.hook_state.stop_requested_at is not None:
+                # A stopped agent waits for new input (obs-2).
+                self._route_limit_resume_at.pop(route, None)
+                continue
+            if state.busy or self._get_route_lock(route).locked():
+                continue
+            hold = self._route_credit_limit_until.get(route)
+            if hold is not None and ts < hold:
+                self._route_limit_resume_at[route] = hold
+                continue
+            self._route_limit_resume_at.pop(route, None)
+            if state.hook_state.message_queue.qsize() or state.pending_messages:
+                # Input is already waiting; its delivery is the resume.
+                continue
+            state.hook_state.enqueue(QueuedMessage(text=_LIMIT_RESUME_PROMPT))
+            logger.info("[credit_limit_resume] resuming route=%s after the usage-limit reset", route)
+
     def _replay_parent_owed_wakes_once(self) -> None:
         """obs-121: start pending wakes that owe a lineage parent once the child is free.
 
@@ -12751,6 +12810,7 @@ class TelegramBot:
             self._detached_wake_tasks.add(task)
             task.add_done_callback(self._on_detached_wake_done)
         self._replay_parent_owed_wakes_once()
+        self._resume_limit_ended_routes_once()
         for state in list(self._states_by_route.values()):
             delivery = self._background_delivery_tasks.get(state.route)
             if delivery is not None and not delivery.done():
