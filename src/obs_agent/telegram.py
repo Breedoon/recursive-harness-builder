@@ -12650,6 +12650,18 @@ class TelegramBot:
             parent_state = self._get_state(parent_route, create=False)
             if record is None or parent_state is None:
                 continue
+            running = self._fork_task_tasks.get(record.task_id)
+            if (
+                running is not None
+                and not running.done()
+                and record.child_route == state.route
+                and record.emit_parent_callback
+                and record.notify_parent_on_completion
+                and record.parent_route == parent_route
+            ):
+                # This turn is that run, and its finish callback goes to this
+                # parent anyway: one callback, not two.
+                continue
             if parent_state.hook_state.stop_requested_at is not None:
                 continue
             if parent_state.last_bot is None:
@@ -14697,14 +14709,12 @@ class TelegramBot:
                     sender_team=sender_team,
                     sender_route=sender_route if payload.get("_direct_send") else None,
                 )
-                if parent_reply_route is not None and not (
-                    record.emit_parent_callback
-                    and record.notify_parent_on_completion
-                    and record.parent_route == parent_reply_route
-                ):
-                    # obs-121: this run's own completion does not reach the
-                    # parent (a peer-woken run owes nobody, or it owes another
-                    # agent); the turn that takes the notice owes the parent.
+                if parent_reply_route is not None:
+                    # obs-121: the turn that takes the notice owes the parent.
+                    # If that turn is this run and the run already calls this
+                    # parent back, _fire_owed_route_callbacks leaves it to the
+                    # finish callback; if the notice stays queued past this run,
+                    # the later turn that takes it calls back (2026-12-12 07:41Z).
                     self._owe_parent_callback(child_state, notice, record, parent_reply_route)
             else:
                 record.wake_requested = True

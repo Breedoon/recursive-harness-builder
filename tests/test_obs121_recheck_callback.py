@@ -123,14 +123,37 @@ class TestParentRecheckWhileChatBusy:
         await bot.shutdown()
 
     async def test_running_run_already_owing_the_parent_is_not_doubled(self, config):
+        """The run that owes this parent and takes the notice leaves it to its finish callback."""
         bot, parent_state, child_state, record = _setup(config, base_thread=127)
         import asyncio as _a
         blocker = _a.get_running_loop().create_future()
         bot._fork_task_tasks[record.task_id] = _a.ensure_future(blocker)
         record.emit_parent_callback = True  # launched by this parent; its finish calls back
         await _send(bot, sender="parent", sender_route=parent_state.route)
-        assert child_state.route not in bot._owed_route_callbacks
+        child_state.hook_state.message_queue.get_nowait()  # this run takes it
+        bot._fire_owed_route_callbacks(child_state, assistant_text="x", failed=False, error_text=None)
+        assert parent_state.hook_state.message_queue.qsize() == 0
         blocker.cancel()
+        await bot.shutdown()
+
+    async def test_notice_left_queued_past_the_owing_run_still_calls_back(self, config):
+        """2026-12-12 07:41Z: the run ended before taking the notice; the next queued turn calls back."""
+        bot, parent_state, child_state, record = _setup(config, base_thread=128)
+        import asyncio as _a
+        blocker = _a.get_running_loop().create_future()
+        task = _a.ensure_future(blocker)
+        bot._fork_task_tasks[record.task_id] = task
+        record.emit_parent_callback = True
+        await _send(bot, sender="parent", sender_route=parent_state.route)
+        # the run ends without taking it
+        bot._fire_owed_route_callbacks(child_state, assistant_text="first", failed=False, error_text=None)
+        assert parent_state.hook_state.message_queue.qsize() == 0
+        blocker.cancel()
+        await _a.sleep(0)
+        # the next (queued) ordinary turn takes it
+        child_state.hook_state.message_queue.get_nowait()
+        bot._fire_owed_route_callbacks(child_state, assistant_text="second answer", failed=False, error_text=None)
+        assert parent_state.hook_state.message_queue.qsize() == 1
         await bot.shutdown()
 
     async def test_peer_message_keeps_queued_behaviour(self, config):
