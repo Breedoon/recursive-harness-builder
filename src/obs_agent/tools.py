@@ -260,7 +260,7 @@ def _build_member_xml_attrs(member: dict[str, Any]) -> dict[str, str]:
     for key in (
         "team_name", "agent_name", "display_name", "relation", "parent_agent_name",
         "parent_display_name", "root_team_key", "lineage_length", "session_id", "running", "runtime_status",
-        "idle_ready", "task_status", "last_activity_epoch", "last_activity_at",
+        "holds_route", "idle_ready", "task_status", "last_activity_epoch", "last_activity_at",
         "last_activity_source", "topic_chat_id", "topic_thread_id",
     ):
         value = member.get(key)

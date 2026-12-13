@@ -4795,6 +4795,10 @@ class TelegramBot:
                     payload["completed_at"] = record.completed_at
                 if runtime_status == "stalled":
                     payload["stalled_since"] = record.stalled_since
+                    # vault-kng7c (2): a stalled agent is not working; it only still
+                    # holds its route (Daniel 2026-12-02: "should not show as running").
+                    payload["running"] = False
+                    payload["holds_route"] = True
                 if child_state is not None and child_state.session_manager.last_activity is not None:
                     payload["last_activity"] = child_state.session_manager.last_activity
                 records[(record_team, record_agent)] = payload
@@ -4812,8 +4816,8 @@ class TelegramBot:
                     },
                 )
                 running = bool(state.busy or state.hook_state.execution_active)
-                payload["running"] = running
                 if payload.get("runtime_status") != "stalled":
+                    payload["running"] = running
                     payload["runtime_status"] = "running" if running else payload.get("runtime_status", "unknown")
                 if state.session_manager.last_activity is not None:
                     payload["last_activity"] = state.session_manager.last_activity
