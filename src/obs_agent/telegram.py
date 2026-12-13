@@ -249,6 +249,57 @@ def _drain_queue(queue: asyncio.Queue) -> list[QueuedMessage]:
     return messages
 
 
+_QUEUED_TEAMMATE_NOTICE_MARK = "New teammate messages arrived"
+_QUEUED_SENDER_RE = re.compile(r"^Latest sender: (.+)\.$", re.MULTILINE)
+_QUEUED_SUMMARY_RE = re.compile(r"^Latest summary: (.+)\.$", re.MULTILINE)
+_QUEUED_WAKE_NOTICE_MAX_ITEMS = 4
+
+
+def _queued_teammate_causes(texts: list[str] | None) -> list[tuple[str | None, str | None]]:
+    """Sender and summary of each teammate notice among queued texts (human-visible wake cause).
+
+    A teammate message that arrives while the agent runs, or while the route is
+    briefly busy, is queued as a notice prompt and delivered later without a
+    marker of its own. Those prompts carry ``Latest sender:`` / ``Latest
+    summary:`` lines (``_build_*_team_worker_prompt``), which this reads back so
+    the topic can say what woke or interrupted the agent. Other queued text
+    (people's messages, system prompts) is not a teammate cause and is skipped.
+    """
+    causes: list[tuple[str | None, str | None]] = []
+    for text in texts or []:
+        if _QUEUED_TEAMMATE_NOTICE_MARK not in (text or ""):
+            continue
+        sender = _QUEUED_SENDER_RE.search(text)
+        summary = _QUEUED_SUMMARY_RE.search(text)
+        causes.append((
+            sender.group(1).strip() if sender else None,
+            summary.group(1).strip() if summary else None,
+        ))
+    return causes
+
+
+def _queued_wake_notice_html(texts: list[str] | None, *, at_turn_start: bool) -> str | None:
+    """Topic notice naming the teammate message(s) delivered with a turn, or None."""
+    causes = _queued_teammate_causes(texts)
+    if not causes:
+        return None
+    heading = (
+        "topic wake: queued teammate message delivered"
+        if at_turn_start
+        else "teammate message delivered while working"
+    )
+    lines = [html.escape(heading)]
+    for sender, summary in causes[:_QUEUED_WAKE_NOTICE_MAX_ITEMS]:
+        if sender:
+            lines.append(f"from: {html.escape(sender)}")
+        if summary:
+            lines.append(f"summary: {html.escape(summary)}")
+    extra = len(causes) - _QUEUED_WAKE_NOTICE_MAX_ITEMS
+    if extra > 0:
+        lines.append(f"and {extra} more")
+    return "\n".join(lines)
+
+
 def _path_is_within(path: Path, parent: Path) -> bool:
     normalized_path = path.expanduser().resolve(strict=False)
     normalized_parent = parent.expanduser().resolve(strict=False)
@@ -11985,19 +12036,45 @@ class TelegramBot:
                         and event.type == "queue_delivered"
                         and event.summary.strip().lower() == "queued message delivered"
                     ):
-                        try:
-                            queued_working_message = await self._send_system_message(
-                                route=state.route,
-                                bot=bot,
-                                text="working",
-                                disable_notification=True,
-                                max_attempts=1,
-                            )
-                            queued_working_message_id = self._sent_message_id(queued_working_message)
-                            if isinstance(queued_working_message_id, int):
-                                trigger_status_ids.append(queued_working_message_id)
-                        except Exception:
-                            logger.debug("Failed to send queued-delivery working marker", exc_info=True)
+                        # A delivery at the very start of the turn right after the
+                        # turn's own "working" marker would show "working" twice
+                        # with nothing new (2026-12-12 report). Name the teammate
+                        # message that woke or interrupted the agent instead; a
+                        # person's own queued message only needs a marker when it
+                        # lands mid-turn.
+                        at_turn_start = event_count == 1 and isinstance(working_message_id, int)
+                        wake_notice_html = _queued_wake_notice_html(
+                            event.messages, at_turn_start=at_turn_start,
+                        )
+                        if wake_notice_html is None and at_turn_start:
+                            pass
+                        else:
+                            try:
+                                if wake_notice_html is not None:
+                                    queued_marker_messages = await self._send_system_html_message(
+                                        route=state.route,
+                                        bot=bot,
+                                        html_text=wake_notice_html,
+                                        disable_notification=True,
+                                        underline=False,
+                                        max_attempts=1,
+                                    )
+                                    queued_marker = queued_marker_messages[0] if queued_marker_messages else None
+                                else:
+                                    queued_marker = await self._send_system_message(
+                                        route=state.route,
+                                        bot=bot,
+                                        text="working",
+                                        disable_notification=True,
+                                        max_attempts=1,
+                                    )
+                                queued_marker_id = (
+                                    self._sent_message_id(queued_marker) if queued_marker is not None else None
+                                )
+                                if isinstance(queued_marker_id, int):
+                                    trigger_status_ids.append(queued_marker_id)
+                            except Exception:
+                                logger.debug("Failed to send queued-delivery marker", exc_info=True)
                     if isinstance(event, TextEvent) and event.text:
                         captured_text_parts.append(event.text)
                     turn_items.append(event)

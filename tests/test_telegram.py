@@ -295,6 +295,110 @@ class TestTelegramMessageFlow:
         assert working_call["reply_to_message_id"] is None
         assert working_call["max_attempts"] == 1
 
+    async def _run_turn_with_queue_delivered(self, config, delivered_event, *, first):
+        """Run one turn whose runner emits ``delivered_event``; return (system texts, html texts)."""
+        bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
+        events = [delivered_event, TextEvent(text="done"), TurnEndEvent(), DoneEvent()]
+        if not first:
+            events.insert(0, StatusEvent(type="tool_use", summary="Read: x"))
+        next_message_id = 100
+
+        def _msg():
+            nonlocal next_message_id
+            message = MagicMock()
+            message.message_id = next_message_id
+            next_message_id += 1
+            return message
+
+        async def fake_system(**kwargs):
+            return _msg()
+
+        async def fake_html(**kwargs):
+            return [_msg()]
+
+        with patch("obs_agent.telegram.ConversationRunner") as mock_runner:
+            instance = mock_runner.return_value
+
+            async def mock_run(msg):
+                for event in events:
+                    yield event
+
+            instance.run = mock_run
+            instance.remaining_pending = []
+            with (
+                patch.object(bot, "_send_system_message", AsyncMock(side_effect=fake_system)) as send_system,
+                patch.object(bot, "_send_system_html_message", AsyncMock(side_effect=fake_html)) as send_html,
+            ):
+                update = _make_update("test", message_id=42)
+                ctx = _make_context()
+                await bot.handle_message(update, ctx)
+        return (
+            [c.kwargs["text"] for c in send_system.call_args_list],
+            [c.kwargs["html_text"] for c in send_html.call_args_list],
+        )
+
+    _TEAMMATE_NOTICE = (
+        "(System notification: New teammate messages arrived while you were still running.)\n"
+        "At the next convenient opportunity, call ReadInbox with team_name=t, agent=a.\n"
+        "Latest sender: worker-1.\n"
+        "Latest summary: report ready & checked.\n"
+        "Latest content preview: hello"
+    )
+
+    async def test_queued_teammate_message_at_turn_start_names_its_cause_not_a_second_working(self, config):
+        event = StatusEvent(
+            type="queue_delivered", summary="queued message delivered", count=1,
+            messages=[self._TEAMMATE_NOTICE],
+        )
+        system_texts, html_texts = await self._run_turn_with_queue_delivered(config, event, first=True)
+        assert system_texts.count("working") == 1
+        assert len(html_texts) == 1
+        assert "topic wake: queued teammate message delivered" in html_texts[0]
+        assert "from: worker-1" in html_texts[0]
+        assert html_texts[0].endswith("summary: report ready &amp; checked")
+
+    async def test_queued_person_message_at_turn_start_does_not_repeat_working(self, config):
+        event = StatusEvent(
+            type="queue_delivered", summary="queued message delivered", count=1,
+            messages=["hello from Daniel"],
+        )
+        system_texts, html_texts = await self._run_turn_with_queue_delivered(config, event, first=True)
+        assert system_texts.count("working") == 1
+        assert html_texts == []
+
+    async def test_queued_person_message_mid_turn_keeps_its_working_marker(self, config):
+        event = StatusEvent(
+            type="queue_delivered", summary="queued message delivered", count=1,
+            messages=["hello from Daniel"],
+        )
+        system_texts, html_texts = await self._run_turn_with_queue_delivered(config, event, first=False)
+        assert system_texts.count("working") == 2
+        assert html_texts == []
+
+    async def test_queued_teammate_message_mid_turn_names_its_cause(self, config):
+        event = StatusEvent(
+            type="queue_delivered", summary="queued message delivered", count=1,
+            messages=[self._TEAMMATE_NOTICE],
+        )
+        system_texts, html_texts = await self._run_turn_with_queue_delivered(config, event, first=False)
+        assert system_texts.count("working") == 1
+        assert len(html_texts) == 1
+        assert "teammate message delivered while working" in html_texts[0]
+        assert "from: worker-1" in html_texts[0]
+
+    def test_queued_teammate_causes_reads_sender_and_summary_and_caps_the_list(self):
+        from obs_agent.telegram import _queued_teammate_causes, _queued_wake_notice_html
+
+        idle = (
+            "(System: New teammate messages arrived while you were idle.)\n"
+            "Latest sender: parent.\nLatest summary: go.."
+        )
+        assert _queued_teammate_causes([idle, "plain text", None]) == [("parent", "go.")]
+        assert _queued_wake_notice_html(["plain text"], at_turn_start=True) is None
+        many = [self._TEAMMATE_NOTICE] * 6
+        rendered = _queued_wake_notice_html(many, at_turn_start=False)
+        assert rendered is not None and rendered.endswith("and 2 more")
+
     def test_agent_task_completion_is_labeled_as_went_idle(self, config):
         bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
         record = _ForkTaskRecord(
