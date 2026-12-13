@@ -151,3 +151,61 @@ async def test_stall_after_self_parenting_wake_without_waiting_launcher_tells_no
     assert list(launcher_state.hook_state.message_queue._queue) == []
     assert list(child_state.hook_state.message_queue._queue) == []
     await bot.shutdown()
+
+
+async def test_wake_run_that_finishes_calls_the_launcher_once(config):
+    """The real 13 Dec flow: the finishing turn is the task's own wake run, re-pointed at itself."""
+    bot, launcher_state, child_state, task, helper_task = _setup(config, 700)
+    bot._note_interim_launcher(task)
+    task.parent_route = task.child_route  # _start_idle_team_worker_wake's else branch
+    helper_task.status = "completed"
+    task.result_text = "lane run passed: scanner retired"
+    bot._note_interim_launcher(task)
+    cbs = _callbacks(launcher_state)
+    assert len(cbs) == 1 and "lane run passed" in str(getattr(cbs[0], "text", cbs[0]))
+    assert child_state.route not in bot._interim_launchers
+    await bot.shutdown()
+
+
+async def test_wake_run_with_another_helper_still_working_keeps_the_wait(config):
+    bot, launcher_state, child_state, task, helper_task = _setup(config, 800)
+    other = _record("task-helper-2", child_state.route, TelegramRoute(chat_id=_CHAT_ID, thread_id=803), status="launched", agent="helper2")
+    bot._fork_tasks_by_id[other.task_id] = other
+    bot._task_launch_parent[other.task_id] = child_state.route
+    bot._note_interim_launcher(task)
+    task.parent_route = task.child_route
+    helper_task.status = "completed"
+    bot._note_interim_launcher(task)  # first helper's wake ends; the second still works
+    assert _callbacks(launcher_state) == []
+    assert bot._interim_launchers[child_state.route] == ("task-child", launcher_state.route)
+    other.status = "completed"
+    task.result_text = "all done"
+    bot._note_interim_launcher(task)
+    assert len(_callbacks(launcher_state)) == 1
+    await bot.shutdown()
+
+
+async def test_reply_state_wake_keeps_the_original_launcher(config):
+    bot, launcher_state, child_state, task, helper_task = _setup(config, 900)
+    other_parent = TelegramRoute(chat_id=_CHAT_ID, thread_id=909)
+    bot._get_state(other_parent, topic_title="General - Other").last_bot = MagicMock()
+    bot._note_interim_launcher(task)
+    task.parent_route = other_parent  # a lineage parent re-checked; it gets the normal callback
+    helper_task.status = "completed"
+    task.result_text = "answer"
+    bot._note_interim_launcher(task)
+    assert len(_callbacks(launcher_state)) == 1
+    await bot.shutdown()
+
+
+async def test_owed_callback_to_the_launcher_in_the_same_turn_is_not_doubled(config):
+    from obs_agent.queueing import QueuedMessage
+    bot, launcher_state, child_state, task, helper_task = _setup(config, 1000)
+    bot._note_interim_launcher(task)
+    helper_task.status = "completed"
+    notice = QueuedMessage(text="launcher re-check")
+    bot._owed_route_callbacks[child_state.route] = [(notice, "task-child", launcher_state.route)]
+    await _turn(bot, child_state, "final answer")
+    assert len(_callbacks(launcher_state)) == 1
+    assert child_state.route not in bot._interim_launchers
+    await bot.shutdown()
