@@ -209,3 +209,25 @@ async def test_owed_callback_to_the_launcher_in_the_same_turn_is_not_doubled(con
     assert len(_callbacks(launcher_state)) == 1
     assert child_state.route not in bot._interim_launchers
     await bot.shutdown()
+
+
+async def test_stopped_run_does_not_rearm_the_wait(config):
+    bot, launcher_state, child_state, task, helper_task = _setup(config, 1100)
+    bot._note_interim_launcher(task)
+    bot._mark_stop_requested(child_state)
+    task.status = "stopped"
+    task.terminal_request = "stopped"
+    bot._note_interim_launcher(task)
+    assert child_state.route not in bot._interim_launchers
+    helper_task.status = "completed"
+    await _turn(bot, child_state, "later turn")
+    assert _callbacks(launcher_state) == []
+    await bot.shutdown()
+
+
+async def test_failed_run_does_not_arm_the_wait(config):
+    bot, launcher_state, child_state, task, helper_task = _setup(config, 1200)
+    task.status = "failed"
+    bot._note_interim_launcher(task)
+    assert child_state.route not in bot._interim_launchers
+    await bot.shutdown()

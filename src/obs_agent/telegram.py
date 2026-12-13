@@ -12930,6 +12930,10 @@ class TelegramBot:
         re-checked), so the launcher comes from ``_task_launch_parent``.
         """
         child = record.child_route
+        if record.terminal_request or record.status == "stopped":
+            # A stopped child owes its launcher no later result.
+            self._interim_launchers.pop(child, None)
+            return
         launcher = self._task_launch_parent.get(record.task_id)
         if launcher is None or launcher == child:
             self._interim_launchers.pop(child, None)
@@ -12940,7 +12944,7 @@ class TelegramBot:
             else None
         )
         if self._has_unfinished_children(child):
-            if normal_recipient == launcher or child in self._interim_launchers:
+            if record.status == "completed" and (normal_recipient == launcher or child in self._interim_launchers):
                 self._interim_launchers[child] = (record.task_id, launcher)
                 logger.info(
                     "[team_wake] run ended with helpers still working; the turn that finishes calls back the launcher task_id=%s launcher=%s",
