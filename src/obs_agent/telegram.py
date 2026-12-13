@@ -9634,10 +9634,12 @@ class TelegramBot:
             chat_id=route.chat_id,
             thread_id=route.thread_id,
         )
-        self._state_store.delete_task_handle_states_for_route(
+        pruned_tasks = self._state_store.delete_task_handle_states_for_route(
             chat_id=route.chat_id,
             thread_id=route.thread_id,
         )
+        if pruned_tasks:
+            logger.info("[route_prune] task handle rows deleted route=%s task_ids=%s", route, pruned_tasks)
         self._last_inbound_message_id_by_route.pop(route, None)
         self._pending_inbound_message_ids_by_route.pop(route, None)
         self._persist_state_for_route(route)

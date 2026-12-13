@@ -1301,27 +1301,26 @@ class TelegramStateStore:
         conn = self._require_conn()
         conn.execute("DELETE FROM task_handle_state WHERE task_id = ?", (task_id,))
 
-    def delete_task_handle_states_for_route(self, *, chat_id: int, thread_id: int | None) -> None:
+    def delete_task_handle_states_for_route(self, *, chat_id: int, thread_id: int | None) -> list[str]:
+        """Delete the handle rows of tasks whose own (child) topic is this route.
+
+        vault-d66u: rows where this route is only the *parent* are kept. A parent's
+        reset or topic loss does not end its children, which keep running in their
+        own topics; deleting their rows made live children look lost. Returns the
+        deleted task ids (logged by the caller).
+        """
         conn = self._require_conn()
-        conn.execute(
-            """
-            DELETE FROM task_handle_state
-            WHERE (
-                child_chat_id = ?
-                AND (
-                    child_thread_id = ?
-                    OR (child_thread_id IS NULL AND ? IS NULL)
-                )
-            ) OR (
-                parent_chat_id = ?
-                AND (
-                    parent_thread_id = ?
-                    OR (parent_thread_id IS NULL AND ? IS NULL)
-                )
+        where = """
+            child_chat_id = ?
+            AND (
+                child_thread_id = ?
+                OR (child_thread_id IS NULL AND ? IS NULL)
             )
-            """,
-            (chat_id, thread_id, thread_id, chat_id, thread_id, thread_id),
-        )
+        """
+        params = (chat_id, thread_id, thread_id)
+        task_ids = [row[0] for row in conn.execute(f"SELECT task_id FROM task_handle_state WHERE {where}", params)]
+        conn.execute(f"DELETE FROM task_handle_state WHERE {where}", params)
+        return task_ids
 
     def upsert_topic_schedule(
         self,
