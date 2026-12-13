@@ -12508,6 +12508,12 @@ class TelegramBot:
             if transition.kind == "recovered":
                 # Suppression is per topic and ends with the outage: the next error shows again.
                 self._auto_delivery_backoff.clear()
+            if self._fleet_health.needs_flush() and not self._fleet_flush_running:
+                # first: the file records what is about to be said before the line goes out
+                self._fleet_flush_running = True
+                flush_task = asyncio.create_task(self._flush_fleet_health())
+                self._fleet_notice_tasks.add(flush_task)
+                flush_task.add_done_callback(self._fleet_notice_tasks.discard)
             if transition.announce:
                 text = (
                     _fleet_health.down_message(transition.since)

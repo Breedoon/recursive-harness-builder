@@ -88,7 +88,8 @@ async def test_five_routes_failing_post_one_fleet_down_line_and_recovery_unsuppr
     await _tick(bot, 400)
     dm = _dm_texts(primary)
     assert len(dm) == 2 and "working again" in dm[1]
-    assert json.loads(fleet_env.read_text())["state"] == "ok"
+    written = json.loads(fleet_env.read_text())
+    assert written["state"] == "ok" and written["owes_all_clear"] is False  # written with the line, not a minute later
     await bot.shutdown()
 
 

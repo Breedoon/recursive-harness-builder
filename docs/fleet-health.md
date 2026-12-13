@@ -90,7 +90,7 @@ the same directory, fsync, `os.replace`, mode 0644), so a reader sees the old fi
 A `fleet_down` in the file survives an OBS restart for up to 6 hours. Separately, `owes_all_clear`
 survives any restart (no age limit): after a restart the 5-minute ok dwell starts again and "working
 again" is sent when it completes, with no second "failing" line for the same outage; if the fleet
-trips again meanwhile the episode stays open and the one "working again" comes at its end.
+trips again meanwhile the episode stays open and the one "working again" comes at its end. An owed line about an episode more than 24 hours old is dropped silently at start. A state file that is valid JSON but not an object is treated like a corrupt one (start clean, keep writing). The state is written at the moment of the all-clear, before the line is posted.
 
 ## Host watchdog (`obs-fleetwatch`)
 

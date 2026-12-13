@@ -578,3 +578,45 @@ def test_nothing_owed_means_a_clean_start(tmp_path):
     h.flush()
     h2 = restart(tmp_path, clock, 10)
     assert h2._pending_clear is None and h2._last_kind is None
+
+
+@pytest.mark.parametrize("content", ["[]", "null", '"x"', "7", "true"])
+def test_valid_json_that_is_not_an_object_is_treated_like_a_corrupt_file(tmp_path, content):
+    (tmp_path / "fleet-health.json").write_text(content)
+    h = fh.FleetHealth(tmp_path / "fleet-health.json", clock=Clock())
+    assert h.state == fh.STATE_OK and h._last_kind is None
+    assert h.flush() and read(tmp_path)["state"] == "ok"  # and it keeps writing state
+
+
+def test_an_owed_line_about_an_episode_over_a_day_old_is_dropped_silently(tmp_path):
+    assert fh.OWED_LINE_MAX_AGE_SECONDS == 24 * 3600.0
+    h, clock = make(tmp_path)
+    Lines(h).fail(5)
+    h.record_success("route-0"); h.record_success("route-1")
+    h.flush()
+    old = restart(tmp_path, clock, 24 * 3600 + 10)  # a day later
+    assert old._pending_clear is None and old._last_kind is None
+    clock.advance(1000)
+    assert old.tick() is None
+    assert read_after_flush(old, tmp_path)["owes_all_clear"] is False  # and the file forgets it
+    # one hour short of a day it is still owed
+    h2, clock2 = make(tmp_path / "b")
+    Lines(h2).fail(5)
+    h2.record_success("route-0"); h2.record_success("route-1")
+    h2.flush()
+    young = restart(tmp_path / "b", clock2, 23 * 3600)
+    assert young._pending_clear is not None and young._last_kind == "down"
+
+
+def test_the_all_clear_is_written_at_once_not_at_the_next_heartbeat(tmp_path):
+    h, clock = make(tmp_path, heartbeat_seconds=3600)
+    Lines(h).fail(5)
+    h.record_success("route-0"); h.record_success("route-1")
+    h.flush()
+    assert not h.needs_flush()
+    clock.advance(301)
+    assert h.tick().kind == "all_clear"
+    assert h.needs_flush()  # immediately, far inside the hour-long heartbeat
+    h.flush()
+    assert read(tmp_path)["owes_all_clear"] is False
+    assert not h.needs_flush()

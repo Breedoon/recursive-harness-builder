@@ -57,8 +57,14 @@ RECOVERY_DWELL_SECONDS = 300.0
 HEARTBEAT_SECONDS = 60.0
 # After a failed write (for example while /workspace is unreadable) the next try waits this long.
 WRITE_RETRY_SECONDS = 5.0
+# An owed "working again" about an episode older than this is dropped silently at start: a dateless line
+# about a day-old outage would only confuse.
+OWED_LINE_MAX_AGE_SECONDS = 24 * 3600.0
 # A fleet_down left in the file by a process that died is trusted for this long after its last update.
 RESTORE_MAX_AGE_SECONDS = 6 * 3600.0
+# An owed "working again" about an episode older than this is dropped silently at start: a line with
+# only a clock time about a day-old outage would confuse more than it tells.
+OWED_LINE_MAX_AGE_SECONDS = 24 * 3600.0
 _CHAIN_DEPTH = 8
 
 _PERMISSION_RX = re.compile(r"permission denied|\bEACCES\b|\bEPERM\b|PermissionError|operation not permitted", re.I)
@@ -274,6 +280,8 @@ class FleetHealth:
             return
         try:
             data = json.loads(self.path.read_text())
+            if not isinstance(data, dict):  # valid JSON, wrong shape: treated like a corrupt file
+                return
             state = data.get("state")
             owes = bool(data.get("owes_all_clear", state == STATE_DOWN))
             said = data.get("since_said_epoch")
@@ -290,6 +298,10 @@ class FleetHealth:
             return
         if owes and said is None and state == STATE_DOWN:
             said = self.since
+        if owes and said is not None and self.started - said > OWED_LINE_MAX_AGE_SECONDS:
+            logger.warning("[fleet_health] dropping an owed working-again line about an episode over a day old")
+            owes = False
+            self._dirty = True
         if state == STATE_DOWN:
             self.state = STATE_DOWN
             self._episode_class = self.error_class
