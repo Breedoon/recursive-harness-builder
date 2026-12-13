@@ -315,6 +315,33 @@ class TelegramStateStore:
             CREATE INDEX IF NOT EXISTS idx_task_handle_state_parent_route
                 ON task_handle_state(parent_chat_id, parent_thread_id);
 
+            -- vault-6dmhk.1: one row per admitted launch call (AgentTask new or resume, or an
+            -- external launch), keyed by the exact identifier the admission hook logged
+            -- (the CLI tool_use_id, or the control request's idempotency key). A handle can
+            -- have several attempts (resumes); a restart restores a handle without a new attempt.
+            CREATE TABLE IF NOT EXISTS launch_attempt (
+                attempt_key TEXT NOT NULL,
+                key_kind TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                launch_kind TEXT NOT NULL,
+                parent_session_id TEXT,
+                display_name TEXT,
+                requested_model TEXT,
+                effective_model TEXT,
+                recorded_at REAL NOT NULL,
+                PRIMARY KEY (attempt_key, key_kind)
+            );
+            CREATE INDEX IF NOT EXISTS idx_launch_attempt_task_id
+                ON launch_attempt(task_id);
+            CREATE INDEX IF NOT EXISTS idx_launch_attempt_recorded_at
+                ON launch_attempt(recorded_at);
+            -- vault-6dmhk.1: each time a restart restored a handle from task_handle_state.
+            CREATE TABLE IF NOT EXISTS task_handle_restore (
+                task_id TEXT NOT NULL,
+                restored_at REAL NOT NULL,
+                PRIMARY KEY (task_id, restored_at)
+            );
+
             CREATE TABLE IF NOT EXISTS topic_schedule (
                 schedule_id TEXT PRIMARY KEY,
                 route_key TEXT NOT NULL,
@@ -447,6 +474,8 @@ class TelegramStateStore:
             "topic_schedule",
         ):
             conn.execute(f"DELETE FROM {table} WHERE updated_at < ?", (cutoff,))
+        conn.execute("DELETE FROM launch_attempt WHERE recorded_at < ?", (cutoff,))
+        conn.execute("DELETE FROM task_handle_restore WHERE restored_at < ?", (cutoff,))
 
     def load_snapshot(self) -> TelegramStateSnapshot:
         conn = self._require_conn()
@@ -1226,6 +1255,46 @@ class TelegramStateStore:
                 now,
                 1 if notify_parent_on_completion else 0,
             ),
+        )
+
+    def record_launch_attempt(
+        self,
+        *,
+        attempt_key: str,
+        key_kind: str,
+        task_id: str,
+        launch_kind: str,
+        parent_session_id: str | None = None,
+        display_name: str | None = None,
+        requested_model: str | None = None,
+        effective_model: str | None = None,
+    ) -> bool:
+        """Persist one admitted launch call under the identifier the admission hook logged.
+
+        Returns False when the key was already recorded (a retried call); the first
+        record stays, so a duplicate never rebinds an attempt to another handle.
+        """
+        key = (attempt_key or "").strip()
+        if not key:
+            return False
+        conn = self._require_conn()
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO launch_attempt (
+                attempt_key, key_kind, task_id, launch_kind, parent_session_id,
+                display_name, requested_model, effective_model, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (key, key_kind, task_id, launch_kind, parent_session_id, display_name,
+             requested_model, effective_model, time.time()),
+        )
+        return cur.rowcount > 0
+
+    def record_task_handle_restore(self, *, task_id: str, restored_at: float | None = None) -> None:
+        conn = self._require_conn()
+        conn.execute(
+            "INSERT OR IGNORE INTO task_handle_restore (task_id, restored_at) VALUES (?, ?)",
+            (task_id, float(restored_at if restored_at is not None else time.time())),
         )
 
     def delete_task_handle_state(self, *, task_id: str) -> None:

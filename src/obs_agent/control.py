@@ -208,6 +208,8 @@ class ControlServer:
         if op == "ping":
             result: dict[str, Any] = {"ok": True, "pong": True, "pid": os.getpid()}
         else:
+            if key and op in ("launch", "new_tree"):
+                args["_idempotency_key"] = key  # vault-6dmhk.1: persisted with the launch attempt
             result = await self._dispatch(op, caller, args)
         if key and op != "stop":
             self._results[key] = result

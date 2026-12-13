@@ -2381,6 +2381,12 @@ class TelegramBot:
                 emit_parent_callback=False,
                 notify_parent_on_completion=entry.notify_parent_on_completion,
             )
+            if (entry.created_at or 0.0) >= time.time() - 86400:
+                # vault-6dmhk.1: a restart restoring a recent handle is not a launch.
+                try:
+                    self._state_store.record_task_handle_restore(task_id=entry.task_id)
+                except Exception:  # noqa: BLE001 - audit evidence only; never blocks a restore
+                    logger.warning("[restore] could not record restore of task_id=%s", entry.task_id, exc_info=True)
             record.callback_owed = (
                 owed_scope is not None
                 and self._restored_record_owes_callback(record)
@@ -7102,6 +7108,44 @@ class TelegramBot:
             notify_parent_on_completion=record.notify_parent_on_completion,
         )
 
+    def _record_launch_attempt(self, record: _ForkTaskRecord, args: dict[str, Any], *, launch_kind: str) -> None:
+        """vault-6dmhk.1: persist the exact identifier the limits admission hook logged for this call.
+
+        The hook logs the CLI's ``tool_use_id`` for agent calls and the control request's
+        idempotency key for obs-agentctl launches. Advisory evidence: a failure here is
+        logged and never fails or delays the launch.
+        """
+        keys: list[tuple[str, str]] = []
+        tool_use_id = str(args.get("tool_use_id") or "").strip()
+        if tool_use_id:
+            keys.append((tool_use_id, "tool_use_id"))
+        idem = str(args.get("launch_idempotency_key") or "").strip()
+        if idem:
+            keys.append((idem, "idempotency_key"))
+        if not keys:
+            return
+        effective = None
+        try:
+            child = self._get_state(record.child_route, create=False)
+            if child is not None:
+                effective = child.session_manager.effective_model
+        except Exception:  # noqa: BLE001
+            effective = None
+        for key, kind in keys:
+            try:
+                self._state_store.record_launch_attempt(
+                    attempt_key=key,
+                    key_kind=kind,
+                    task_id=record.task_id,
+                    launch_kind=launch_kind,
+                    parent_session_id=record.parent_session_id_at_launch or None,
+                    display_name=record.description,
+                    requested_model=str(args.get("model") or "").strip() or None,
+                    effective_model=str(effective) if effective else None,
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("[launch_attempt] could not record %s %s", kind, key, exc_info=True)
+
     def _register_team_worker_record(self, record: _ForkTaskRecord, *, restoring: bool = False) -> None:
         if restoring:
             # ops-1028.3: at restore each task_id is loaded once and only the key
@@ -8153,6 +8197,7 @@ class TelegramBot:
         label = f"external:{caller}"
         # obs-76.3: obs-agentctl forwards the calling agent's identity; a recording-marked
         # agent's control calls get the same R38 gate as its tools.
+        launch_idempotency_key = str(args.pop("_idempotency_key", "") or "").strip()
         caller_team = str(args.pop("_caller_team", "") or "").strip()
         caller_agent = str(args.pop("_caller_agent", "") or "").strip()
         caller_state = self._control_agent_state(caller_team, caller_agent) if caller_team and caller_agent else None
@@ -8220,6 +8265,8 @@ class TelegramBot:
             for key in ("prompt_file", "model", "effort", "hooks", "session_source"):
                 if args.get(key):
                     payload[key] = args[key]
+            if launch_idempotency_key:  # vault-6dmhk.1: the key the admission hook logged
+                payload["launch_idempotency_key"] = launch_idempotency_key
             if args.get("notify_parent_on_completion") is not None:  # obs-119
                 payload["notify_parent_on_completion"] = args["notify_parent_on_completion"]
             tools = self._control_tools(hook_state=hook_state, session_id=parent.session_id)
@@ -15316,6 +15363,7 @@ class TelegramBot:
         # The resumer gets the callback of this run; nothing else is owed.
         record.callback_owed = False
         self._register_team_worker_record(record)
+        self._record_launch_attempt(record, args, launch_kind="resume")
         child_state.session_manager.set_sdk_env_overrides(
             self._with_explicit_env(
                 child_state,
@@ -15781,6 +15829,7 @@ class TelegramBot:
         self._fork_tasks_by_id[task_id] = record
         self._fork_task_by_child_route[child_route] = task_id
         self._register_team_worker_record(record)
+        self._record_launch_attempt(record, args, launch_kind="fork" if is_fork else "new")
         await self._schedule_fork_task(task_id=task_id, parent_state=state)
         return {
             "content": [

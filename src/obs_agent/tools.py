@@ -996,6 +996,9 @@ def create_obs_tools(
                 "agent_name": agent_name,
                 "task_tool_name": tool_name,
                 "tool_use_id": hook_state.current_tool_use_id,
+                # vault-6dmhk.1: only in-process callers (the control socket) can pass this;
+                # the MCP layer drops undeclared arguments from a model's call.
+                "launch_idempotency_key": str(args.get("launch_idempotency_key") or "").strip() or None,
                 "inherit_schedules": inherit_schedules,
                 "env": env_override,
                 "temperature": temperature,
