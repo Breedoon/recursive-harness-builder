@@ -12,16 +12,23 @@ wired into `telegram.py` (`_observe_fleet_turn`, `_handle_fleet_transition`,
    its error class, or a real model turn that worked. When the **same error class** hits **5
    different routes inside 5 minutes**, the fleet is `fleet_down`.
 2. **Tells Daniel once.** One plain line to his private chat with the bot (the
-   `telegram_principal_user_id`, the chat `obs-fleetwatch` also writes to), for example
+   `telegram_principal_user_id`), for example
    `Agents are failing across the board since 15:52. Checking.` (Warsaw time, the first failure of
-   the burst). It is not repeated while the outage lasts, and a re-trip within 10 minutes of the
-   last post moves the state file without a second post.
-3. **Writes a state file** (below), refreshed every 60 s while OBS runs.
-4. **Recovers.** When at least 2 routes that failed in the episode have since worked, and fewer
-   than 5 routes are still failing with that class (inside the window), the state returns to `ok`,
-   Daniel gets `Agents are working again (they were failing since 15:52).`, and
-   `_auto_delivery_backoff` is cleared so the next error in any topic is shown again instead of
-   "repeat failure, error message suppressed".
+   the burst). Owner decision (obs-89, 2026-12-13): the destination is that private chat, the same
+   place `obs-fleetwatch` sends to, not a group topic, because a topic can itself be what is
+   failing. It is sent through the primary (polling) bot, never the failing route's own bot (that
+   bot is used only while no primary bot is set yet, before the first inbound update after a start).
+   While the last line Daniel got is a "down" line, a second one is not sent unless 10 minutes have
+   passed; a down line that follows a sent "working again" is always sent.
+3. **Writes a state file** (below): immediately on every state change, and otherwise one heartbeat a
+   minute while OBS runs (a finished turn does not write). Retried every 5 s after a failed write.
+4. **Recovers.** The state goes back to `ok` (and the per-topic suppression, `_auto_delivery_backoff`,
+   is cleared at that moment, so the next error in any topic is shown instead of "repeat failure,
+   error message suppressed") when at least 2 routes that failed in the episode have since worked and
+   fewer than 5 routes are still failing with that class. The line
+   `Agents are working again (they were failing since 15:52).` is sent only after the fleet has stayed
+   `ok` for 5 minutes; a re-trip inside those 5 minutes cancels it, so a flap never leaves "working
+   again" as Daniel's last word while the fleet is down.
 
 A failure of an *ordinary* kind is never counted: credit or rate limits, "prompt is too long",
 other 4xx request errors, interrupts, a turn stopped by `/stop`, and every failure while a
@@ -49,6 +56,9 @@ exception. Unrecognized plain error text is ordinary and not counted. The three 
   line; test lanes use it).
 
 ## State file
+
+All detector state is touched only on the event loop; the one thread hop is the file write itself
+(the content is built on the loop and handed over finished).
 
 Path: `<state dir>/fleet-health.json`, where the state dir is the directory of
 `telegram_state_db_path`. In production that is
@@ -95,9 +105,11 @@ older than 5 minutes (OBS hung or gone) reads as stale.
 
 ## Tests
 
-`tests/test_fleet_health.py` (classification, threshold, scattered errors, recovery, state-file
-atomicity and failure) and `tests/test_fleet_health_telegram.py` (the real `handle_message` ->
-`_run_and_send` path: one line at the fifth route, one recovery line, suppression reset). They never
+`tests/test_fleet_health.py` (classification, threshold, scattered errors, recovery and the
+flap sequence, dwell, cooldown defaults, write rate, state-file atomicity and failure) and
+`tests/test_fleet_health_telegram.py` (the real `handle_message` -> `_run_and_send` path: one line at
+the fifth route through the primary bot, one delayed recovery line, suppression reset, detector
+touched only on the loop). They never
 run on obs-test (Testing Protocol L9); they ran in a throwaway `--network none`, read-only host
 container, as the release report records.
 

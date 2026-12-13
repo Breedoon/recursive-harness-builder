@@ -73,6 +73,19 @@ def test_ordinary_errors_are_not_counted(text):
     assert fh.classify_error(text, None) is None
 
 
+@pytest.mark.parametrize("exc", [
+    RuntimeError("API Error: 429 rate_limit_error"),
+    RuntimeError("Prompt is too long"),
+    RuntimeError("Request was aborted"),
+    RuntimeError("API Error: 400 invalid_request_error"),
+    RuntimeError("You've hit your limit \u00b7 resets 11am (UTC)"),
+])
+def test_ordinary_errors_raised_as_exceptions_are_not_counted(exc):
+    # an exception must not become "error:<Name>" just because it is an exception
+    assert fh.classify_error(None, exc) is None
+    assert fh.classify_error(f"{type(exc).__name__}: {exc}", exc) is None
+
+
 def test_exception_chain_decides_the_class():
     hook = RuntimeError("Rejected user hook: hook path or Git verification failed")
     hook.__cause__ = PermissionError(13, "Permission denied", "/workspace/runtime")
@@ -133,19 +146,106 @@ def test_since_is_the_first_failure_in_the_window(tmp_path):
     assert read_after_flush(h, tmp_path)["since_epoch"] == start
 
 
-def test_repeat_trip_inside_cooldown_moves_the_file_but_posts_nothing(tmp_path):
-    h, clock = make(tmp_path, repost_cooldown_seconds=600)
-    assert fail(h, 5).announce
-    for i in range(2):
-        h.record_success(f"route-{i}")
-    assert h.state == fh.STATE_OK
-    clock.advance(30)
-    second = fail(h, 5, first=10)
-    assert second.kind == "down" and second.announce is False
+class Lines:
+    """What Daniel would have read: feeds every transition in, keeps the lines that are announced."""
+
+    def __init__(self, h):
+        self.h, self.lines = h, []
+
+    def take(self, transition):
+        if transition is not None and transition.announce:
+            self.lines.append(transition.kind)
+        return transition
+
+    def fail(self, n, clock=None, gap=1.0, first=0, cls="permission-denied"):
+        for i in range(first, first + n):
+            self.take(self.h.record_failure(f"route-{i}", cls))
+            if clock:
+                clock.advance(gap)
+
+    def ok(self, *routes):
+        for r in routes:
+            self.take(self.h.record_success(r))
+
+    def tick(self):
+        return self.take(self.h.tick())
+
+
+def test_the_dwell_before_working_again_is_five_minutes():
+    assert fh.RECOVERY_DWELL_SECONDS == 300.0
+
+
+def test_a_flap_never_leaves_working_again_as_the_last_word_while_down(tmp_path):
+    """Reviewer's sequence (obs-89 VERIFY F1): fail, two routes work, fail again 68 s later."""
+    h, clock = make(tmp_path)
+    log = Lines(h)
+    log.fail(5, clock, gap=2)  # t+0..8: down, announced
+    clock.advance(2)
+    log.ok("route-0", "route-1")  # t+10: state ok again, but nothing said yet
+    assert h.state == fh.STATE_OK and log.lines == ["down"]
+    clock.advance(68)
+    log.fail(5, clock, gap=2, first=20)  # t+78: down again
     assert h.state == fh.STATE_DOWN
-    for i in range(10, 12):
-        recovered = h.record_success(f"route-{i}")
-    assert recovered.kind == "recovered" and recovered.announce is False
+    assert log.lines == ["down"]  # no false "working again"; the first down line still stands
+    assert log.tick() is None
+    clock.advance(300 + 1)
+    assert log.tick() is None  # still down: nothing to clear
+    log.ok("route-20", "route-21")
+    clock.advance(300 + 1)
+    assert log.tick().kind == "all_clear"
+    assert log.lines == ["down", "all_clear"]
+
+
+def test_working_again_is_posted_once_after_the_dwell(tmp_path):
+    h, clock = make(tmp_path)
+    log = Lines(h)
+    log.fail(5)
+    log.ok("route-0", "route-1")
+    assert log.lines == ["down"]
+    clock.advance(300 - 1)
+    assert log.tick() is None
+    clock.advance(2)
+    t = log.tick()
+    assert t.kind == "all_clear" and t.announce and t.since == h._since_said
+    assert log.tick() is None  # once
+    clock.advance(1000)
+    assert log.tick() is None
+    assert log.lines == ["down", "all_clear"]
+
+
+def test_a_down_after_a_sent_all_clear_is_always_announced(tmp_path):
+    h, clock = make(tmp_path)  # default cooldown
+    log = Lines(h)
+    log.fail(5)
+    log.ok("route-0", "route-1")
+    clock.advance(300 + 1)
+    log.tick()
+    clock.advance(5)  # far inside the 10 minute cooldown
+    log.fail(5, first=40)
+    assert log.lines == ["down", "all_clear", "down"]
+    log.ok("route-40", "route-41")
+    clock.advance(300 + 1)
+    log.tick()
+    assert log.lines == ["down", "all_clear", "down", "all_clear"]
+
+
+def test_consecutive_down_lines_obey_the_default_cooldown(tmp_path):
+    assert fh.REPOST_COOLDOWN_SECONDS == 600.0
+    h, clock = make(tmp_path)  # the production default
+    log = Lines(h)
+    log.fail(5)
+    log.ok("route-0", "route-1")  # recovered, no line yet
+    clock.advance(30)
+    log.fail(5, first=10)  # down again before any all-clear: the first line still stands
+    assert log.lines == ["down"]
+    log.ok("route-10", "route-11")
+    clock.advance(600 - 100)  # inside the cooldown, re-trip: silent
+    log.fail(5, first=20)
+    assert log.lines == ["down"]
+    log.ok("route-20", "route-21")
+    clock.advance(600 + 1)  # long after the last line, still no all-clear sent
+    log.fail(5, first=30)
+    assert log.lines == ["down", "down"]
 
 
 # ---- recovery -------------------------------------------------------------------
@@ -157,7 +257,7 @@ def test_recovery_needs_two_routes_that_failed_to_work_again(tmp_path):
     assert h.record_success("unaffected-route") is None  # never failed: proves nothing
     assert h.state == fh.STATE_DOWN
     t = h.record_success("route-1")
-    assert t.kind == "recovered" and t.announce and t.error_class == "permission-denied"
+    assert t.kind == "recovered" and not t.announce and t.error_class == "permission-denied"
     assert h.state == fh.STATE_OK
 
 
@@ -304,7 +404,10 @@ def test_fleet_down_survives_a_restart_and_recovers_on_two_working_routes(tmp_pa
     assert h2.state == fh.STATE_DOWN and h2.since == h.since
     assert h2.record_success("a") is None
     t = h2.record_success("b")
-    assert t.kind == "recovered" and t.announce
+    assert t.kind == "recovered" and not t.announce
+    clock.advance(300 + 1)
+    clear = h2.tick()  # the line from before the restart is the last word, so the all-clear is owed
+    assert clear.kind == "all_clear" and clear.announce and clear.since == h.since
 
 
 def test_a_stale_fleet_down_from_a_dead_process_is_not_trusted(tmp_path):
@@ -336,3 +439,54 @@ def test_from_env_reads_threshold_and_path(tmp_path, monkeypatch):
     assert h.path == tmp_path / "fleet-health.json" and h.min_routes == 3 and h.window_seconds == 60
     monkeypatch.setenv("OBS_FLEET_HEALTH_FILE", "")
     assert fh.from_env(tmp_path).path is None
+
+
+# ---- write rate and event-loop ownership ---------------------------------------------
+
+def test_a_finished_turn_does_not_make_the_file_dirty(tmp_path):
+    h, clock = make(tmp_path, heartbeat_seconds=60)
+    assert h.flush()
+    for i in range(50):
+        h.record_success(f"route-{i}")
+        h.record_failure(f"route-{i}", None)
+        h.record_failure("flaky", "permission-denied")
+        clock.advance(0.5)
+    assert not h.needs_flush()  # only a state change or the minute heartbeat writes
+    clock.advance(60)
+    assert h.needs_flush()
+
+
+def test_a_state_change_writes_at_once_and_the_heartbeat_is_the_only_other_write(tmp_path):
+    h, clock = make(tmp_path, heartbeat_seconds=60)
+    h.flush()
+    clock.advance(1)
+    fail(h, 5)
+    assert h.needs_flush()  # trip: immediate
+    h.flush()
+    assert not h.needs_flush()
+    h.record_success("route-0")
+    h.record_success("route-1")  # recovery: immediate
+    assert h.needs_flush()
+    writes = 0
+    for _ in range(300):  # five minutes of 1 s ticks
+        h.tick()
+        if h.needs_flush():
+            h.flush()
+            writes += 1
+        clock.advance(1)
+    assert writes <= 6  # the recovery write plus about one a minute
+
+
+def test_prepare_then_write_elsewhere_matches_flush_and_failure_is_noted_on_the_owner(tmp_path):
+    h, clock = make(tmp_path)
+    data = h.prepare_flush()  # owner thread
+    fh.atomic_write_json(h.path, data)  # any thread
+    assert h.note_write(None) is True
+    assert read(tmp_path)["state"] == "ok"
+    h.record_success("x")
+    clock.advance(1)
+    data = h.prepare_flush()
+    assert h.note_write(OSError(13, "Permission denied")) is False
+    assert not h.needs_flush()  # waits
+    clock.advance(fh.WRITE_RETRY_SECONDS + 1)
+    assert h.needs_flush()

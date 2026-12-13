@@ -996,6 +996,7 @@ class TelegramBot:
             logger.warning("[fleet_health] no state file for this daemon", exc_info=True)
             self._fleet_health = _fleet_health.FleetHealth(None)
         self._fleet_notice_tasks: set[asyncio.Task] = set()
+        self._fleet_flush_running = False
         self._inbox_wake_poll_task: asyncio.Task | None = None
         self._team_worker_records: dict[tuple[str, str], str] = {}
         self._route_inbox_targets: dict[tuple[str, str], TelegramRoute] = {}
@@ -12497,11 +12498,12 @@ class TelegramBot:
                 transition = self._fleet_health.record_success(state.route)
             else:
                 return
-            self._handle_fleet_transition(transition, bot)
+            self._handle_fleet_transition(transition, fallback_bot=bot)
         except Exception:
             logger.warning("[fleet_health] observing a turn failed", exc_info=True)
 
-    def _handle_fleet_transition(self, transition, bot) -> None:
+    def _handle_fleet_transition(self, transition, fallback_bot=None) -> None:
+        """Runs on the event loop only: the detector is never touched from another thread."""
         if transition is not None:
             if transition.kind == "recovered":
                 # Suppression is per topic and ends with the outage: the next error shows again.
@@ -12512,21 +12514,40 @@ class TelegramBot:
                     if transition.kind == "down"
                     else _fleet_health.recovered_message(transition.since)
                 )
-                task = asyncio.create_task(self._post_fleet_notice(text, bot))
+                task = asyncio.create_task(self._post_fleet_notice(text, fallback_bot))
                 self._fleet_notice_tasks.add(task)
                 task.add_done_callback(self._fleet_notice_tasks.discard)
-        if self._fleet_health.needs_flush():
-            flush_task = asyncio.create_task(asyncio.to_thread(self._fleet_health.flush))
+        if self._fleet_health.needs_flush() and not self._fleet_flush_running:
+            self._fleet_flush_running = True
+            flush_task = asyncio.create_task(self._flush_fleet_health())
             self._fleet_notice_tasks.add(flush_task)
             flush_task.add_done_callback(self._fleet_notice_tasks.discard)
 
-    async def _post_fleet_notice(self, text: str, bot) -> None:
-        """One plain line to Daniel's main topic: his private chat with the bot (the host watchdog's too)."""
+    async def _flush_fleet_health(self) -> None:
+        """Build the file content on the loop, write it in a thread, record the outcome on the loop."""
+        try:
+            data = self._fleet_health.prepare_flush()
+            if data is None:
+                return
+            error: BaseException | None = None
+            try:
+                await asyncio.to_thread(_fleet_health.atomic_write_json, self._fleet_health.path, data)
+            except Exception as exc:
+                error = exc
+            self._fleet_health.note_write(error)
+        finally:
+            self._fleet_flush_running = False
+
+    async def _post_fleet_notice(self, text: str, fallback_bot=None) -> None:
+        """One plain line to Daniel's private chat with the bot, the place the host watchdog also
+        writes to (owner decision, obs-89): a group topic can itself be what is failing.
+        Sent through the primary bot; the failing turn's own bot is used only while no primary bot is
+        set yet (a turn before the first inbound update after a start)."""
         raw = os.environ.get("OBS_FLEET_DOWN_CHAT_ID")
         chat_id = int(raw) if raw and raw.strip().lstrip("-").isdigit() else self._config.telegram_principal_user_id
         if raw is not None and not raw.strip():
             chat_id = None  # an explicit empty value turns the notice off (test lanes)
-        bot = bot or self._primary_bot
+        bot = self._primary_bot or fallback_bot
         if chat_id is None or bot is None:
             logger.warning("[fleet_health] no destination for the notice: %s", text)
             return
@@ -13263,7 +13284,7 @@ class TelegramBot:
                 await asyncio.sleep(self._background_poll_seconds)
                 try:
                     # obs-89: heartbeat of the state file, and old failures ageing out of the window.
-                    self._handle_fleet_transition(self._fleet_health.tick(), self._primary_bot)
+                    self._handle_fleet_transition(self._fleet_health.tick())
                 except Exception:
                     logger.warning("[fleet_health] tick failed", exc_info=True)
                 await self._poll_background_queues_once()

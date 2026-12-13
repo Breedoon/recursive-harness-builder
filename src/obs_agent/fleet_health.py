@@ -48,8 +48,12 @@ DEFAULT_MIN_ROUTES = 5
 DEFAULT_WINDOW_SECONDS = 300.0
 # Routes that must have worked again, after failing in this episode, before the all-clear.
 RECOVER_ROUTES = 2
-# A second "fleet down" post within this long of the previous one is not sent (the file still moves).
+# A second "fleet down" line is not sent while the last line Daniel got is already a "fleet down"
+# one, unless this long has passed. A down line that follows a sent all-clear is always sent.
 REPOST_COOLDOWN_SECONDS = 600.0
+# "Working again" is posted only after the fleet has stayed ok this long, so a flap says nothing
+# misleading; a re-trip inside it cancels the pending line.
+RECOVERY_DWELL_SECONDS = 300.0
 HEARTBEAT_SECONDS = 60.0
 # After a failed write (for example while /workspace is unreadable) the next try waits this long.
 WRITE_RETRY_SECONDS = 5.0
@@ -172,7 +176,8 @@ def recovered_message(since_epoch: float) -> str:
 
 @dataclass(frozen=True)
 class Transition:
-    """What a record call changed. ``kind`` is ``down`` or ``recovered``."""
+    """What a call changed. ``kind``: ``down``; ``recovered`` (state back to ok, never announced);
+    ``all_clear`` (the fleet stayed ok for the dwell: the one "working again" line)."""
 
     kind: str
     since: float
@@ -218,6 +223,7 @@ class FleetHealth:
         window_seconds: float = DEFAULT_WINDOW_SECONDS,
         recover_routes: int = RECOVER_ROUTES,
         repost_cooldown_seconds: float = REPOST_COOLDOWN_SECONDS,
+        recovery_dwell_seconds: float = RECOVERY_DWELL_SECONDS,
         heartbeat_seconds: float = HEARTBEAT_SECONDS,
         clock: Callable[[], float] = time.time,
         pid: int | None = None,
@@ -227,6 +233,7 @@ class FleetHealth:
         self.window_seconds = float(window_seconds)
         self.recover_routes = max(int(recover_routes), 1)
         self.repost_cooldown_seconds = float(repost_cooldown_seconds)
+        self.recovery_dwell_seconds = float(recovery_dwell_seconds)
         self.heartbeat_seconds = float(heartbeat_seconds)
         self._clock = clock
         self._pid = os.getpid() if pid is None else pid
@@ -243,8 +250,11 @@ class FleetHealth:
         self._fail_last: dict[object, tuple[float, int]] = {}  # this episode, tripped class only
         self._ok_last: dict[object, int] = {}
         self._restored = False
-        self._announced = False
+        # What Daniel last heard from us: "down", "all_clear" or None, when, and the since in that line.
+        self._last_kind: str | None = None
         self._last_post: float | None = None
+        self._since_said: float | None = None
+        self._pending_clear: float | None = None  # when the state went back to ok, awaiting the dwell
         self._dirty = True
         self._last_flush = 0.0
         self._last_write_error = 0.0
@@ -270,7 +280,9 @@ class FleetHealth:
         self.state = STATE_DOWN
         self._episode_class = self.error_class
         self._restored = True
-        self._announced = True
+        self._last_kind = "down"  # the line from before the restart is the last word
+        self._last_post = self.started
+        self._since_said = self.since
         logger.warning("[fleet_health] restored fleet_down since=%s class=%s", _iso(self.since), self.error_class)
 
     def snapshot(self) -> dict:
@@ -296,27 +308,40 @@ class FleetHealth:
         }
 
     def needs_flush(self) -> bool:
+        """A write is due: immediately after a state change, otherwise one heartbeat per minute."""
         now = self._clock()
-        if now < self._retry_after:
+        if self.path is None or now < self._retry_after:
             return False
         return self._dirty or (now - self._last_flush) >= self.heartbeat_seconds
 
-    def flush(self) -> bool:
-        """Write the state file now. Never raises; a failed write is logged at most once a minute."""
+    def prepare_flush(self) -> dict | None:
+        """Build the next file content. Call on the thread that owns the detector (the event loop);
+        hand the result to :func:`atomic_write_json` anywhere, then report with :meth:`note_write`."""
         self._dirty = False
         self._last_flush = self._clock()
-        if self.path is None:
+        return None if self.path is None else self.snapshot()
+
+    def note_write(self, error: BaseException | None) -> bool:
+        """Record the outcome of a write. A failure stays dirty, retries after 5 s, logs once a minute."""
+        if error is None:
+            return True
+        self._dirty = True
+        self._retry_after = self._last_flush + WRITE_RETRY_SECONDS
+        if self._last_flush - self._last_write_error >= 60.0:
+            self._last_write_error = self._last_flush
+            logger.warning("[fleet_health] state file write failed path=%s: %s", self.path, error)
+        return False
+
+    def flush(self) -> bool:
+        """prepare + write + note in one call, all on the calling thread. Never raises."""
+        data = self.prepare_flush()
+        if data is None:
             return False
         try:
-            atomic_write_json(self.path, self.snapshot())
-            return True
+            atomic_write_json(self.path, data)
         except Exception as exc:
-            self._dirty = True
-            self._retry_after = self._last_flush + WRITE_RETRY_SECONDS
-            if self._last_flush - self._last_write_error >= 60.0:
-                self._last_write_error = self._last_flush
-                logger.warning("[fleet_health] state file write failed path=%s: %s", self.path, exc)
-            return False
+            return self.note_write(exc)
+        return self.note_write(None)
 
     # ------------------------------------------------------------------ detector
     def _prune(self, now: float) -> None:
@@ -352,7 +377,6 @@ class FleetHealth:
             return None
         now = self._clock()
         self.last_failure = now
-        self._dirty = True
         self._failures.setdefault(error_class, {})[route] = now
         self._prune(now)
         if self.state == STATE_DOWN:
@@ -373,10 +397,14 @@ class FleetHealth:
         self._fail_last = {r: (t, 0) for r, t in routes.items()}
         self._ok_last = {}
         self._restored = False
-        announce = self._last_post is None or now - self._last_post >= self.repost_cooldown_seconds
-        self._announced = announce
+        self._pending_clear = None  # a re-trip cancels a "working again" line that was still waiting
+        announce = (
+            self._last_kind != "down"
+            or self._last_post is None
+            or now - self._last_post >= self.repost_cooldown_seconds
+        )
         if announce:
-            self._last_post = now
+            self._last_kind, self._last_post, self._since_said = "down", now, self.since
         self._dirty = True
         logger.error(
             "[fleet_health] FLEET DOWN class=%s routes=%d since=%s announce=%s",
@@ -388,7 +416,6 @@ class FleetHealth:
         """A real model turn on ``route`` finished without error."""
         now = self._clock()
         self.last_success = now
-        self._dirty = True
         if self.state != STATE_DOWN:
             return None
         self._seq += 1
@@ -396,11 +423,17 @@ class FleetHealth:
         return self._maybe_recover(now)
 
     def tick(self) -> Transition | None:
-        """Called periodically: lets old failures age out of the window (and so can recover)."""
+        """Called periodically: lets old failures age out (and so can recover) and, once the fleet
+        has stayed ok for the dwell, returns the single ``all_clear`` that says so."""
         now = self._clock()
         self._prune(now)
         if self.state == STATE_DOWN:
             return self._maybe_recover(now)
+        if self._pending_clear is not None and now - self._pending_clear >= self.recovery_dwell_seconds:
+            self._pending_clear = None
+            since = self._since_said if self._since_said is not None else self.since
+            self._last_kind, self._last_post = "all_clear", now
+            return Transition("all_clear", since, "", 0, True)
         return None
 
     def _maybe_recover(self, now: float) -> Transition | None:
@@ -412,7 +445,7 @@ class FleetHealth:
             worked = sum(1 for r, seq in self._ok_last.items() if r in self._fail_last and seq > self._fail_last[r][1])
         if worked < self.recover_routes or len(self._still_failing(now)) >= self.min_routes:
             return None
-        since, cls, announced = self.since, self._episode_class or "unknown", self._announced
+        since, cls = self.since, self._episode_class or "unknown"
         routes = len(self._ok_last)
         self.state = STATE_OK
         self.since = now
@@ -422,10 +455,10 @@ class FleetHealth:
         self._ok_last = {}
         self._failures.pop(cls, None)  # the per-topic counts of the old episode start over
         self._restored = False
-        self._announced = False
+        self._pending_clear = now if self._last_kind == "down" else None
         self._dirty = True
         logger.warning("[fleet_health] fleet recovered class=%s routes_working=%d", cls, routes)
-        return Transition("recovered", since, cls, routes, announced)
+        return Transition("recovered", since, cls, routes, False)
 
 
 def from_env(state_dir: Path, *, clock: Callable[[], float] = time.time) -> FleetHealth:
