@@ -1002,6 +1002,12 @@ class TelegramBot:
         # sent while the child was busy, owed a callback when the turn that
         # took them ends: (notice, task_id, parent_route).
         self._owed_route_callbacks: dict[TelegramRoute, list[tuple[QueuedMessage, str, TelegramRoute]]] = {}
+        # obs-121.5: who launched each task (wakes later re-point record.parent_route),
+        # and children whose run ended while their own helpers were still working:
+        # child route -> (task id, launcher route). The later turn that ends with no
+        # unfinished helpers sends its result to the launcher.
+        self._task_launch_parent: dict[str, TelegramRoute] = {}
+        self._interim_launchers: dict[TelegramRoute, tuple[str, TelegramRoute]] = {}
         # Opt-in maintenance restart (see obs_agent.maintenance_restart).
         self._maintenance_resume_task: asyncio.Task | None = None
         self._maintenance_restart_requested = False
@@ -2314,6 +2320,8 @@ class TelegramBot:
                 emit_parent_callback=False,
             )
             self._fork_tasks_by_id[record.task_id] = record
+            if record.parent_route != record.child_route:
+                self._task_launch_parent.setdefault(record.task_id, record.parent_route)
             self._team_worker_records[key] = record.task_id
             self._fork_task_by_child_route[child_route] = record.task_id
             child_state.session_manager.set_sdk_env_overrides(
@@ -2409,6 +2417,8 @@ class TelegramBot:
                 if record.team_name and record.agent_name:
                     record.idle_ready = True
             self._fork_tasks_by_id[record.task_id] = record
+            if record.parent_route != record.child_route:
+                self._task_launch_parent.setdefault(record.task_id, record.parent_route)
             self._fork_task_by_child_route[child_route] = record.task_id
             if record.team_name and record.agent_name:
                 child_state.session_manager.set_sdk_env_overrides(
@@ -7525,6 +7535,8 @@ class TelegramBot:
         maintenance snapshots.
         """
         self._superseded_resume_entries.pop(state.route, None)
+        # obs-121.5: a stopped child owes its launcher no later result.
+        self._interim_launchers.pop(state.route, None)
         # vault-gqcu: a stopped agent waits for new input, not for the usage-limit reset.
         self._drop_limit_resume(state.route)
         self._remove_limit_resume_prompts(state)
@@ -8773,7 +8785,14 @@ class TelegramBot:
 
     async def _notify_parent_of_stall(self, record: _ForkTaskRecord, *, stalled: float, busy: float) -> None:
         """Tell the launching parent that its child's open turn has made no progress."""
-        if record.parent_route == record.child_route or not self._owed_callback_deliverable(record):
+        if record.parent_route == record.child_route:
+            # vault-kng7c: a wake re-pointed the record at the child itself; a
+            # launcher still waiting for this child's result is told instead.
+            interim = self._interim_launchers.get(record.child_route)
+            if interim is None or interim[0] != record.task_id:
+                return
+            record = _dc_replace(record, parent_route=interim[1])
+        if not self._owed_callback_deliverable(record):
             return
         parent_state = self._get_state(record.parent_route, create=False)
         if parent_state is None:
@@ -12543,8 +12562,9 @@ class TelegramBot:
             assistant_text=assistant_text,
             now=limit_now,
         )
+        called_back: set[TelegramRoute] = set()
         try:
-            self._fire_owed_route_callbacks(
+            called_back = self._fire_owed_route_callbacks(
                 state,
                 assistant_text=assistant_text,
                 failed=failed,
@@ -12553,6 +12573,18 @@ class TelegramBot:
             )
         except Exception:
             logger.exception("Failed to settle owed parent callbacks route=%s", state.route)
+        try:
+            self._fire_interim_launcher_callback(
+                state,
+                assistant_text=assistant_text,
+                failed=failed,
+                error_text=error_text,
+                fork_turn_task_id=fork_turn_task_id,
+                schedule_turn=triggered_schedule_id is not None,
+                already_called=called_back,
+            )
+        except Exception:
+            logger.exception("Failed to settle launcher callback route=%s", state.route)
         try:
             self._settle_limit_resume(
                 state.route,
@@ -12812,11 +12844,15 @@ class TelegramBot:
         failed: bool,
         error_text: str | None,
         fork_turn_task_id: str | None = None,
-    ) -> None:
-        """obs-121: call back each parent whose queued message this turn took."""
+    ) -> set[TelegramRoute]:
+        """obs-121: call back each parent whose queued message this turn took.
+
+        Returns the parents called back (obs-121.5 does not send them a second one).
+        """
+        called: set[TelegramRoute] = set()
         owed = self._owed_route_callbacks.get(state.route)
         if not owed:
-            return
+            return called
         still_queued = [raw for raw, _held in self._route_kept_items(state)]
         remaining: list[tuple[QueuedMessage, str, TelegramRoute]] = []
         due: dict[TelegramRoute, str] = {}
@@ -12862,6 +12898,7 @@ class TelegramBot:
             )
             try:
                 parent_state.hook_state.enqueue(self._build_fork_task_callback_payload(view))
+                called.add(parent_route)
                 logger.info(
                     "[team_wake] called back parent after the turn that took its message task_id=%s parent=%s",
                     task_id,
@@ -12869,6 +12906,98 @@ class TelegramBot:
                 )
             except Exception:
                 logger.exception("Failed owed parent callback task_id=%s parent=%s", task_id, parent_route)
+        return called
+
+    def _has_unfinished_children(self, route: TelegramRoute) -> bool:
+        """obs-121.5: a task this route launched is still working."""
+        for task_id, launcher in self._task_launch_parent.items():
+            if launcher != route:
+                continue
+            child = self._fork_tasks_by_id.get(task_id)
+            if child is None or child.terminal_request:
+                continue
+            if (child.status or "completed") not in {"completed", "failed", "stopped"}:
+                return True
+        return False
+
+    def _note_interim_launcher(self, record: _ForkTaskRecord) -> None:
+        """obs-121.5: after a task's run ends, remember whether its launcher still waits.
+
+        A run that ends while helpers it launched are still working only told its
+        launcher that it is waiting; the later turn that finishes the work (woken
+        by those helpers) owes the launcher the result.
+        """
+        launcher = record.parent_route
+        if (
+            launcher != record.child_route
+            and record.status == "completed"
+            and record.emit_parent_callback
+            and record.notify_parent_on_completion
+            and self._has_unfinished_children(record.child_route)
+        ):
+            self._interim_launchers[record.child_route] = (record.task_id, launcher)
+            logger.info(
+                "[team_wake] run ended with helpers still working; the turn that finishes calls back the launcher task_id=%s launcher=%s",
+                record.task_id,
+                launcher,
+            )
+        else:
+            self._interim_launchers.pop(record.child_route, None)
+
+    def _fire_interim_launcher_callback(
+        self,
+        state: TelegramSessionState,
+        *,
+        assistant_text: str,
+        failed: bool,
+        error_text: str | None,
+        fork_turn_task_id: str | None,
+        schedule_turn: bool,
+        already_called: set[TelegramRoute],
+    ) -> None:
+        """obs-121.5: the turn that ends a child's helper wait sends its launcher the result."""
+        entry = self._interim_launchers.get(state.route)
+        if entry is None or schedule_turn:
+            return
+        task_id, launcher = entry
+        if fork_turn_task_id == task_id:
+            return  # the task's own run: its finish decides (_note_interim_launcher)
+        if launcher in already_called:
+            self._interim_launchers.pop(state.route, None)
+            return
+        if self._has_unfinished_children(state.route):
+            return  # still waiting on its helpers
+        self._interim_launchers.pop(state.route, None)
+        record = self._fork_tasks_by_id.get(task_id)
+        launcher_state = self._get_state(launcher, create=False)
+        if record is None or launcher_state is None:
+            return
+        if launcher_state.last_bot is None:
+            launcher_state.last_bot = self._bot_for_state(launcher_state)
+        view = _dc_replace(
+            record,
+            parent_route=launcher,
+            status="failed" if failed else "completed",
+            result_text=assistant_text or None,
+            error=error_text if failed else None,
+            tool_use_id=None,
+            child_completion_message_id=None,
+            usage_total_tokens=None,
+            usage_tool_uses=None,
+            usage_duration_ms=None,
+        )
+        if not self._owed_callback_deliverable(view):
+            return
+        try:
+            launcher_state.hook_state.enqueue(self._build_fork_task_callback_payload(view))
+            logger.info(
+                "[team_wake] called back launcher after the child finished its helper wait task_id=%s launcher=%s",
+                task_id,
+                launcher,
+            )
+        except Exception:
+            logger.exception("Failed launcher callback task_id=%s launcher=%s", task_id, launcher)
+
 
     def _load_limit_resumes(self) -> None:
         """vault-gqcu: pending resumes survive a restart (they are idle routes, not in the marker)."""
@@ -15827,6 +15956,7 @@ class TelegramBot:
             notify_parent_on_completion=self._coerce_fork_flag(args.get("notify_parent_on_completion")),
         )
         self._fork_tasks_by_id[task_id] = record
+        self._task_launch_parent[task_id] = record.parent_route
         self._fork_task_by_child_route[child_route] = task_id
         self._register_team_worker_record(record)
         self._record_launch_attempt(record, args, launch_kind="fork" if is_fork else "new")
@@ -16022,6 +16152,8 @@ class TelegramBot:
             self._persist_task_handle_record(record)
             self._fork_task_by_child_route.pop(record.child_route, None)
             return
+
+        self._note_interim_launcher(record)
 
         parent_callback_link: str | None = None
         child_terminal_link: str | None = None
