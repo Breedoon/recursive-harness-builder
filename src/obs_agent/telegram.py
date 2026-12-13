@@ -88,6 +88,7 @@ from obs_agent import cache_gate as _cache_gate
 from obs_agent import freeze_guard as _freeze_guard
 from obs_agent import credit_limit as _credit_limit
 from obs_agent import fork_model as _fork_model
+from obs_agent import fleet_health as _fleet_health
 from obs_agent import r38_gate as _r38
 from obs_agent.telegram_ingest import TelegramInboundNormalizer
 from obs_agent.telegram_state_store import TelegramStateStore
@@ -1044,6 +1045,15 @@ class TelegramBot:
         # attempt monotonic time). A run that fails the same way every time
         # (torn transcript, vault-qjit) must not retry every poll tick.
         self._auto_delivery_backoff: dict[TelegramRoute, tuple[int, float]] = {}
+        # obs-89: the same infrastructure error on several routes at once is one fleet-down
+        # notice to Daniel and a state file the host watchdog reads, not one raw error per topic.
+        try:
+            self._fleet_health = _fleet_health.from_env(self._state_dir())
+        except Exception:
+            logger.warning("[fleet_health] no state file for this daemon", exc_info=True)
+            self._fleet_health = _fleet_health.FleetHealth(None)
+        self._fleet_notice_tasks: set[asyncio.Task] = set()
+        self._fleet_flush_running = False
         self._inbox_wake_poll_task: asyncio.Task | None = None
         self._team_worker_records: dict[tuple[str, str], str] = {}
         self._route_inbox_targets: dict[tuple[str, str], TelegramRoute] = {}
@@ -11955,6 +11965,7 @@ class TelegramBot:
         captured_text_parts: list[str] = []
         failed = False
         error_text: str | None = None
+        caught_exc: BaseException | None = None
         state.busy = True
         state.hook_state.execution_active = True
         superseded = self._pending_resume_entries.pop(state.route, None) or self._superseded_resume_entries.get(
@@ -12399,6 +12410,7 @@ class TelegramBot:
                 error_detail = error_detail[:200] + "..."
             failed = True
             error_text = error_detail
+            caught_exc = exc
 
             if quiet_error:
                 logger.warning("[run_and_send] repeat failure, error message suppressed route=%s", state.route)
@@ -12603,11 +12615,121 @@ class TelegramBot:
             )
         except Exception:
             logger.exception("Failed to settle limit resume route=%s", state.route)
+        self._observe_fleet_turn(
+            state=state,
+            bot=bot,
+            failed=failed,
+            error_text=error_text,
+            exc=caught_exc,
+            real_turn=turn_count > 0,
+            skip=(
+                self._maintenance_restart_requested
+                or state.hook_state.stop_latched_at is not None
+                or interrupt_discarded_count is not None
+            ),
+        )
         return _RunOutcome(
             assistant_text=assistant_text,
             failed=failed,
             error=error_text,
         )
+
+    # ------------------------------------------------------------------
+    # obs-89: fleet-down signal
+    # ------------------------------------------------------------------
+    def _observe_fleet_turn(
+        self,
+        *,
+        state: TelegramSessionState,
+        bot,
+        failed: bool,
+        error_text: str | None,
+        exc: BaseException | None,
+        real_turn: bool,
+        skip: bool,
+    ) -> None:
+        """Feed one finished route turn to the fleet-down detector. Never raises, never blocks the turn."""
+        try:
+            if skip:
+                return
+            if failed:
+                transition = self._fleet_health.record_failure(
+                    state.route, _fleet_health.classify_error(error_text, exc)
+                )
+            elif real_turn:
+                transition = self._fleet_health.record_success(state.route)
+            else:
+                return
+            self._handle_fleet_transition(transition, fallback_bot=bot)
+        except Exception:
+            logger.warning("[fleet_health] observing a turn failed", exc_info=True)
+
+    def _handle_fleet_transition(self, transition, fallback_bot=None) -> None:
+        """Runs on the event loop only: the detector is never touched from another thread."""
+        if transition is not None:
+            if transition.kind == "recovered":
+                # Suppression is per topic and ends with the outage: the next error shows again.
+                self._auto_delivery_backoff.clear()
+            if self._fleet_health.needs_flush() and not self._fleet_flush_running:
+                # first: the file records what is about to be said before the line goes out
+                self._fleet_flush_running = True
+                flush_task = asyncio.create_task(self._flush_fleet_health())
+                self._fleet_notice_tasks.add(flush_task)
+                flush_task.add_done_callback(self._fleet_notice_tasks.discard)
+            if transition.announce:
+                text = (
+                    _fleet_health.down_message(transition.since)
+                    if transition.kind == "down"
+                    else _fleet_health.recovered_message(transition.since)
+                )
+                task = asyncio.create_task(self._post_fleet_notice(text, fallback_bot))
+                self._fleet_notice_tasks.add(task)
+                task.add_done_callback(self._fleet_notice_tasks.discard)
+        if self._fleet_health.needs_flush() and not self._fleet_flush_running:
+            self._fleet_flush_running = True
+            flush_task = asyncio.create_task(self._flush_fleet_health())
+            self._fleet_notice_tasks.add(flush_task)
+            flush_task.add_done_callback(self._fleet_notice_tasks.discard)
+
+    async def _flush_fleet_health(self) -> None:
+        """Build the file content on the loop, write it in a thread, record the outcome on the loop."""
+        try:
+            data = self._fleet_health.prepare_flush()
+            if data is None:
+                return
+            error: BaseException | None = None
+            try:
+                await asyncio.to_thread(_fleet_health.atomic_write_json, self._fleet_health.path, data)
+            except Exception as exc:
+                error = exc
+            self._fleet_health.note_write(error)
+        finally:
+            self._fleet_flush_running = False
+
+    async def _post_fleet_notice(self, text: str, fallback_bot=None) -> None:
+        """One plain line to Daniel's private chat with the bot, the place the host watchdog also
+        writes to (owner decision, obs-89): a group topic can itself be what is failing.
+        Sent through the primary bot; the failing turn's own bot is used only while no primary bot is
+        set yet (a turn before the first inbound update after a start)."""
+        raw = os.environ.get("OBS_FLEET_DOWN_CHAT_ID")
+        chat_id = int(raw) if raw and raw.strip().lstrip("-").isdigit() else self._config.telegram_principal_user_id
+        if raw is not None and not raw.strip():
+            chat_id = None  # an explicit empty value turns the notice off (test lanes)
+        bot = self._primary_bot or fallback_bot
+        if chat_id is None or bot is None:
+            logger.warning("[fleet_health] no destination for the notice: %s", text)
+            return
+        try:
+            await self._send_system_message(
+                route=TelegramRoute(chat_id=int(chat_id), thread_id=None),
+                bot=bot,
+                text=text,
+                disable_notification=False,
+                max_attempts=5,
+            )
+            logger.warning("[fleet_health] notice sent: %s", text)
+        except Exception:
+            logger.warning("[fleet_health] notice could not be sent: %s", text, exc_info=True)
 
     @staticmethod
     def _telegram_sender_label(user: Any) -> str:
@@ -13456,6 +13578,11 @@ class TelegramBot:
         while True:
             try:
                 await asyncio.sleep(self._background_poll_seconds)
+                try:
+                    # obs-89: heartbeat of the state file, and old failures ageing out of the window.
+                    self._handle_fleet_transition(self._fleet_health.tick())
+                except Exception:
+                    logger.warning("[fleet_health] tick failed", exc_info=True)
                 await self._poll_background_queues_once()
             except asyncio.CancelledError:
                 break

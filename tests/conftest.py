@@ -186,6 +186,13 @@ def _teams_isolated_home(tmp_path_factory) -> Path:
 
 
 @pytest.fixture(autouse=True)
+def _no_production_fleet_health_file(monkeypatch):
+    """obs-89: a TelegramBot built by a test must not write the production fleet-health file."""
+    monkeypatch.setenv("OBS_FLEET_HEALTH_FILE", "")
+    monkeypatch.setenv("OBS_FLEET_DOWN_CHAT_ID", "")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_teams_home(request, _teams_isolated_home, monkeypatch):
     """Point Path.home() at the teams-isolated home so team dirs never land in the real one.
 
