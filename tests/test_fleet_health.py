@@ -490,3 +490,91 @@ def test_prepare_then_write_elsewhere_matches_flush_and_failure_is_noted_on_the_
     assert not h.needs_flush()  # waits
     clock.advance(fh.WRITE_RETRY_SECONDS + 1)
     assert h.needs_flush()
+
+
+# ---- restarts: what Daniel was last told survives ---------------------------------------
+
+def restart(tmp_path, clock, seconds):
+    clock.advance(seconds)
+    return fh.FleetHealth(tmp_path / "fleet-health.json", clock=clock)
+
+
+def test_the_file_says_whether_a_failing_line_is_owed_its_working_again(tmp_path):
+    h, clock = make(tmp_path)
+    assert read_after_flush(h, tmp_path)["owes_all_clear"] is False
+    fail(h, 5)
+    data = read_after_flush(h, tmp_path)
+    assert data["owes_all_clear"] is True and data["since_said_epoch"] == h.since
+    h.record_success("route-0"); h.record_success("route-1")
+    assert read_after_flush(h, tmp_path)["owes_all_clear"] is True  # recovered, line still owed
+    clock.advance(301)
+    assert h.tick().kind == "all_clear"
+    assert read_after_flush(h, tmp_path)["owes_all_clear"] is False
+
+
+def test_restart_during_the_dwell_resumes_it_and_sends_working_again_once(tmp_path):
+    h, clock = make(tmp_path)
+    log = Lines(h)
+    log.fail(5)
+    log.ok("route-0", "route-1")  # ok again, dwell running
+    h.flush()
+    h2 = restart(tmp_path, clock, 120)  # OBS restarts two minutes later
+    log2 = Lines(h2)
+    assert h2.state == fh.STATE_OK
+    assert log2.tick() is None
+    clock.advance(299)
+    assert log2.tick() is None
+    clock.advance(2)
+    t = log2.tick()
+    assert t.kind == "all_clear" and t.announce and t.since == h.since
+    assert log2.lines == ["all_clear"] and log2.tick() is None  # no second failing line, one all-clear
+    assert read_after_flush(h2, tmp_path)["owes_all_clear"] is False
+    h3 = restart(tmp_path, clock, 10)  # and another restart owes nothing
+    clock.advance(1000)
+    assert h3.tick() is None
+
+
+def test_restart_during_the_dwell_then_a_trip_keeps_quiet_and_clears_once_at_the_end(tmp_path):
+    h, clock = make(tmp_path)
+    Lines(h).fail(5)
+    h.record_success("route-0"); h.record_success("route-1")
+    h.flush()
+    h2 = restart(tmp_path, clock, 60)
+    log2 = Lines(h2)
+    log2.fail(5, first=30)  # the fleet trips again: the episode is still open
+    assert h2.state == fh.STATE_DOWN and log2.lines == []  # no duplicate "failing"
+    log2.ok("route-30", "route-31")
+    clock.advance(301)
+    assert log2.tick().kind == "all_clear"
+    assert log2.lines == ["all_clear"]
+
+
+def test_restart_while_down_sends_no_second_failing_line_and_clears_once(tmp_path):
+    h, clock = make(tmp_path)
+    Lines(h).fail(5)
+    h.flush()
+    h2 = restart(tmp_path, clock, 90)
+    log2 = Lines(h2)
+    assert h2.state == fh.STATE_DOWN
+    log2.fail(6, first=50)  # keeps failing after the restart
+    assert log2.lines == []
+    log2.ok("route-50", "route-51", "route-52")
+    clock.advance(301)
+    assert log2.tick().kind == "all_clear" and log2.lines == ["all_clear"]
+
+
+def test_a_file_from_before_this_field_still_restores_a_down_episode(tmp_path):
+    h, clock = make(tmp_path)
+    fail(h, 5)
+    data = h.snapshot()
+    del data["owes_all_clear"], data["since_said_epoch"]
+    fh.atomic_write_json(tmp_path / "fleet-health.json", data)
+    h2 = restart(tmp_path, clock, 30)
+    assert h2.state == fh.STATE_DOWN and h2._last_kind == "down" and h2._since_said == h.since
+
+
+def test_nothing_owed_means_a_clean_start(tmp_path):
+    h, clock = make(tmp_path)
+    h.flush()
+    h2 = restart(tmp_path, clock, 10)
+    assert h2._pending_clear is None and h2._last_kind is None

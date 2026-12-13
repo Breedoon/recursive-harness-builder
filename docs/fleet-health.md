@@ -81,12 +81,16 @@ the same directory, fsync, `os.replace`, mode 0644), so a reader sees the old fi
  "updated": "2026-11-10T15:01:00Z",     // heartbeat, at most 60 s old while OBS runs
  "updated_epoch": 1789052460.0,
  "started": "2026-11-10T14:00:00Z",     // this OBS process
- "pid": 12345
+ "pid": 12345,
+ "owes_all_clear": true,                // a "failing" line was sent and no "working again" line yet
+ "since_said_epoch": 1789052126.0       // the since in that failing line
 }
 ```
 
-A `fleet_down` in the file survives an OBS restart for up to 6 hours, so the first recovery after a
-restart still posts its line.
+A `fleet_down` in the file survives an OBS restart for up to 6 hours. Separately, `owes_all_clear`
+survives any restart (no age limit): after a restart the 5-minute ok dwell starts again and "working
+again" is sent when it completes, with no second "failing" line for the same outage; if the fleet
+trips again meanwhile the episode stays open and the one "working again" comes at its end.
 
 ## Host watchdog (`obs-fleetwatch`)
 

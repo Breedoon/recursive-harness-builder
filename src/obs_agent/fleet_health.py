@@ -263,27 +263,46 @@ class FleetHealth:
 
     # ------------------------------------------------------------------ persistence
     def _restore(self) -> None:
-        """Carry a fleet_down across an OBS restart, so the first recovery after it still says so."""
+        """Carry what Daniel was last told across an OBS restart.
+
+        A ``fleet_down`` is trusted for a few hours. Independently of the state, a file that says a
+        "failing" line was sent without a later "working again" (``owes_all_clear``) keeps that debt:
+        the 5-minute ok dwell restarts from this start and the line is sent when it completes, and a
+        second "failing" line is not sent for the same outage.
+        """
         if self.path is None:
             return
         try:
             data = json.loads(self.path.read_text())
-            if data.get("state") != STATE_DOWN:
-                return
-            updated = float(data["updated_epoch"])
-            if self.started - updated > RESTORE_MAX_AGE_SECONDS:
-                return
-            self.since = float(data["since_epoch"])
-            self.error_class = str(data.get("error_class") or "unknown")
+            state = data.get("state")
+            owes = bool(data.get("owes_all_clear", state == STATE_DOWN))
+            said = data.get("since_said_epoch")
+            if state == STATE_DOWN:
+                updated = float(data["updated_epoch"])
+                if self.started - updated > RESTORE_MAX_AGE_SECONDS:
+                    state = None
+                else:
+                    self.since = float(data["since_epoch"])
+                    self.error_class = str(data.get("error_class") or "unknown")
+            if said is not None:
+                said = float(said)
         except (OSError, ValueError, KeyError, TypeError):
             return
-        self.state = STATE_DOWN
-        self._episode_class = self.error_class
-        self._restored = True
-        self._last_kind = "down"  # the line from before the restart is the last word
-        self._last_post = self.started
-        self._since_said = self.since
-        logger.warning("[fleet_health] restored fleet_down since=%s class=%s", _iso(self.since), self.error_class)
+        if owes and said is None and state == STATE_DOWN:
+            said = self.since
+        if state == STATE_DOWN:
+            self.state = STATE_DOWN
+            self._episode_class = self.error_class
+            self._restored = True
+            logger.warning("[fleet_health] restored fleet_down since=%s class=%s", _iso(self.since), self.error_class)
+        if owes and said is not None:
+            self._last_kind = "down"  # the "failing" line from before the restart is still the last word
+            self._last_post = self.started
+            self._since_said = said
+            if self.state == STATE_OK:
+                self._pending_clear = self.started  # the ok dwell starts again from this start
+                logger.warning("[fleet_health] restored: a failing line is owed its working-again line")
+            self._dirty = True
 
     def snapshot(self) -> dict:
         """The state file's content (schema in docs/fleet-health.md)."""
@@ -305,6 +324,8 @@ class FleetHealth:
             "updated_epoch": round(now, 3),
             "started": _iso(self.started),
             "pid": self._pid,
+            "owes_all_clear": self._last_kind == "down",
+            "since_said_epoch": None if self._since_said is None else round(self._since_said, 3),
         }
 
     def needs_flush(self) -> bool:
@@ -433,6 +454,7 @@ class FleetHealth:
             self._pending_clear = None
             since = self._since_said if self._since_said is not None else self.since
             self._last_kind, self._last_post = "all_clear", now
+            self._dirty = True
             return Transition("all_clear", since, "", 0, True)
         return None
 
