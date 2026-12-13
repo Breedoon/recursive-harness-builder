@@ -934,3 +934,47 @@ def test_state_store_round_trips_completion_notice_opt_out(tmp_path):
     assert rows["quiet"].notify_parent_on_completion is False
     assert rows["default"].notify_parent_on_completion is True
     store.close()
+
+
+def test_route_prune_keeps_rows_where_the_route_is_only_the_parent(tmp_path):
+    """vault-d66u: a parent's reset or topic loss must not delete its live children's rows."""
+    store = TelegramStateStore(tmp_path / "telegram-state.sqlite3")
+    store.initialize()
+
+    def _row(task_id, parent_thread, child_thread):
+        store.upsert_task_handle_state(
+            task_id=task_id,
+            parent_chat_id=-1003,
+            parent_thread_id=parent_thread,
+            parent_session_id_at_launch="sid-p",
+            parent_source_uuid="uuid-p",
+            child_chat_id=-1003,
+            child_thread_id=child_thread,
+            child_session_id="sid-" + task_id,
+            description="Worker",
+            status="launched",
+            is_fork=False,
+            launch_tool_name="AgentTask",
+            team_name="team",
+            agent_name=task_id,
+            idle_ready=False,
+            terminal_request=None,
+            result_text=None,
+            error=None,
+            timeout_ms=None,
+            max_turns=None,
+            launch_parent_message_id=None,
+            launch_child_message_id=None,
+            child_completion_message_id=None,
+            parent_callback_message_id=None,
+            created_at=1.0,
+            completed_at=None,
+        )
+
+    _row("parent-own", 10, 100)   # the parent route's own task row (child topic 100)
+    _row("child-a", 100, 200)     # launched by route 100
+    _row("child-b", 100, 300)
+    deleted = store.delete_task_handle_states_for_route(chat_id=-1003, thread_id=100)
+    assert deleted == ["parent-own"]
+    remaining = sorted(row.task_id for row in store.load_snapshot().task_handle_states)
+    assert remaining == ["child-a", "child-b"]

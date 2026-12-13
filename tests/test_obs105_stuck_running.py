@@ -102,6 +102,8 @@ async def test_quiet_hang_is_shown_stalled_and_parent_is_told_once(stalled_child
     status = _team_status(bot, rec.task_id)
     assert status["runtime_status"] == "stalled"
     assert status["stalled_since"] == 1000.0
+    # vault-kng7c (2): stalled is not running; the agent only holds its route.
+    assert status["running"] is False and status["holds_route"] is True
     assert parent.hook_state.message_queue.qsize() == 1
     payload = parent.hook_state.message_queue.get_nowait()
     assert "<status>stalled</status>" in payload and rec.task_id in payload
