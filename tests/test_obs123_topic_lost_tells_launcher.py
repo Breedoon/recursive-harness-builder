@@ -71,3 +71,36 @@ async def test_a_launchers_own_topic_loss_tells_nobody_about_itself(config):
     bot, launcher, child, rec = _setup(config)
     assert bot._launchers_of_child_route(launcher) == []
     await bot.shutdown()
+
+
+async def test_finished_run_is_not_reported_as_failed(config):
+    bot, launcher, child, rec = _setup(config)
+    rec.status = "completed"  # it already reported to its launcher
+    assert bot._launchers_of_child_route(child) == []
+    await bot.shutdown()
+
+
+async def test_launcher_still_waiting_on_a_later_result_is_told(config):
+    bot, launcher, child, rec = _setup(config)
+    rec.status = "completed"
+    bot._interim_launchers[child] = (rec.task_id, launcher)  # obs-121.5 wait
+    assert bot._launchers_of_child_route(child) == [(rec, launcher)]
+    await bot.shutdown()
+
+
+async def test_one_notice_per_launcher_and_its_name_skips_the_bounce(config):
+    bot, launcher, child, rec = _setup(config)
+    old = _ForkTaskRecord(
+        task_id="task-old", parent_route=launcher, parent_session_id_at_launch="s", parent_source_uuid="u",
+        child_route=child, child_session_id="s2", prompt="go", description="Old", team_name="t",
+        agent_name="worker", is_fork=False, status="launched",
+    )
+    bot._fork_tasks_by_id[old.task_id] = old
+    bot._task_launch_parent[old.task_id] = launcher
+    bot._route_inbox_target_keys_by_route[launcher] = ("t", "boss")
+    waiting = bot._launchers_of_child_route(child)
+    await bot._drop_route_state(child, terminal_status="failed")
+    told = bot._tell_launchers_topic_lost(waiting)
+    assert len(_queued(bot, launcher)) == 1
+    assert told == {"boss"}
+    await bot.shutdown()

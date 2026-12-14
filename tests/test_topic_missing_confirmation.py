@@ -88,4 +88,4 @@ async def test_persistently_missing_topic_still_drops_route(config):
     assert sent is None
     assert primary.send_message.await_count == 3
     bot._drop_route_state.assert_awaited_once_with(_ROUTE, terminal_status="failed")
-    bot._send_bounce_backs_for_dead_agent.assert_awaited_once_with(_ROUTE)
+    bot._send_bounce_backs_for_dead_agent.assert_awaited_once_with(_ROUTE, skip_senders=set())
