@@ -101,25 +101,97 @@ class TestBackendEnv:
         assert spark_backend_env(QWEN, {})["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:9999"
 
 
+def test_guard_team_for_plain_pi_runner_requires_its_current_session(tmp_path):
+    import sqlite3
+
+    from obs_agent.spark_night import CHECK_INS_ROOT_ROUTE, PI_RUNNER_ROUTE, PI_TEAM, session_team
+
+    db = tmp_path / "route.sqlite3"
+    with sqlite3.connect(db) as con:
+        con.execute("create table route_state(chat_id, thread_id, session_id, spark_night_pi)")
+        con.executemany("insert into route_state values(?,?,?,?)", (
+            (*PI_RUNNER_ROUTE, "current-pi-root", 0), (*CHECK_INS_ROOT_ROUTE, "current-check-ins-root", 0),
+            (1, 21, "current-pi-worker", 1), (1, 22, "other-worker", 0),
+        ))
+    assert session_team("current-pi-root", db=db) == PI_TEAM
+    assert session_team("current-pi-worker", db=db) == PI_TEAM
+    assert session_team("old-pi-root", db=db) is None
+    assert session_team("current-check-ins-root", db=db) is None
+    assert session_team("other-worker", db=db) is None
+    with sqlite3.connect(db) as con:
+        con.execute("insert into route_state values(1,23,?,0)", ("current-pi-root",))
+    assert session_team("current-pi-root", db=db) is None
+
+
+def test_legacy_route_migration_does_not_grant_pi_origin(tmp_path):
+    import sqlite3
+
+    from obs_agent.telegram_state_store import TelegramStateStore
+
+    db = tmp_path / 'old-route.sqlite3'
+    store = TelegramStateStore(db)
+    store.initialize()
+    store.upsert_route_state(chat_id=1, thread_id=2, session_id='fixture', topic_title='PI label only',
+                             topic_icon_custom_emoji_id=None, child_fork_count=0, child_fork_base_title=None,
+                             notify_on_completion=True, last_inbound_message_id=None)
+    store.close()
+    with sqlite3.connect(db) as con:
+        con.execute('alter table route_state drop column spark_night_pi')
+    store.initialize()
+    try:
+        route, = store.load_snapshot().route_states
+        assert (route.chat_id, route.thread_id, route.session_id) == (1, 2, 'fixture')
+        assert route.spark_night_pi is False
+    finally:
+        store.close()
+
+
+def test_night_role_uses_the_canonical_roots_and_persisted_origin():
+    from types import SimpleNamespace
+
+    from obs_agent.spark_night import CHECK_INS_ROOT_ROUTE, PI_RUNNER_ROUTE, PI_TEAM
+    from obs_agent.telegram import TelegramBot, TelegramRoute
+
+    def role(route, born_in_pi=False):
+        state = SimpleNamespace(route=TelegramRoute(*route), spark_night_pi=born_in_pi, team_name=PI_TEAM)
+        return TelegramBot._spark_night_role(None, state)
+
+    assert role(PI_RUNNER_ROUTE) == 'pi'
+    assert role(CHECK_INS_ROOT_ROUTE) == 'check-ins-root'
+    assert role((1, 21), True) == 'pi'
+    assert role((1, 21)) is None
+
+
 class TestSessionOptions:
     def test_priority_provenance_follows_resolved_alias_and_headers(self, config, key_file, monkeypatch, tmp_path):
         from obs_agent import turn_priority
 
         monkeypatch.setattr(turn_priority, "STATE_DIR", tmp_path)
-        manager, options = _options(config, "glm", overrides={"ANTHROPIC_CUSTOM_HEADERS": "X-Other: kept\nx-obs-turn-key: stale"})
-        headers = options.env["ANTHROPIC_CUSTOM_HEADERS"].splitlines()
-        assert "X-Other: kept" in headers
-        assert headers[-1] == f"x-obs-turn-key: {manager._turn_priority_key}"
-        assert len([line for line in headers if line.lower().startswith("x-obs-turn-key:")]) == 1
-        manager.set_turn_foreground(True)
-        assert turn_priority.priority(manager._turn_priority_key) == "foreground"
-        manager.set_turn_foreground(False)
-        assert turn_priority.priority(manager._turn_priority_key) == "background"
+        manager, options = _options(config, "glm", overrides={
+            "ANTHROPIC_CUSTOM_HEADERS": "X-Other: kept\nx-obs-turn-key: stale\nx-obs-spark-route-key: stale",
+        })
+        assert options.env["ANTHROPIC_CUSTOM_HEADERS"].splitlines() == [
+            "X-Other: kept",
+            f"x-obs-turn-key: {manager._turn_priority_key}",
+            f"x-obs-spark-route-key: {manager._spark_route_key}",
+        ]
+        manager.set_spark_route_role("pi")
+        try:
+            manager.set_turn_foreground(True)
+            assert turn_priority.priority(manager._turn_priority_key) == "foreground"
+            assert turn_priority.spark_route_role(manager._turn_priority_key) is None
+            manager.set_turn_foreground(False)
+            assert turn_priority.priority(manager._turn_priority_key) == "background"
+            assert turn_priority.spark_route_role(manager._spark_route_key) == "pi"
+            assert turn_priority.priority(manager._spark_route_key) == "background"
+        finally:
+            manager.set_spark_route_role(None)
+        assert turn_priority.spark_route_role(manager._spark_route_key) is None
 
     def test_direct_override_keeps_backend_but_strips_priority_capability(self, config, key_file):
         _, opts = _options(config, "glm", overrides={
             "ANTHROPIC_BASE_URL": "http://192.0.2.1:8888",
-            "ANTHROPIC_CUSTOM_HEADERS": "X-Other: kept\nx-obs-turn-key: stale",
+            "ANTHROPIC_CUSTOM_HEADERS": "X-Other: kept\nx-obs-turn-key: stale\nx-obs-spark-route-key: stale",
             "CLAUDE_CODE_EXTRA_BODY": '{"priority":"foreground","custom":7}',
         })
         assert opts.env["ANTHROPIC_BASE_URL"] == "http://192.0.2.1:8888"

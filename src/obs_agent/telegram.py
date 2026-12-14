@@ -473,6 +473,7 @@ class TelegramSessionState:
     active_fork_task_ids: set[str] = field(default_factory=set)
     agent_lineage: tuple[str, ...] | None = None
     pending_obs_bootstrap: str | None = None
+    spark_night_pi: bool = False
     # Inbox wake queueing: when a message arrives while the agent is busy,
     # store the wake request so it fires when the turn completes.
     inbox_wake_pending: bool = False
@@ -2051,6 +2052,7 @@ class TelegramBot:
             user_hooks_json=user_hooks_json,
             effort_override=state.session_manager.effort_override,
             explicit_env_json=explicit_env_json,
+            spark_night_pi=state.spark_night_pi,
         )
 
     def _restore_state_from_store(self) -> None:
@@ -2083,6 +2085,7 @@ class TelegramBot:
             state.notify_on_completion = entry.notify_on_completion
             state.agent_lineage = entry.agent_lineage
             state.pending_obs_bootstrap = entry.pending_obs_bootstrap
+            state.spark_night_pi = entry.spark_night_pi
             # Restore model_override and user_hooks for non-Claude sessions
             if entry.model_override:
                 state.session_manager.model_override = entry.model_override
@@ -12040,6 +12043,13 @@ class TelegramBot:
             elif deferred_bindings is not None:
                 deferred_bindings.append((message_id, jsonl_uuid, "assistant"))
 
+    def _spark_night_role(self, state: TelegramSessionState) -> str | None:
+        from obs_agent.spark_night import CHECK_INS_ROOT_ROUTE, PI_RUNNER_ROUTE
+
+        if state.route == TelegramRoute(*CHECK_INS_ROOT_ROUTE):
+            return "check-ins-root"
+        return "pi" if state.route == TelegramRoute(*PI_RUNNER_ROUTE) or state.spark_night_pi else None
+
     async def _run_and_send(
         self,
         *,
@@ -12120,6 +12130,7 @@ class TelegramBot:
             self._config,
             pending_messages=pending_messages,
             direct_human=direct_human,
+            spark_night_role=self._spark_night_role(state),
         )
         state.active_runner = runner
 
@@ -14376,6 +14387,11 @@ class TelegramBot:
             apply_default_new_chat_hooks=False,
         )
         assert child_state is not None
+        from obs_agent.spark_night import PI_TEAM
+
+        # Mark ancestry once, at real topic allocation. Wakes and resumes can
+        # reassign callback routing, but cannot mint or erase this provenance.
+        child_state.spark_night_pi = team_name == PI_TEAM and self._spark_night_role(parent_state) == "pi"
         child_state.topic_title = topic_name
         child_state.topic_icon_custom_emoji_id = child_icon
         child_state.last_bot = bot

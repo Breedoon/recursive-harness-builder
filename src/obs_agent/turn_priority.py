@@ -11,6 +11,8 @@ import secrets
 from pathlib import Path
 
 HEADER = "x-obs-turn-key"
+SPARK_ROUTE_HEADER = "x-obs-spark-route-key"
+_SPARK_ROLES = ("pi", "check-ins-root")
 STATE_DIR = Path(os.environ.get("OBS_TURN_PRIORITY_DIR", "/workspace/runtime/state/obs-turn-priority"))
 _KEY = re.compile(r"[0-9a-f]{32}\Z")
 _LEASES: dict[str, int] = {}
@@ -23,6 +25,16 @@ def _process_start(pid: int) -> str:
 
 def set_foreground(key: str, foreground: bool) -> None:
     """Publish only active foreground turns; absent or invalid means background."""
+    _set_lease(key, f"obs-turn-{key}" if foreground else None)
+
+
+def set_spark_route_role(key: str, role: str | None) -> None:
+    if role is not None and role not in _SPARK_ROLES:
+        raise ValueError("unknown Spark route role")
+    _set_lease(key, f"obs-spark-{role}-{key}" if role is not None else None)
+
+
+def _set_lease(key: str, name: str | None) -> None:
     if not _KEY.fullmatch(key):
         return
     path = STATE_DIR / key
@@ -30,7 +42,7 @@ def set_foreground(key: str, foreground: bool) -> None:
     old = _LEASES.pop(key, None)
     if old is not None:
         os.close(old)
-    if not foreground:
+    if name is None:
         try:
             path.unlink(missing_ok=True)
         except OSError:
@@ -41,7 +53,7 @@ def set_foreground(key: str, foreground: bool) -> None:
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         pid = os.getpid()
-        fd = os.memfd_create(f"obs-turn-{key}", os.MFD_CLOEXEC)
+        fd = os.memfd_create(name, os.MFD_CLOEXEC)
         temporary.write_text(json.dumps({"pid": pid, "start": _process_start(pid), "fd": fd}))
         os.replace(temporary, path)
         _LEASES[key], fd = fd, None
@@ -56,17 +68,25 @@ def set_foreground(key: str, foreground: bool) -> None:
             pass
 
 
-def priority(key: str | None) -> str:
+def _lease_link(key: str | None) -> str | None:
     if not isinstance(key, str) or not _KEY.fullmatch(key):
-        return "background"
+        return None
     try:
         record = json.loads((STATE_DIR / key).read_text())
         pid, fd = record["pid"], record["fd"]
         if not isinstance(pid, int) or pid <= 0 or not isinstance(fd, int) or fd < 0:
-            return "background"
+            return None
         if record["start"] != _process_start(pid):
-            return "background"
-        link = os.readlink(f"/proc/{pid}/fd/{fd}")
-        return "foreground" if link == f"/memfd:obs-turn-{key} (deleted)" else "background"
+            return None
+        return os.readlink(f"/proc/{pid}/fd/{fd}")
     except (OSError, ValueError, TypeError, KeyError, IndexError):
-        return "background"
+        return None
+
+
+def priority(key: str | None) -> str:
+    return "foreground" if _lease_link(key) == f"/memfd:obs-turn-{key} (deleted)" else "background"
+
+
+def spark_route_role(key: str | None) -> str | None:
+    link = _lease_link(key)
+    return next((role for role in _SPARK_ROLES if link == f"/memfd:obs-spark-{role}-{key} (deleted)"), None)

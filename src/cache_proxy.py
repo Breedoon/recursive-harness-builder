@@ -2558,9 +2558,11 @@ class _LocalUpstreamCall:
     """
 
     def __init__(self, url: str, body: bytes, headers: dict, events: queue.Queue,
-                 stream: bool):
+                 stream: bool, *, timeout: httpx.Timeout | None = None):
         self.url, self.body, self.headers, self.events = url, body, headers, events
         self.stream = stream
+        self.timeout = timeout or httpx.Timeout(connect=30, read=LOCAL_UPSTREAM_SILENCE_SECONDS,
+                                                write=30, pool=30)
         self._cancelled = threading.Event()
         self._sock = None
         self._thread = threading.Thread(target=self._run, daemon=True,
@@ -2589,10 +2591,8 @@ class _LocalUpstreamCall:
                 pass
 
     def _run(self):
-        timeout = httpx.Timeout(connect=30, read=LOCAL_UPSTREAM_SILENCE_SECONDS,
-                                write=30, pool=30)
         try:
-            with httpx.Client(timeout=timeout) as client:
+            with httpx.Client(timeout=self.timeout) as client:
                 if self._cancelled.is_set():
                     return
                 with client.stream("POST", self.url, content=self.body,
@@ -2646,7 +2646,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def _upstream_headers(self, upstream: str = ANTHROPIC_UPSTREAM) -> dict:
         h = {}
         for k, v in self.headers.items():
-            if k.lower() not in ("host", "content-length", "accept-encoding", "x-obs-turn-key"):
+            if k.lower() not in ("host", "content-length", "accept-encoding", "x-obs-turn-key", "x-obs-spark-route-key"):
                 h[k] = v
         h["host"] = urlparse(upstream).netloc
         # Don't request compression — we need to parse SSE for usage stats.
@@ -2657,12 +2657,40 @@ class ProxyHandler(BaseHTTPRequestHandler):
             h["x-api-key"] = CLI_PROXY_API_KEY
         return h
 
+    def _spark_night_phase(self):
+        try:
+            from obs_agent.spark_night import phase
+            return phase()
+        except Exception as exc:
+            log(f"SPARK NIGHT: policy unavailable ({type(exc).__name__}); passing through")
+            return "off"
+
+    def _spark_night_role(self):
+        from obs_agent.turn_priority import HEADER, SPARK_ROUTE_HEADER, priority, spark_route_role
+        role = spark_route_role(self.headers.get(SPARK_ROUTE_HEADER))
+        if role is not None:
+            return role
+        return "direct-human" if priority(self.headers.get(HEADER)) == "foreground" else None
+
+    def _spark_night_refuse(self):
+        from obs_agent.spark_night import RESERVED
+        data = json.dumps({"type": "error", "error": {
+            "type": "permission_error", "message": RESERVED}}).encode()
+        log("SPARK NIGHT: refused non-PI request before upstream")
+        self.send_response(403)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("X-OBS-Spark-Reservation", "pi")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def _handle_health(self):
         """Respond to /health with a simple status check."""
         payload = {"status": "ok", "pid": os.getpid(),
                    "loaded_at": _LOADED_AT,
                    "source_sha256": _LOADED_SOURCE_SHA256}
         if LOCAL_LIVENESS_FILE:
+            payload["spark_pi_night"] = self._spark_night_phase()
             doc = _local_liveness()
             payload["local_upstream"] = (
                 {k: doc.get(k) for k in ("state", "reason", "since_utc", "updated_utc",
@@ -2684,6 +2712,38 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if auth[:7].lower() == "bearer ":
             return auth[7:].strip()
         return (self.headers.get("x-api-key") or "").strip()
+
+    def _spark_simple_post(self, url, body, headers):
+        """Keep the old buffered response and 120 s I/O timeout, with a cancellable socket."""
+        events = queue.Queue()
+        call = _LocalUpstreamCall(url, body, headers, events, False, timeout=httpx.Timeout(120))
+        next_check = 0.0
+        chunks = []
+        try:
+            if self._spark_night_phase() != "off":
+                return None
+            call.start()
+            while True:
+                now = time.monotonic()
+                if now >= next_check:
+                    if self._spark_night_phase() in ("cutoff", "pi"):
+                        log("SPARK NIGHT: cut non-PI OpenAI-compatible call at reservation boundary")
+                        return None
+                    next_check = now + LOCAL_KEEPALIVE_SECONDS
+                try:
+                    event = events.get(timeout=max(0.0, next_check - time.monotonic()))
+                except queue.Empty:
+                    continue
+                if event[0] == "headers":
+                    _, status, response_headers = event
+                elif event[0] == "chunk":
+                    chunks.append(event[1])
+                elif event[0] == "end":
+                    return status, response_headers, b"".join(chunks)
+                elif event[0] == "error":
+                    raise event[1]
+        finally:
+            call.cancel()
 
     def _forward_simple(self, method: str):
         length = int(self.headers.get("Content-Length", 0) or 0)
@@ -2714,16 +2774,26 @@ class ProxyHandler(BaseHTTPRequestHandler):
         url = upstream + self.path
 
         try:
-            with httpx.Client(timeout=120) as client:
-                resp = client.request(method, url, content=body or None, headers=headers)
-                log(f"SIMPLE: {method} {self.path} route={route} status={resp.status_code}")
-                self.send_response(resp.status_code)
-                for k, v in resp.headers.multi_items():
-                    if k.lower() not in ("transfer-encoding", "connection", "content-encoding"):
-                        self.send_header(k, v)
-                self.send_header("Content-Length", str(len(resp.content)))
-                self.end_headers()
-                self.wfile.write(resp.content)
+            # The Spark sidecar has the watchdog file. Its OpenAI-compatible
+            # POSTs have no OBS session identifier (e.g. the liveness probe).
+            if method == "POST" and route == "local" and LOCAL_LIVENESS_FILE:
+                result = self._spark_simple_post(url, body, headers)
+                if result is None:
+                    self._spark_night_refuse()
+                    return
+                status, response_headers, content = result
+            else:
+                with httpx.Client(timeout=120) as client:
+                    resp = client.request(method, url, content=body or None, headers=headers)
+                    status, response_headers, content = resp.status_code, resp.headers, resp.content
+            log(f"SIMPLE: {method} {self.path} route={route} status={status}")
+            self.send_response(status)
+            for k, v in response_headers.multi_items():
+                if k.lower() not in ("transfer-encoding", "connection", "content-encoding"):
+                    self.send_header(k, v)
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
         except Exception as e:
             log(f"SIMPLE: {method} {self.path} route={route} upstream error: {e}")
             self.send_error(502, str(e))
@@ -2745,7 +2815,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     "status": None, "usage": None, "error": None}
         post_bytes = None
         info = {}
-        spark_turn = False
+        spark_turn = pi_foreground = reserved_turn = False
         try:
             # M3: undo the CLI's billing-hash mutation of an earlier message
             # (see restore_cch_placeholder). raw_body itself stays untouched so
@@ -2789,6 +2859,17 @@ class ProxyHandler(BaseHTTPRequestHandler):
             # Resolve OBS shorthand and strip context-window suffix before sending upstream.
             clean_model = _normalize_model_name(raw_model)
             spark_turn = clean_model.lower().startswith("local-sparks-")
+            if spark_turn:
+                night = self._spark_night_phase()
+                reserved_turn = night != "off"
+                night_role = self._spark_night_role() if reserved_turn else None
+                if reserved_turn and night_role is None:
+                    try:
+                        self._spark_night_refuse()
+                    except OSError:
+                        pass  # a disconnected caller must not turn a refusal into upstream traffic
+                    return
+                pi_foreground = night == "pi" and night_role == "pi"
             if clean_model != raw_model:
                 data["model"] = clean_model
 
@@ -2830,7 +2911,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     log_as_is("local compaction share", e, info, self._rl.get("session_id", ""), clean_model)
             if spark_turn:
                 from obs_agent.turn_priority import HEADER, priority
-                data["priority"] = priority(self.headers.get(HEADER))
+                if reserved_turn:
+                    data["priority"] = "foreground" if pi_foreground else "background"
+                    info["spark_pi_night"] = night_role
+                else:
+                    data["priority"] = priority(self.headers.get(HEADER))
                 info["turn_priority"] = data["priority"]
             if not is_local:
                 try:
@@ -2898,10 +2983,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
             # forwarding that credential to a third party.
             if spark_turn:
                 fallback = json.loads(raw_body)
-                fallback.update(model=clean_model, priority="background")
+                fallback.update(model=clean_model, priority="foreground" if pi_foreground else "background")
                 body = json.dumps(fallback, separators=(",", ":")).encode()
                 route_label, log_model = "local", clean_model
-                info = {"turn_priority": "background"}
+                info = {"turn_priority": fallback["priority"]}
             elif _RAW_LOCAL_MODEL_RE.search(raw_body):
                 if not LOCAL_UPSTREAM:
                     stats["local_unconfigured"] += 1
@@ -2979,7 +3064,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                      ("action", "billing", "strings", "reminders", "git_status",
                       "tools", "metadata", "effort_stripped", "schema_sanitized",
                       "dynamic_boundary", "ws_trimmed", "volatile_pin", "ttl_pin", "cache_key",
-                      "local_compact", "media_floor", "max_tokens", "turn_priority", "as_is")
+                      "local_compact", "media_floor", "max_tokens", "turn_priority", "spark_pi_night", "as_is")
                      if isinstance(info, dict) and k in info},
             # which proxy code produced these bytes (load-time hash, short)
             "proxy_source": _LOADED_SOURCE_SHA256[:12],
@@ -3062,6 +3147,24 @@ class ProxyHandler(BaseHTTPRequestHandler):
         chunks: list[bytes] = []
         fixer = LocalUsageFixer() if is_streaming else None
         status = None
+        spark = log_model.lower().startswith("local-sparks-")
+        next_night_check = 0.0
+
+        def cutover(*, starting=False):
+            nonlocal next_night_check
+            now = time.monotonic()
+            if not spark or (not starting and now < next_night_check):
+                return False
+            next_night_check = now + LOCAL_KEEPALIVE_SECONDS
+            night = self._spark_night_phase()
+            if ((night in ("cutoff", "pi") or (starting and night == "drain"))
+                    and self._spark_night_role() is None):
+                from obs_agent.spark_night import RESERVED
+                upstream.cancel()
+                log("SPARK NIGHT: cut non-PI call at reservation boundary")
+                fail(RESERVED, error_type="permission_error", code=403)
+                return True
+            return False
 
         def commit(code: int, resp_headers=None):
             # Non-streaming responses are chunk-framed (HTTP/1.1, this connection
@@ -3147,6 +3250,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 hold_until = time.monotonic() + LOCAL_RECOVERY_WAIT_SECONDS
                 last_ka = time.monotonic()
                 while _local_upstream_bad(doc):
+                    if cutover():
+                        return
                     now = time.monotonic()
                     if now >= hold_until:
                         fail(f"local upstream {doc.get('state')}: {doc.get('reason')}; not "
@@ -3163,13 +3268,23 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     doc = _local_liveness()
                 log("LOCAL: upstream recovered; forwarding held request")
                 deadline = time.monotonic() + LOCAL_HEADER_WAIT_SECONDS
+            if cutover(starting=True):
+                return
             upstream.start()
             while True:
+                if cutover():
+                    return
                 wait = (LOCAL_KEEPALIVE_SECONDS if committed
                         else max(0.0, deadline - time.monotonic()))
+                if spark:
+                    wait = min(wait, max(0.0, next_night_check - time.monotonic()))
                 try:
                     ev = events.get(timeout=wait)
                 except queue.Empty:
+                    if cutover():
+                        return
+                    if not committed and time.monotonic() < deadline:
+                        continue  # policy poll, not the response header deadline
                     doc = _local_liveness()
                     if _local_upstream_bad(doc):
                         stats["local_wedge_aborts"] += 1

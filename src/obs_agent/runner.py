@@ -353,8 +353,10 @@ class ConversationRunner:
         *,
         pending_messages: list[QueuedMessage | str] | None = None,
         direct_human: bool = False,
+        spark_night_role: str | None = None,
     ) -> None:
         self._direct_human = direct_human
+        self._spark_night_role = spark_night_role
         self._session_mgr = session_manager
         self._hook_state = hook_state
         self._config = config
@@ -822,9 +824,13 @@ class ConversationRunner:
         This is an SDK handoff, not a durable crash/exactly-once acknowledgement.
         """
         try:
+            if self._spark_night_role is not None:
+                self._session_mgr.set_spark_route_role(self._spark_night_role)
             async for event in self._run_turn(user_message):
                 yield event
         finally:
+            if self._spark_night_role is not None:
+                self._session_mgr.set_spark_route_role(None)
             self._session_mgr.set_turn_foreground(False)
             self._pending_messages.extend(_drain_queue(self._hook_state.message_queue))
 
