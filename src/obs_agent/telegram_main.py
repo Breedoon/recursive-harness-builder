@@ -102,6 +102,8 @@ def _configure_logging() -> None:
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
     _attach_runtime_file_handler()
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     keep_poll_logs = (os.environ.get("OBS_TELEGRAM_LOG_POLLING") or "").strip().lower() in {
         "1",
