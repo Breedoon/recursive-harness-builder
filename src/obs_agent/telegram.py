@@ -1580,10 +1580,7 @@ class TelegramBot:
                     "Topic deleted for route=%s — dropping route state and sending bounce-backs",
                     route,
                 )
-                waiting = self._launchers_of_child_route(route)
-                await self._drop_route_state(route, terminal_status="failed")
-                told = self._tell_launchers_topic_lost(waiting)
-                await self._send_bounce_backs_for_dead_agent(route, skip_senders=told)
+                await self._handle_confirmed_topic_loss(route)
                 return None
             finally:
                 await self._maybe_stop_transport_worker()
@@ -8068,6 +8065,20 @@ class TelegramBot:
     def _build_fork_task_callback_payload(self, record: _ForkTaskRecord) -> str:
         return self._build_fork_task_notification_xml(record)
 
+    async def _handle_confirmed_topic_loss(self, route: TelegramRoute) -> None:
+        """obs-123: a topic confirmed gone: tell launchers, drop the route, bounce senders.
+
+        The launcher notice is enqueued first, synchronously: this may run inside
+        the lost child's own task, which the drop cancels at its next await. The
+        drop and bounce-backs are shielded so they finish even then.
+        """
+        told = self._tell_launchers_topic_lost(self._launchers_of_child_route(route))
+        await asyncio.shield(asyncio.ensure_future(self._drop_lost_topic(route, told)))
+
+    async def _drop_lost_topic(self, route: TelegramRoute, told: set[tuple[str, str]]) -> None:
+        await self._drop_route_state(route, terminal_status="failed")
+        await self._send_bounce_backs_for_dead_agent(route, skip_senders=told)
+
     def _launchers_of_child_route(self, route: TelegramRoute) -> list[tuple[_ForkTaskRecord, TelegramRoute]]:
         """obs-123: the task whose own topic is ``route`` and the agent that launched it."""
         found: list[tuple[_ForkTaskRecord, TelegramRoute]] = []
@@ -8088,14 +8099,16 @@ class TelegramBot:
                 found.append((record, launcher))
         return found
 
-    def _tell_launchers_topic_lost(self, waiting: list[tuple[_ForkTaskRecord, TelegramRoute]]) -> set[str]:
+    def _tell_launchers_topic_lost(
+        self, waiting: list[tuple[_ForkTaskRecord, TelegramRoute]]
+    ) -> set[tuple[str, str]]:
         """obs-123: a child stopped because its topic is gone tells the agent that launched it.
 
         Before, the child was stopped and only senders of unread messages got a
         bounce, so a launcher waiting on the result never heard anything.
-        Returns the agent names told (their bounce-back is skipped).
+        Returns the (team, agent) identities told (their bounce-back is skipped).
         """
-        told: set[str] = set()
+        told: set[tuple[str, str]] = set()
         seen: set[TelegramRoute] = set()
         for record, launcher in waiting:
             if launcher in seen:
@@ -8126,9 +8139,10 @@ class TelegramBot:
                 continue
             key = self._route_inbox_target_keys_by_route.get(launcher)
             launcher_task = self._fork_tasks_by_id.get(self._fork_task_by_child_route.get(launcher) or "")
-            name = (key[1] if key else None) or (launcher_task.agent_name if launcher_task else None)
-            if name:
-                told.add(name)
+            if key:
+                told.add((key[0], key[1]))
+            elif launcher_task is not None and launcher_task.team_name and launcher_task.agent_name:
+                told.add((launcher_task.team_name.strip(), launcher_task.agent_name.strip()))
         return told
 
     def _build_fork_task_terminal_html(
@@ -14714,7 +14728,7 @@ class TelegramBot:
         return Path.home() / ".claude" / "teams" / team_name / "inboxes" / f"{agent_name}.json"
 
     async def _send_bounce_backs_for_dead_agent(
-        self, route: TelegramRoute, *, skip_senders: set[str] | None = None
+        self, route: TelegramRoute, *, skip_senders: set[tuple[str, str]] | None = None
     ) -> None:
         """Notify senders of a dead agent that their messages may not have been read.
 
@@ -14780,7 +14794,9 @@ class TelegramBot:
 
         # Send bounce-back to each unique sender (obs-123: a launcher already
         # told that this task failed with its lost topic gets no second notice)
-        for sender_name in senders_to_notify - (skip_senders or set()):
+        for sender_name in senders_to_notify:
+            if (dead_team, sender_name) in (skip_senders or set()):
+                continue
             sender_inbox = self._team_inbox_path(dead_team, sender_name)
             sender_inbox.parent.mkdir(parents=True, exist_ok=True)
             bounce_msg = {
