@@ -1009,6 +1009,8 @@ class TelegramBot:
         # unfinished helpers sends its result to the launcher.
         self._task_launch_parent: dict[str, TelegramRoute] = {}
         self._interim_launchers: dict[TelegramRoute, tuple[str, TelegramRoute]] = {}
+        # obs-123: one confirmed-loss teardown per route at a time
+        self._topic_loss_tasks: dict[TelegramRoute, asyncio.Future] = {}
         # Opt-in maintenance restart (see obs_agent.maintenance_restart).
         self._maintenance_resume_task: asyncio.Task | None = None
         self._maintenance_restart_requested = False
@@ -8072,8 +8074,16 @@ class TelegramBot:
         the lost child's own task, which the drop cancels at its next await. The
         drop and bounce-backs are shielded so they finish even then.
         """
+        running = self._topic_loss_tasks.get(route)
+        if running is not None:
+            # Another send already confirmed this loss: one notice, one teardown.
+            await asyncio.shield(running)
+            return
         told = self._tell_launchers_topic_lost(self._launchers_of_child_route(route))
-        await asyncio.shield(asyncio.ensure_future(self._drop_lost_topic(route, told)))
+        task = asyncio.ensure_future(self._drop_lost_topic(route, told))
+        self._topic_loss_tasks[route] = task
+        task.add_done_callback(lambda _t, r=route: self._topic_loss_tasks.pop(r, None))
+        await asyncio.shield(task)
 
     async def _drop_lost_topic(self, route: TelegramRoute, told: set[tuple[str, str]]) -> None:
         await self._drop_route_state(route, terminal_status="failed")

@@ -136,3 +136,26 @@ async def test_bounce_skip_is_team_qualified(config):
     told = bot._tell_launchers_topic_lost(bot._launchers_of_child_route(child))
     assert told == {("other-team", "worker")}  # never matches team t's sender 'worker'
     await bot.shutdown()
+
+
+async def test_two_concurrent_confirmations_give_one_notice_and_one_teardown(config):
+    import asyncio
+    bot, launcher, child, rec = _setup(config)
+    gate = asyncio.Event()
+    drops = []
+    real_drop = bot._drop_route_state
+
+    async def held_drop(route, **kw):
+        drops.append(route)
+        await gate.wait()
+        await real_drop(route, **kw)
+
+    bot._drop_route_state = held_drop
+    first = asyncio.ensure_future(bot._handle_confirmed_topic_loss(child))
+    second = asyncio.ensure_future(bot._handle_confirmed_topic_loss(child))
+    await asyncio.sleep(0.01)
+    gate.set()
+    await asyncio.gather(first, second, return_exceptions=True)
+    assert len(_queued(bot, launcher)) == 1
+    assert drops == [child]
+    await bot.shutdown()
