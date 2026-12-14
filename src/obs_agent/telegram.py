@@ -1580,8 +1580,10 @@ class TelegramBot:
                     "Topic deleted for route=%s — dropping route state and sending bounce-backs",
                     route,
                 )
+                waiting = self._launchers_of_child_route(route)
                 await self._drop_route_state(route, terminal_status="failed")
                 await self._send_bounce_backs_for_dead_agent(route)
+                self._tell_launchers_topic_lost(waiting)
                 return None
             finally:
                 await self._maybe_stop_transport_worker()
@@ -8065,6 +8067,49 @@ class TelegramBot:
 
     def _build_fork_task_callback_payload(self, record: _ForkTaskRecord) -> str:
         return self._build_fork_task_notification_xml(record)
+
+    def _launchers_of_child_route(self, route: TelegramRoute) -> list[tuple[_ForkTaskRecord, TelegramRoute]]:
+        """obs-123: the task whose own topic is ``route`` and the agent that launched it."""
+        found: list[tuple[_ForkTaskRecord, TelegramRoute]] = []
+        for task_id, record in list(self._fork_tasks_by_id.items()):
+            if record.child_route != route:
+                continue
+            launcher = self._task_launch_parent.get(task_id)
+            if launcher is None and record.parent_route != route:
+                launcher = record.parent_route
+            if launcher is not None and launcher != route:
+                found.append((record, launcher))
+        return found
+
+    def _tell_launchers_topic_lost(self, waiting: list[tuple[_ForkTaskRecord, TelegramRoute]]) -> None:
+        """obs-123: a child stopped because its topic is gone tells the agent that launched it.
+
+        Before, the child was stopped and only senders of unread messages got a
+        bounce, so a launcher waiting on the result never heard anything.
+        """
+        for record, launcher in waiting:
+            launcher_state = self._get_state(launcher, create=False)
+            if launcher_state is None:
+                continue
+            view = _dc_replace(
+                record,
+                parent_route=launcher,
+                status="failed",
+                error="its Telegram topic was deleted or lost, so OBS stopped it; relaunch it if the work is still needed",
+                tool_use_id=None,
+                child_completion_message_id=None,
+            )
+            if not self._owed_callback_deliverable(view):
+                continue
+            if launcher_state.last_bot is None:
+                launcher_state.last_bot = self._bot_for_state(launcher_state)
+            try:
+                launcher_state.hook_state.enqueue(self._build_fork_task_callback_payload(view))
+                logger.warning(
+                    "[topic_lost] told launcher task_id=%s launcher=%s", record.task_id, launcher
+                )
+            except Exception:
+                logger.exception("Failed topic-lost notice task_id=%s launcher=%s", record.task_id, launcher)
 
     def _build_fork_task_terminal_html(
         self,
