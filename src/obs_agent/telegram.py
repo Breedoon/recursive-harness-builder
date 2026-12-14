@@ -461,6 +461,7 @@ class TelegramSessionState:
     # or to anything posted after it is about this turn, so it is handed over
     # at the next tool like plain input rather than routed at the turn's end.
     turn_floor_message_id: int | None = None
+    working_status_message_id: int | None = None
     busy: bool = False
     last_bot: object | None = None
     topic_title: str | None = None
@@ -1168,6 +1169,12 @@ class TelegramBot:
         self._topic_metadata_by_route: dict[TelegramRoute, _TopicMetadata] = {}
         self._state_store = TelegramStateStore(config.telegram_state_db_path)
         self._state_store.initialize()
+        self._state_store._require_conn().execute(
+            "CREATE TABLE IF NOT EXISTS cli_stall_markers "
+            "(chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, message_id INTEGER NOT NULL, "
+            "session_id TEXT, mtime REAL, clearing INTEGER NOT NULL DEFAULT 0, "
+            "PRIMARY KEY (chat_id, thread_id))"
+        )
         self._transport_base_chat_interval_seconds = max(
             float(config.telegram_transport_base_chat_interval_seconds),
             0.0,
@@ -8824,7 +8831,14 @@ class TelegramBot:
         live: set[tuple[TelegramRoute, int]] = set()
         killed = 0
         for route, state in list(self._states_by_route.items()):
-            if not (state.busy or state.hook_state.execution_active):
+            marker = self._stall_marker(route)
+            active = state.busy or state.hook_state.execution_active
+            if marker is not None and (
+                marker["clearing"] or not active or marker["session_id"] != state.session_id
+                or marker["mtime"] != self._session_jsonl_mtime(state.session_id)
+            ):
+                await self._clear_route_stall(route)
+            if not active:
                 continue
             client = state.session_manager._client
             process = getattr(getattr(client, "_transport", None), "_process", None)
@@ -8840,7 +8854,10 @@ class TelegramBot:
             sample = self._cli_hang_samples.get(key)
             if sample is None or sample.get("mtime") != mtime:
                 self._cli_hang_samples[key] = {"since": now, "cpu0": cpu, "mtime": mtime, "last_log": now}
-                self._clear_route_stall(route)
+                if sample is not None:
+                    record = self._stalled_child_record(route)
+                    if record is not None:
+                        record.stalled_since = None
                 continue
             stalled = now - float(sample["since"] or now)
             busy = (cpu - float(sample["cpu0"] or 0.0)) / max(stalled, 1.0)
@@ -8852,7 +8869,7 @@ class TelegramBot:
                 )
             if stalled >= threshold and busy >= 0.8:
                 self._cli_hang_samples.pop(key, None)
-                self._clear_route_stall(route)
+                await self._clear_route_stall(route)
                 await self._kill_hung_cli(state, pid=pid, stalled=stalled, busy=busy, now=now)
                 killed += 1
                 continue
@@ -8864,13 +8881,18 @@ class TelegramBot:
                 record = self._stalled_child_record(route)
                 if record is not None:
                     record.stalled_since = float(sample["since"] or now)
-                    if not sample.get("notified"):
-                        sample["notified"] = now
+                if self._stall_marker(route) is None:
+                    await self._show_route_stall(state, stalled=stalled, mtime=mtime)
+                if not sample.get("notified"):
+                    sample["notified"] = now
+                    if record is not None:
                         await self._notify_parent_of_stall(record, stalled=stalled, busy=busy)
         for key in list(self._cli_hang_samples):
             if key not in live:
                 self._cli_hang_samples.pop(key, None)
-                self._clear_route_stall(key[0])
+                state = self._states_by_route.get(key[0])
+                if state is None or not (state.busy or state.hook_state.execution_active):
+                    await self._clear_route_stall(key[0])
         return killed
 
     def _stalled_child_record(self, route: TelegramRoute) -> _ForkTaskRecord | None:
@@ -8880,11 +8902,84 @@ class TelegramBot:
             return None
         return record
 
-    def _clear_route_stall(self, route: TelegramRoute) -> None:
+    def _stall_marker(self, route: TelegramRoute):
+        return self._state_store._require_conn().execute(
+            "SELECT * FROM cli_stall_markers WHERE chat_id=? AND thread_id=?",
+            (route.chat_id, route.thread_id or 0),
+        ).fetchone()
+
+    async def _show_route_stall(self, state: TelegramSessionState, *, stalled: float, mtime: float | None) -> None:
+        bot = state.last_bot or self._bot_for_state(state)
+        if bot is None or not (state.busy or state.hook_state.execution_active):
+            return
+        text = f"stalled: no progress for {int(stalled // 60)} min; message this agent to nudge it, or stop it"
+        try:
+            message_id = state.working_status_message_id
+            if message_id is not None:
+                try:
+                    await bot.edit_message_text(chat_id=state.route.chat_id, message_id=message_id,
+                                                text=self._format_system_html(text), parse_mode=ParseMode.HTML)
+                except BadRequest as exc:
+                    error = str(exc).lower()
+                    if "message is not modified" in error:
+                        pass
+                    elif "message to edit not found" in error or "message can't be edited" in error:
+                        state.working_status_message_id = None
+                        message_id = None
+                    else:
+                        raise
+            if message_id is None:
+                message = await self._send_system_message(route=state.route, bot=bot, text=text,
+                                                          disable_notification=True, max_attempts=1)
+                message_id = self._sent_message_id(message)
+            if not isinstance(message_id, int):
+                return
+            self._state_store._require_conn().execute(
+                "INSERT OR REPLACE INTO cli_stall_markers VALUES (?, ?, ?, ?, ?, 0)",
+                (state.route.chat_id, state.route.thread_id or 0, message_id, state.session_id, mtime),
+            )
+            if not (state.busy or state.hook_state.execution_active):
+                await self._clear_route_stall(state.route)
+        except Exception:
+            logger.warning("[cli_stall] topic stall marker failed route=%s", state.route, exc_info=True)
+
+    async def _clear_route_stall(self, route: TelegramRoute) -> None:
         task_id = self._fork_task_by_child_route.get(route)
         record = self._fork_tasks_by_id.get(task_id) if task_id else None
         if record is not None:
             record.stalled_since = None
+        marker = self._stall_marker(route)
+        if marker is None:
+            return
+        conn = self._state_store._require_conn()
+        conn.execute("UPDATE cli_stall_markers SET clearing=1 WHERE chat_id=? AND thread_id=?",
+                     (route.chat_id, route.thread_id or 0))
+        state = self._states_by_route.get(route)
+        if state is None:
+            return
+        bot = state.last_bot or self._bot_for_state(state)
+        if bot is not None:
+            text = "working" if state.busy or state.hook_state.execution_active else "turn ended"
+            try:
+                try:
+                    await bot.edit_message_text(chat_id=route.chat_id, message_id=marker["message_id"],
+                                                text=self._format_system_html(text), parse_mode=ParseMode.HTML)
+                except BadRequest as exc:
+                    error = str(exc).lower()
+                    if "message is not modified" in error or "message to edit not found" in error:
+                        pass
+                    elif "message can't be edited" in error:
+                        try:
+                            await bot.delete_message(chat_id=route.chat_id, message_id=marker["message_id"])
+                        except BadRequest as delete_exc:
+                            if "message to delete not found" not in str(delete_exc).lower():
+                                raise
+                    else:
+                        raise
+                conn.execute("DELETE FROM cli_stall_markers WHERE chat_id=? AND thread_id=? AND message_id=?",
+                             (route.chat_id, route.thread_id or 0, marker["message_id"]))
+            except Exception:
+                logger.warning("[cli_stall] clearing topic stall marker failed route=%s", route, exc_info=True)
 
     async def _notify_parent_of_stall(self, record: _ForkTaskRecord, *, stalled: float, busy: float) -> None:
         """Tell the launching parent that its child's open turn has made no progress."""
@@ -12169,19 +12264,31 @@ class TelegramBot:
                 _ctx_line = "\nContext: first turn"
             run_user_text = f"<system-note>\nTime: {_now_str}{_ctx_line}\n</system-note>\n\n{run_user_text}"
 
+            # A restarted turn can still be in the same stalled episode. Keep
+            # its marker until transcript progress rather than posting another.
+            marker = self._stall_marker(state.route)
+            same_stall = (marker is not None and not marker["clearing"]
+                          and marker["session_id"] == state.session_id
+                          and marker["mtime"] == self._session_jsonl_mtime(state.session_id))
+            if marker is not None and not same_stall:
+                await self._clear_route_stall(state.route)
+            state.working_status_message_id = None
             working_message = None
-            try:
-                working_message = await self._send_system_message(
-                    route=state.route,
-                    bot=bot,
-                    text="working",
-                    disable_notification=True,
-                    reply_to_message_id=None,
-                    max_attempts=1,
-                )
-            except Exception:
-                logger.debug("Failed to send working marker", exc_info=True)
-            working_message_id = self._sent_message_id(working_message) if working_message is not None else None
+            if not same_stall:
+                try:
+                    working_message = await self._send_system_message(
+                        route=state.route,
+                        bot=bot,
+                        text="working",
+                        disable_notification=True,
+                        reply_to_message_id=None,
+                        max_attempts=1,
+                    )
+                except Exception:
+                    logger.debug("Failed to send working marker", exc_info=True)
+            working_message_id = (marker["message_id"] if same_stall else
+                                  self._sent_message_id(working_message) if working_message is not None else None)
+            state.working_status_message_id = working_message_id if isinstance(working_message_id, int) else None
             if isinstance(working_message_id, int):
                 trigger_status_ids.append(working_message_id)
             runner_events = runner.run(run_user_text)
@@ -12541,6 +12648,7 @@ class TelegramBot:
             state.inflight_first_turn = False
             state.hook_state.execution_active = False
             state.hook_state.interrupt_requested = False
+            await self._clear_route_stall(state.route)
             self._schedule_idle_route_kill(state)
             try:
                 await self._flush_observability_buffer(route=state.route, bot=bot, priority=_PRIORITY_ASSISTANT)
