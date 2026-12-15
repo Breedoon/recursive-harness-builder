@@ -14,16 +14,16 @@ import sys
 import tempfile
 from threading import Event, Thread
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from telegram import Bot
 
-from obs_agent.hooks import HookState
+from obs_agent.config import OBSConfig
 from obs_agent.spark_morning import CHECK_INS, MorningInbox
-from obs_agent.spark_night import CHECK_INS_ROOT_ROUTE, PI_RUNNER_ROUTE, phase
+from obs_agent.spark_night import CHECK_INS_ROOT_ROUTE, PI_RUNNER_ROUTE, PI_TEAM, phase
 from obs_agent.telegram import TelegramBot, TelegramRoute
 from obs_agent.tools import create_obs_tools
 
@@ -71,7 +71,7 @@ class Api(BaseHTTPRequestHandler):
             'message_id': 100 + len(Api.effects), 'date': 1797386400,
             'chat': {'id': int(args['chat_id']), 'type': 'supergroup'},
             'message_thread_id': int(args['message_thread_id']), 'is_topic_message': True,
-            'text': args['text'].strip(),
+            'text': args['text'].strip() if plan == 'trim_text' else args['text'],
         }})
 
     def log_message(self, *_):
@@ -83,44 +83,50 @@ def check(label, assertion):
     print('PASS', label, flush=True)
 
 
-def state(route, team, agent, depth=1):
-    return SimpleNamespace(
-        route=route, session_id='fixture', agent_lineage=('fixture',) * depth,
-        session_manager=SimpleNamespace(model_override='local-fixture', sdk_env_overrides={
-            'CLAUDE_CODE_TEAM_NAME': team, 'CLAUDE_CODE_AGENT_NAME': agent,
-        }), pending_obs_bootstrap=None, spark_night_pi=route == SOURCE,
-        busy=False, hook_state=HookState(), pending_messages=[object()],
-    )
-
-
-def fixture(folder, bot, *, arm=True):
+async def fixture(folder, bot, *, arm=True):
     folder.mkdir()
     proof = folder / 'fixture-proof'
     proof.mkdir()
-    daemon = object.__new__(TelegramBot)
+    config = OBSConfig(vault_path=folder, model='local-sparks-glm-5.3-flash-uncensored',
+                       telegram_state_db_path=folder / 'state.sqlite3', telegram_temp_root=folder / 'tg-tmp')
+    daemon = TelegramBot(config, enable_background_poller=False)
+    daemon._state_store.initialize()
     daemon._spark_morning = MorningInbox(folder)
     daemon._spark_morning.submit = partial(daemon._spark_morning.submit, now=NOW)
-    daemon._config = SimpleNamespace(vault_path=folder)
-    root = state(ROOT, CHECK_INS, CHECK_INS)
-    child_route = TelegramRoute(ROOT.chat_id, ROOT.thread_id + 1)
-    routes = {ROOT: root, SOURCE: state(SOURCE, 'fixture-pi', 'fixture-source'),
-              child_route: state(child_route, CHECK_INS, 'fixture-child', 2)}
-    daemon._get_state = lambda route, **_: routes.get(route)
-    daemon._route_locks = {}
-    daemon._daemon_started_at = 0
-    daemon._outage_inbox_floor = None
+    daemon._send_task_launch_notice = AsyncMock(return_value=[])
+    daemon._send_system_message = AsyncMock(return_value=None)
+    daemon._send_system_html_message = AsyncMock(return_value=[])
     daemon._bot_for_state = lambda _: bot
-    async def slot(_):
-        pass
-    daemon._wait_for_chat_send_slot = slot
-    daemon._note_chat_send_success = lambda _: None
+    daemon._wait_for_chat_send_slot = AsyncMock()
+
+    async def allocate(parent, thread):
+        daemon._enqueue_create_topic = AsyncMock(return_value=SimpleNamespace(message_thread_id=thread))
+        return await daemon._create_child_fork_topic(
+            parent_state=parent, bot=bot, source_session_id=None, source_uuid=None,
+            source_route=parent.route, source_message_id=None, topic_name=f'Fixture worker {thread}',
+            child_service_html='Synthetic launch', notify_on_completion=False, is_fork=False,
+            team_name=PI_TEAM, lineage_name=f'fixture-worker-{thread}', inherit_schedules=False,
+        )
+
+    pi_runner = daemon._get_state(TelegramRoute(*PI_RUNNER_ROUTE))
+    holder = (await allocate(pi_runner, SOURCE.thread_id + 1))['child_state']
+    source = (await allocate(holder, SOURCE.thread_id))['child_state']
+    root = daemon._get_state(ROOT)
+    root.agent_lineage = ('Check-ins',)
+    root.session_manager.set_sdk_env_overrides({'CLAUDE_CODE_TEAM_NAME': CHECK_INS,
+                                                 'CLAUDE_CODE_AGENT_NAME': CHECK_INS})
+    daemon._upsert_route_inbox_target(root)
+    wrong_source = (await allocate(root, ROOT.thread_id + 1))['child_state']
+    assert source.route == SOURCE and source.spark_night_pi and not wrong_source.spark_night_pi
     if arm:
         daemon._spark_morning.enable.touch()
+
     def tool(sender=SOURCE):
-        hooks = HookState(inbox_message_notifier=daemon._make_inbox_message_notifier(sender))
-        tools = create_obs_tools(daemon._config, lambda: None, hook_state=hooks, return_tools=True)
+        hooks = daemon._get_state(sender, create=False).hook_state
+        tools = create_obs_tools(config, lambda: None, hook_state=hooks, return_tools=True)
         return next(t.handler for t in tools if t.name == 'SendInboxMessage')
-    return daemon, root, proof, child_route, tool
+
+    return daemon, root, proof, wrong_source.route, tool
 
 
 async def send(tool, *, retry=False, content=PAYLOAD, tag='no', day=DAY):
@@ -132,7 +138,7 @@ async def send(tool, *, retry=False, content=PAYLOAD, tag='no', day=DAY):
 
 async def run(folder, port):
     async with Bot('42:fixture', base_url=f'http://127.0.0.1:{port}/bot') as bot:
-        daemon, root, proof, child, tool = fixture(folder / 'one', bot)
+        daemon, root, proof, child, tool = await fixture(folder / 'one', bot)
         inbox = daemon._spark_morning
         check('Warsaw synthetic clock is in PI phase', phase(NOW, enable=inbox.enable, proof=proof) == 'pi')
         before = len(Api.calls)
@@ -162,6 +168,15 @@ async def run(folder, port):
               and daemon._latest_unread_team_inbox_message(team_name=CHECK_INS, agent_name=CHECK_INS)[2] == records[0]['text']
               and json.loads(private.read_text()) == [True, PAYLOAD] and private.stat().st_mode & 0o777 == 0o600)
         check('pending root work and reservation were preserved', root.pending_messages == pending and inbox.enable.exists())
+        daemon._run_and_send = AsyncMock()
+        await daemon._poll_team_worker_inbox_wakes()
+        await asyncio.gather(*list(daemon._detached_wake_tasks))
+        await daemon._poll_team_worker_inbox_wakes()
+        received = daemon._run_and_send.await_args.kwargs
+        check('native poll schedules one exact-root background-eligible wake, with no report text to repost',
+              daemon._run_and_send.await_count == 1 and received['state'] is root
+              and daemon._spark_night_role(root) == 'check-ins-root' and 'Do not repost' in received['user_text']
+              and '**Synthetic letters**' not in received['user_text'] and len(Api.calls) == before + 1)
         daemon._spark_morning = MorningInbox(inbox.directory.parent)
         daemon._spark_morning.recover_interrupted(now=NOW)
         daemon._spark_morning.submit = partial(daemon._spark_morning.submit, now=NOW)
@@ -171,7 +186,7 @@ async def run(folder, port):
               b'**Synthetic letters**' not in inbox.db.read_bytes() and b'**Synthetic letters**' not in ordinary.read_bytes()
               and json.loads(ordinary.read_text()) == records)
 
-        daemon, root, proof, _, tool = fixture(folder / 'wrong-day', bot)
+        daemon, root, proof, _, tool = await fixture(folder / 'wrong-day', bot)
         inbox = daemon._spark_morning
         before = len(Api.calls)
         wrong_day = await send(tool(), day='2026-12-15')
@@ -180,7 +195,7 @@ async def run(folder, port):
               and not wrong_day['recovery_allowed'] and await send(tool(), day='2026-12-15') == wrong_day
               and len(Api.calls) == before)
 
-        daemon, root, proof, _, tool = fixture(folder / 'zero', bot)
+        daemon, root, proof, _, tool = await fixture(folder / 'zero', bot)
         inbox = daemon._spark_morning
         Api.plans[:] = ['reject', 'ok']
         effects_before = len(Api.effects)
@@ -196,7 +211,7 @@ async def run(folder, port):
         check('repeating recovery is a receipt read', await send(tool(), retry=True) == recovered
               and len(Api.effects) == effects_before + 1)
 
-        daemon, root, proof, _, tool = fixture(folder / 'zero-twice', bot)
+        daemon, root, proof, _, tool = await fixture(folder / 'zero-twice', bot)
         Api.plans[:] = ['reject', 'reject']
         before = len(Api.calls)
         await send(tool())
@@ -206,7 +221,7 @@ async def run(folder, port):
               and not zero_twice['recovery_allowed'] and await send(tool(), retry=True) == zero_twice
               and len(Api.calls) == before + 2)
 
-        daemon, root, proof, _, tool = fixture(folder / 'lost-response', bot)
+        daemon, root, proof, _, tool = await fixture(folder / 'lost-response', bot)
         Api.plans[:] = ['lose_response']
         before = len(Api.calls)
         effects_before = len(Api.effects)
@@ -216,7 +231,7 @@ async def run(folder, port):
               and not daemon._spark_morning.enable.exists() and await send(tool(), retry=True) == ambig
               and len(Api.calls) == before + 1 and len(Api.effects) == effects_before + 1)
 
-        daemon, root, proof, _, tool = fixture(folder / 'partial', bot)
+        daemon, root, proof, _, tool = await fixture(folder / 'partial', bot)
         Api.plans[:] = ['ok', 'reject']
         before = len(Api.calls)
         partial_result = await send(tool(), content='\n\n'.join([PAYLOAD] * 120))
@@ -225,7 +240,16 @@ async def run(folder, port):
               and not daemon._spark_morning.enable.exists() and not partial_result['recovery_allowed']
               and await send(tool(), retry=True) == partial_result and len(Api.calls) == before + 2)
 
-        daemon, root, proof, _, tool = fixture(folder / 'many-chunks', bot)
+        daemon, root, proof, _, tool = await fixture(folder / 'trimmed-display', bot)
+        Api.plans[:] = ['trim_text']
+        before = len(Api.effects)
+        trimmed = await send(tool())
+        check('Telegram changed returned text: known side effect, no exact receipt, disarm and never resend',
+              trimmed['outcome'] == 'pi_handoff_ambiguous' and len(trimmed['telegram_message_ids']) == 1
+              and not daemon._spark_morning.enable.exists() and await send(tool(), retry=True) == trimmed
+              and len(Api.effects) == before + 1)
+
+        daemon, root, proof, _, tool = await fixture(folder / 'many-chunks', bot)
         before = len(Api.effects)
         long_text = PAYLOAD * 95
         parts = await send(tool(), content=long_text)
@@ -234,7 +258,7 @@ async def run(folder, port):
               and len(parts['telegram_message_ids']) == len(Api.effects) - before
               and ''.join(x['text'] for x in Api.effects[before:]) == long_text)
 
-        daemon, root, proof, _, tool = fixture(folder / 'notice-write-failure', bot)
+        daemon, root, proof, _, tool = await fixture(folder / 'notice-write-failure', bot)
         before = len(Api.effects)
         with patch('obs_agent.tools.append_inbox_entry_once', side_effect=OSError('synthetic failure')):
             without_notice = await send(tool())
@@ -243,7 +267,7 @@ async def run(folder, port):
               and not daemon._spark_morning.enable.exists() and await send(tool(), retry=True) == without_notice
               and len(Api.effects) == before + 1)
 
-        daemon, root, proof, _, tool = fixture(folder / 'duplicate', bot)
+        daemon, root, proof, _, tool = await fixture(folder / 'duplicate', bot)
         inbox = daemon._spark_morning
         async def double_ack(route, private_path, day, text, tag, plan, ack):
             plan(1)
@@ -256,7 +280,7 @@ async def run(folder, port):
               dup['outcome'] == 'pi_handoff_duplicate' and dup['telegram_message_ids'] == [900]
               and not dup['recovery_allowed'] and await send(tool(), retry=True) == dup and not inbox.enable.exists())
 
-        daemon, root, proof, _, tool = fixture(folder / 'crash', bot)
+        daemon, root, proof, _, tool = await fixture(folder / 'crash', bot)
         inbox = daemon._spark_morning
         start = asyncio.Event()
         async def paused_wake(*_):
@@ -274,13 +298,13 @@ async def run(folder, port):
         abandoned.cancel()
         await asyncio.gather(abandoned, return_exceptions=True)
 
-        daemon, root, proof, _, tool = fixture(folder / 'root-check', bot)
+        daemon, root, proof, _, tool = await fixture(folder / 'root-check', bot)
         root.agent_lineage *= 2
         before = len(Api.calls)
         check('root-looking child binding is not permitted to publish',
               (await send(tool()))['outcome'] == 'pi_handoff_zero' and len(Api.calls) == before)
 
-        daemon, _, _, _, _ = fixture(folder / 'unarmed', bot, arm=False)
+        daemon, _, _, _, _ = await fixture(folder / 'unarmed', bot, arm=False)
         result = await daemon._receive_spark_morning(SOURCE, f'morning-update {DAY} tag: no team: fixture holder: fixture runner: none\n{PAYLOAD}', None)
         check('without a marker or prior receipt, native unarmed behavior is unchanged',
               result is None and not daemon._spark_morning.directory.exists())

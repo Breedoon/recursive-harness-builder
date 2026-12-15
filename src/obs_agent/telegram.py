@@ -15530,10 +15530,12 @@ class TelegramBot:
                         raise NoPublication
                     message = "Daniel\n\n" + text if tag else text
                     chunks = []
-                    # Even astral characters use at most two UTF-16 units. Do
-                    # not trim or reconstruct text at the Telegram size boundary.
-                    while len(message) > 2000:
-                        end = message.rfind("\n", 1000, 2000) + 1 or 2000
+                    # Cut without removing or adding characters. Where possible
+                    # keep whitespace away from new edges that Telegram may trim.
+                    while len(wire := message.encode("utf-16-le")) > 8000:
+                        limit = len(wire[:8000].decode("utf-16-le", errors="ignore"))
+                        end = next((i for i in range(limit, max(0, limit - 128), -1)
+                                    if not message[i - 1].isspace() and not message[i].isspace()), limit)
                         chunks.append(message[:end])
                         message = message[end:]
                     chunks.append(message)
@@ -15560,8 +15562,7 @@ class TelegramBot:
                             raise RuntimeError("Telegram publication did not confirm the intended route")
                         ack(i, sent.message_id)
                         ids.append(sent.message_id)
-                        # Telegram may trim whitespace at the edge of a message.
-                        if not sent.text or sent.text.strip() != chunk.strip():
+                        if sent.text != chunk:
                             raise RuntimeError("Telegram did not confirm the original text")
                         self._note_chat_send_success(route.chat_id)
                     # No body in the ordinary inbox, notifier, or event tap. The
