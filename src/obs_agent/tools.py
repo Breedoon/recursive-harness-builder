@@ -1565,7 +1565,8 @@ def create_obs_tools(
             bootstrap.root_team_key if bootstrap is not None else ""
         )
         recipient = str(args.get("recipient", "")).strip()
-        content = str(args.get("content", "")).strip()
+        raw_content = str(args.get("content", ""))
+        content = raw_content.strip()
         summary = str(args.get("summary", "")).strip() or None
         sender = str(args.get("sender", "")).strip() or (
             bootstrap.agent_name if bootstrap is not None and bootstrap.agent_name else "obs-worker"
@@ -1609,10 +1610,10 @@ def create_obs_tools(
         from obs_agent.spark_morning import CHECK_INS
 
         notifier = hook_state.inbox_message_notifier if hook_state is not None else None
-        if notifier is not None and team_name == recipient == CHECK_INS and content.startswith("morning-update "):
+        if notifier is not None and team_name == recipient == CHECK_INS and raw_content.startswith("morning-update "):
             # This route owns its own attestation, private inbox, and ACK. Do
             # not append a second generic inbox entry or fall back on error.
-            result = await notifier({"_pi_morning_probe": True, "content": content, "summary": summary})
+            result = await notifier({"_pi_morning_probe": True, "content": raw_content, "summary": summary})
             if result is not None:
                 return {
                     "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=True)}],

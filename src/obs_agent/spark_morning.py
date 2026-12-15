@@ -16,7 +16,7 @@ import secrets
 import sqlite3
 
 from obs_agent.inbox_file import write_inbox_atomic
-from obs_agent.spark_night import CHECK_INS_ROOT_ROUTE, ENABLE, WARSAW, disarm
+from obs_agent.spark_night import CHECK_INS_ROOT_ROUTE, ENABLE, PROOF, WARSAW, disarm
 
 CHECK_INS = "2026-10-08-15-05-checkins"
 HEADER = re.compile(r"morning-update (\d{4}-\d{2}-\d{2}) tag: (yes|no) team: \S+ holder: \S+ runner: \S+")
@@ -31,6 +31,8 @@ class MorningInbox:
         self.enable = state_dir / ENABLE.name
         self.directory = state_dir / "spark-pi-morning"
         self.db = self.directory / "receipts.sqlite3"
+        self.private_inbox = (PROOF.parent / "managed-morning" if state_dir.resolve() == ENABLE.parent
+                              else self.directory / "private-fixture")
         self.active: set[str] = set()
 
     @contextmanager
@@ -53,14 +55,12 @@ class MorningInbox:
             return
         today = (now or datetime.now(timezone.utc)).astimezone(WARSAW).date().isoformat()
         with self._transaction() as db:
-            abandoned = db.execute("SELECT key FROM inbox WHERE state='claimed'").fetchall()
-            if abandoned or db.execute(
-                "SELECT 1 FROM inbox WHERE day=? AND state IN ('zero','ambiguous','duplicate')", (today,)
+            if db.execute(
+                "SELECT 1 FROM inbox WHERE state='claimed' OR (day=? AND state IN ('zero','ambiguous','duplicate','refused'))",
+                (today,),
             ).fetchone():
                 disarm(enable=self.enable)
             db.execute("UPDATE inbox SET state='ambiguous' WHERE state='claimed'")
-        for (key,) in abandoned:
-            (self.directory / key).unlink(missing_ok=True)
 
     def _existing(self, day: str) -> bool:
         if not self.db.exists():
@@ -95,18 +95,19 @@ class MorningInbox:
             day = date.fromisoformat(day).isoformat()
         except ValueError:
             day = ""
-        if not (recovery or self.enable.exists() or (day and self._existing(day))):
+        if not (recovery or self.enable.exists() or self._existing(day)):
             return None
         if not source_attested:
             return self._result(None, "refused")
         parsed = HEADER.fullmatch(header)
         today = (now or datetime.now(timezone.utc)).astimezone(WARSAW).date().isoformat()
-        if day != today:
-            return self._result(None, "refused")
-        if not parsed or not body.strip():
-            disarm(enable=self.enable)
-            return self._result(None, "refused")
         route = CHECK_INS_ROOT_ROUTE
+        if day != today or not parsed or not body.strip():
+            disarm(enable=self.enable)
+            with self._transaction() as db:
+                db.execute("INSERT OR IGNORE INTO inbox(day,key,chat,thread,state,wakes) VALUES (?,?,?,?,'refused',0)",
+                           (day, secrets.token_hex(16), *route))
+            return self._result(None, "refused")
         with self._transaction() as db:
             row = db.execute("SELECT key, state, wakes, ack FROM inbox WHERE day=?", (day,)).fetchone()
             if row:
@@ -116,7 +117,6 @@ class MorningInbox:
                         return self._result(key, "pending", wakes)
                     disarm(enable=self.enable)
                     db.execute("UPDATE inbox SET state='ambiguous' WHERE key=?", (key,))
-                    (self.directory / key).unlink(missing_ok=True)
                     return self._result(key, "ambiguous", wakes, json.loads(ack))
                 if state != "zero" or not recovery or wakes != 1:
                     return self._result(key, state, wakes, json.loads(ack))
@@ -131,14 +131,16 @@ class MorningInbox:
                 # Commit a private inbox entry, then make it visible by inserting
                 # the key and its only initial wake claim in one DB transaction.
                 # No publication can occur from an unreferenced staging file.
-                write_inbox_atomic(self.directory / key, [parsed[2] == "yes", body])
+                self.private_inbox.mkdir(mode=0o700, exist_ok=True)
+                write_inbox_atomic(self.private_inbox / key, [parsed[2] == "yes", body])
                 db.execute("INSERT INTO inbox(day,key,chat,thread,state,wakes) VALUES (?,?,?,?,'claimed',1)",
                            (day, key, *route))
         self.active.add(key)
         try:
-            tag, text = json.loads((self.directory / key).read_text())
+            private_path = self.private_inbox / key
             try:
-                await wake(route, text, tag, lambda n: self._plan(key, n),
+                tag, text = json.loads(private_path.read_text())
+                await wake(route, private_path, day, text, tag, lambda n: self._plan(key, n),
                            lambda slot, msg_id: self._ack(key, route, slot, msg_id))
             except NoPublication:
                 return self._finish(key, wakes, zero=True)
@@ -191,6 +193,6 @@ class MorningInbox:
             if status != "one":
                 disarm(enable=self.enable)
             db.execute("UPDATE inbox SET state=? WHERE key=?", (status, key))
-        if status != "zero" or wakes >= 2:
-            (self.directory / key).unlink(missing_ok=True)
+        if status == "zero" and wakes >= 2:
+            (self.private_inbox / key).unlink(missing_ok=True)
         return self._result(key, status, wakes, ack)

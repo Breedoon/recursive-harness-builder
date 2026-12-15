@@ -35,7 +35,7 @@ try:
 except Exception:  # pragma: no cover - optional import error surfaced on cron create
     croniter = None
 
-from telegram import Bot, Update
+from telegram import Bot, MessageEntity, Update, User
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Conflict, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import Application, ApplicationHandlerStop, CommandHandler, ContextTypes, MessageHandler, filters
@@ -15506,9 +15506,11 @@ class TelegramBot:
             self._disarm_spark_morning(exc)
             return {"success": False, "outcome": "pi_handoff_ambiguous", "recovery_allowed": False}
 
-    async def _wake_spark_morning_root(self, route_key, text, tag, plan, ack) -> None:
+    async def _wake_spark_morning_root(self, route_key, private_path, day, text, tag, plan, ack) -> None:
         """The Check-ins route handles this inbox item itself, without a model retyping it."""
         from obs_agent.spark_morning import CHECK_INS, NoPublication
+        from obs_agent.spark_night import PI_TEAM
+        from obs_agent.tools import append_inbox_entry_once, inbox_has_delivery
 
         route = TelegramRoute(*route_key)
         attempted = False
@@ -15524,13 +15526,21 @@ class TelegramBot:
                     bot = self._bot_for_state(state)
                     if bot is None:
                         raise NoPublication
-                    rendered = md_to_telegram_html(text)
-                    if not rendered:
+                    if not text.strip():
                         raise NoPublication
-                    if tag:
-                        rendered = '<a href="tg://user?id=227177188">Daniel</a>\n\n' + rendered
-                    chunks = split_message(rendered)
+                    message = "Daniel\n\n" + text if tag else text
+                    chunks = []
+                    # Even astral characters use at most two UTF-16 units. Do
+                    # not trim or reconstruct text at the Telegram size boundary.
+                    while len(message) > 2000:
+                        end = message.rfind("\n", 1000, 2000) + 1 or 2000
+                        chunks.append(message[:end])
+                        message = message[end:]
+                    chunks.append(message)
+                    mention = [MessageEntity(type=MessageEntity.TEXT_MENTION, offset=0, length=6,
+                                             user=User(id=227177188, first_name="Daniel", is_bot=False))]
                     plan(len(chunks))
+                    ids = []
                     for i, chunk in enumerate(chunks):
                         await self._wait_for_chat_send_slot(route.chat_id)
                         attempted = True
@@ -15538,7 +15548,8 @@ class TelegramBot:
                             # Never use the ordinary retrying/alternate-bot transport here.
                             sent = await bot.send_message(
                                 chat_id=route.chat_id, message_thread_id=route.thread_id,
-                                text=chunk, parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+                                text=chunk, parse_mode=None, disable_web_page_preview=True,
+                                entities=mention if tag and i == 0 else None,
                                 disable_notification=not tag or i > 0,
                             )
                         except (BadRequest, Forbidden, RetryAfter):
@@ -15548,7 +15559,26 @@ class TelegramBot:
                         if sent.chat_id != route.chat_id or sent.message_thread_id != route.thread_id:
                             raise RuntimeError("Telegram publication did not confirm the intended route")
                         ack(i, sent.message_id)
+                        ids.append(sent.message_id)
+                        # Telegram may trim whitespace at the edge of a message.
+                        if not sent.text or sent.text.strip() != chunk.strip():
+                            raise RuntimeError("Telegram did not confirm the original text")
                         self._note_chat_send_success(route.chat_id)
+                    # No body in the ordinary inbox, notifier, or event tap. The
+                    # local root may read its R38-protected copy to answer replies.
+                    delivery_id = f"pi-morning-posted:{private_path.name}"
+                    await append_inbox_entry_once(CHECK_INS, CHECK_INS, {
+                        "from": "PI morning relay",
+                        "from_team": PI_TEAM,
+                        "summary": f"morning-update already delivered {day}",
+                        "text": (f"morning-update already delivered {day}; Telegram message IDs: {ids}. "
+                                 "Do not repost. For replies only, the original text is the second value "
+                                 f"in the local-only file {private_path}."),
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "read": False,
+                    }, delivery_id=delivery_id)
+                    if not await inbox_has_delivery(CHECK_INS, CHECK_INS, delivery_id):
+                        raise RuntimeError("Check-ins root did not receive its non-posting record")
         except TimeoutError:
             if not attempted:
                 raise NoPublication from None

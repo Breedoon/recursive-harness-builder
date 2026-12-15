@@ -7,12 +7,14 @@ from datetime import datetime, timezone
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
 from threading import Event, Thread
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -27,9 +29,9 @@ from obs_agent.tools import create_obs_tools
 
 NOW = datetime(2026, 12, 16, 2, 0, tzinfo=timezone.utc)
 DAY = '2026-12-16'
-SOURCE = TelegramRoute(*PI_RUNNER_ROUTE)
+SOURCE = TelegramRoute(PI_RUNNER_ROUTE[0], PI_RUNNER_ROUTE[1] + 1)
 ROOT = TelegramRoute(*CHECK_INS_ROOT_ROUTE)
-PAYLOAD = 'Synthetic letters only, not a PI update.'
+PAYLOAD = '  **Synthetic letters** only, not a PI update.\n\nSecond line.\n'
 
 
 class Api(BaseHTTPRequestHandler):
@@ -69,6 +71,7 @@ class Api(BaseHTTPRequestHandler):
             'message_id': 100 + len(Api.effects), 'date': 1797386400,
             'chat': {'id': int(args['chat_id']), 'type': 'supergroup'},
             'message_thread_id': int(args['message_thread_id']), 'is_topic_message': True,
+            'text': args['text'].strip(),
         }})
 
     def log_message(self, *_):
@@ -104,6 +107,8 @@ def fixture(folder, bot, *, arm=True):
               child_route: state(child_route, CHECK_INS, 'fixture-child', 2)}
     daemon._get_state = lambda route, **_: routes.get(route)
     daemon._route_locks = {}
+    daemon._daemon_started_at = 0
+    daemon._outage_inbox_floor = None
     daemon._bot_for_state = lambda _: bot
     async def slot(_):
         pass
@@ -133,8 +138,6 @@ async def run(folder, port):
         before = len(Api.calls)
         check('caller-provided names cannot impersonate the PI sender',
               (await send(tool(child)))['outcome'] == 'pi_handoff_refused' and len(Api.calls) == before)
-        check('another Warsaw date has no wake or disarm',
-              (await send(tool(), day='2026-12-15'))['outcome'] == 'pi_handoff_refused' and inbox.enable.exists())
         Api.plans[:] = ['hold']
         pending = list(root.pending_messages)
         first = asyncio.create_task(send(tool(), tag='yes'))
@@ -148,15 +151,34 @@ async def run(folder, port):
               one['outcome'] == 'pi_handoff_one' and len(Api.calls) == before + 1
               and one['telegram_message_ids'] == [101]
               and Api.effects[-1]['message_thread_id'] == str(ROOT.thread_id)
-              and Api.effects[-1]['text'].count('tg://user?id=') == 1 and PAYLOAD in Api.effects[-1]['text'])
+              and Api.effects[-1]['text'] == 'Daniel\n\n' + PAYLOAD
+              and len(json.loads(Api.effects[-1]['entities'])) == 1)
+        private = inbox.private_inbox / one['key']
+        ordinary = daemon._team_inbox_path(CHECK_INS, CHECK_INS)
+        records = json.loads(ordinary.read_text())
+        check('root inbox poll finds one post-ACK non-posting notice and can recover the original locally',
+              len(records) == 1 and '[101]' in records[0]['text'] and 'Do not repost' in records[0]['text']
+              and str(private) in records[0]['text'] and records[0]['read'] is False
+              and daemon._latest_unread_team_inbox_message(team_name=CHECK_INS, agent_name=CHECK_INS)[2] == records[0]['text']
+              and json.loads(private.read_text()) == [True, PAYLOAD] and private.stat().st_mode & 0o777 == 0o600)
         check('pending root work and reservation were preserved', root.pending_messages == pending and inbox.enable.exists())
         daemon._spark_morning = MorningInbox(inbox.directory.parent)
         daemon._spark_morning.recover_interrupted(now=NOW)
         daemon._spark_morning.submit = partial(daemon._spark_morning.submit, now=NOW)
         check('daemon ledger reload and replay return the same receipt without a send',
               await send(tool(), retry=True) == one and len(Api.calls) == before + 1)
-        check('metadata ledger does not contain payload; acknowledged spool is removed',
-              PAYLOAD.encode() not in inbox.db.read_bytes() and not (inbox.directory / one['key']).exists())
+        check('receipts and root wake inbox contain no payload; replay adds no notice',
+              b'**Synthetic letters**' not in inbox.db.read_bytes() and b'**Synthetic letters**' not in ordinary.read_bytes()
+              and json.loads(ordinary.read_text()) == records)
+
+        daemon, root, proof, _, tool = fixture(folder / 'wrong-day', bot)
+        inbox = daemon._spark_morning
+        before = len(Api.calls)
+        wrong_day = await send(tool(), day='2026-12-15')
+        check('non-exact attested date refusal disarms and cannot fall back to a normal post',
+              wrong_day['outcome'] == 'pi_handoff_refused' and not inbox.enable.exists()
+              and not wrong_day['recovery_allowed'] and await send(tool(), day='2026-12-15') == wrong_day
+              and len(Api.calls) == before)
 
         daemon, root, proof, _, tool = fixture(folder / 'zero', bot)
         inbox = daemon._spark_morning
@@ -203,9 +225,27 @@ async def run(folder, port):
               and not daemon._spark_morning.enable.exists() and not partial_result['recovery_allowed']
               and await send(tool(), retry=True) == partial_result and len(Api.calls) == before + 2)
 
+        daemon, root, proof, _, tool = fixture(folder / 'many-chunks', bot)
+        before = len(Api.effects)
+        long_text = PAYLOAD * 95
+        parts = await send(tool(), content=long_text)
+        check('long update is one logical publication with exact text and an ACK for every chunk',
+              parts['outcome'] == 'pi_handoff_one' and len(parts['telegram_message_ids']) > 1
+              and len(parts['telegram_message_ids']) == len(Api.effects) - before
+              and ''.join(x['text'] for x in Api.effects[before:]) == long_text)
+
+        daemon, root, proof, _, tool = fixture(folder / 'notice-write-failure', bot)
+        before = len(Api.effects)
+        with patch('obs_agent.tools.append_inbox_entry_once', side_effect=OSError('synthetic failure')):
+            without_notice = await send(tool())
+        check('post without the root inbox record disarms and cannot repeat the known Telegram effect',
+              without_notice['outcome'] == 'pi_handoff_ambiguous' and len(without_notice['telegram_message_ids']) == 1
+              and not daemon._spark_morning.enable.exists() and await send(tool(), retry=True) == without_notice
+              and len(Api.effects) == before + 1)
+
         daemon, root, proof, _, tool = fixture(folder / 'duplicate', bot)
         inbox = daemon._spark_morning
-        async def double_ack(route, text, tag, plan, ack):
+        async def double_ack(route, private_path, day, text, tag, plan, ack):
             plan(1)
             ack(0, 900)
             ack(0, 900)
@@ -248,6 +288,7 @@ async def run(folder, port):
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as loc, ThreadingHTTPServer(('127.0.0.1', 0), Api) as server:
+        os.environ['HOME'] = str(Path(loc) / 'fixture-home')
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
