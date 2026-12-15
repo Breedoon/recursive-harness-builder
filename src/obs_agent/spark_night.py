@@ -17,6 +17,11 @@ WARSAW = ZoneInfo("Europe/Warsaw")
 RESERVED = "Sparks are reserved for the nightly PI run until it finishes or 08:00 Warsaw. Use a hosted model if the task permits, or resume after the reservation."
 
 
+def disarm(*, enable: Path = ENABLE) -> None:
+    """The enable marker is the only mutable control; in-flight work is untouched."""
+    enable.unlink(missing_ok=True)
+
+
 def phase(now: datetime | None = None, *, enable: Path = ENABLE, proof: Path = PROOF) -> str:
     """off, drain (01:30), cutoff (01:55), or pi (02:00 until done/08:00)."""
     local = (now or datetime.now(timezone.utc)).astimezone(WARSAW)

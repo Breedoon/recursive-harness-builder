@@ -37,7 +37,7 @@ except Exception:  # pragma: no cover - optional import error surfaced on cron c
 
 from telegram import Bot, Update
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest, Conflict, NetworkError, RetryAfter, TelegramError, TimedOut
+from telegram.error import BadRequest, Conflict, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import Application, ApplicationHandlerStop, CommandHandler, ContextTypes, MessageHandler, filters
 from telegram.request import HTTPXRequest
 
@@ -1198,6 +1198,12 @@ class TelegramBot:
             retention_days=self._config.telegram_state_retention_days
         )
         self._restore_state_from_store()
+        from obs_agent.spark_morning import MorningInbox
+        self._spark_morning = MorningInbox(self._state_dir())
+        try:
+            self._spark_morning.recover_interrupted()
+        except Exception as exc:
+            self._disarm_spark_morning(exc)
         # vault-b22t.5: no idle delivery or inbox sweep until the restart's kept
         # input is back on its routes (start_maintenance_resume), so the poller
         # cannot announce or deliver it a second time. Fails open after the
@@ -15477,12 +15483,85 @@ class TelegramBot:
             return None
         return resolved
 
+    def _disarm_spark_morning(self, error: Exception) -> None:
+        from obs_agent.spark_night import disarm
+
+        logger.error("Spark PI morning receipt failed: %s", type(error).__name__)
+        try:
+            disarm(enable=self._spark_morning.enable)
+        except OSError as exc:
+            logger.critical("Spark PI morning disarm failed: %s", type(exc).__name__)
+
+    async def _receive_spark_morning(self, sender_route: TelegramRoute,
+                                     content: str, summary: str | None) -> dict[str, Any] | None:
+        sender = self._get_state(sender_route, create=False)
+        try:
+            return await self._spark_morning.submit(
+                content, summary,
+                source_attested=(sender is not None and self._r38_route_is_local(sender_route)
+                                 and self._spark_night_role(sender) == "pi"),
+                wake=self._wake_spark_morning_root,
+            )
+        except Exception as exc:
+            self._disarm_spark_morning(exc)
+            return {"success": False, "outcome": "pi_handoff_ambiguous", "recovery_allowed": False}
+
+    async def _wake_spark_morning_root(self, route_key, text, tag, plan, ack) -> None:
+        """The Check-ins route handles this inbox item itself, without a model retyping it."""
+        from obs_agent.spark_morning import CHECK_INS, NoPublication
+
+        route = TelegramRoute(*route_key)
+        attempted = False
+        try:
+            async with asyncio.timeout(120):
+                async with self._get_route_lock(route):
+                    state = self._get_state(route, create=False)
+                    if (state is None or self._spark_night_role(state) != "check-ins-root"
+                            or not self._r38_route_is_local(route) or len(state.agent_lineage) != 1
+                            or self._state_inbox_projection(state, allow_jsonl_lookup=False) != (CHECK_INS, CHECK_INS)
+                            or state.busy or state.hook_state.pause_queue_delivery):
+                        raise NoPublication
+                    bot = self._bot_for_state(state)
+                    if bot is None:
+                        raise NoPublication
+                    rendered = md_to_telegram_html(text)
+                    if not rendered:
+                        raise NoPublication
+                    if tag:
+                        rendered = '<a href="tg://user?id=227177188">Daniel</a>\n\n' + rendered
+                    chunks = split_message(rendered)
+                    plan(len(chunks))
+                    for i, chunk in enumerate(chunks):
+                        await self._wait_for_chat_send_slot(route.chat_id)
+                        attempted = True
+                        try:
+                            # Never use the ordinary retrying/alternate-bot transport here.
+                            sent = await bot.send_message(
+                                chat_id=route.chat_id, message_thread_id=route.thread_id,
+                                text=chunk, parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+                                disable_notification=not tag or i > 0,
+                            )
+                        except (BadRequest, Forbidden, RetryAfter):
+                            if i == 0:
+                                raise NoPublication from None
+                            raise
+                        if sent.chat_id != route.chat_id or sent.message_thread_id != route.thread_id:
+                            raise RuntimeError("Telegram publication did not confirm the intended route")
+                        ack(i, sent.message_id)
+                        self._note_chat_send_success(route.chat_id)
+        except TimeoutError:
+            if not attempted:
+                raise NoPublication from None
+            raise
+
     async def _handle_inbox_message_notification(
         self,
         *,
         sender_route: TelegramRoute,
         payload: dict[str, Any],
     ) -> dict[str, Any] | None:
+        if payload.get("_pi_morning_probe"):
+            return await self._receive_spark_morning(sender_route, payload["content"], payload.get("summary"))
         team_name = str(payload.get("team_name") or "").strip()
         recipient = str(payload.get("recipient") or "").strip()
         if not team_name or not recipient:

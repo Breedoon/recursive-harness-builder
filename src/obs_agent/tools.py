@@ -1606,6 +1606,19 @@ def create_obs_tools(
         except ValueError:
             return _error_result("Cannot use SendInboxMessage: allow_cold_wake must be true or false")
 
+        from obs_agent.spark_morning import CHECK_INS
+
+        notifier = hook_state.inbox_message_notifier if hook_state is not None else None
+        if notifier is not None and team_name == recipient == CHECK_INS and content.startswith("morning-update "):
+            # This route owns its own attestation, private inbox, and ACK. Do
+            # not append a second generic inbox entry or fall back on error.
+            result = await notifier({"_pi_morning_probe": True, "content": content, "summary": summary})
+            if result is not None:
+                return {
+                    "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=True)}],
+                    "tool_use_result": result,
+                }
+
         def _r38_gate(target: str) -> str | None:
             """obs-76.3: rewrite content/summary for the recipient; an error text when the gate failed."""
             nonlocal content, summary, sender

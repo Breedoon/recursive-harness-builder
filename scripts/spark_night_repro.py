@@ -15,6 +15,8 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+
 from obs_agent import spark_night as night, turn_priority
 
 ROUTE_HEADER = 'x-obs-spark-route-key'
@@ -192,8 +194,31 @@ def run(proxy_path):
             with patch.object(night, 'phase', side_effect=OSError()):
                 check('policy failure passes as before', call(port, 'other') == 200 and
                       Upstream.seen[-1]['priority'] == 'background')
-            enable.unlink()
-            check('disarm reopens ordinary admission without restarting the proxy', call(port, 'other') == 200)
+            def health():
+                with urlopen(f'http://127.0.0.1:{port}/health', timeout=3) as reply:
+                    return json.load(reply)
+
+            set_role(ROOT_KEY, 'check-ins-root')
+            Upstream.root_accepted.clear()
+            Upstream.root_release.clear()
+            pending_root = threading.Thread(target=lambda: result.update(
+                pending_root=call(port, 'check-ins-root', 3, role_key=ROOT_KEY)))
+            pending_root.start()
+            check('PI-phase health and denial verified with an admitted root call in flight',
+                  Upstream.root_accepted.wait(2) and health()['spark_pi_night'] == 'pi' and call(port, 'other') == 403)
+            before_disarm = health()
+            control = Path(loc, 'unrelated-work')
+            control.touch()
+            night.disarm(enable=enable)
+            after_disarm = health()
+            check('one unlink changes only the marker and exposes phase off on the same socket',
+                  not enable.exists() and control.exists() and after_disarm['spark_pi_night'] == 'off' and
+                  before_disarm['source_sha256'] == after_disarm['source_sha256'] and pending_root.is_alive())
+            check('disarm reopens both ordinary wire protocols without restarting the proxy',
+                  call(port, 'other') == 200 and call(port, path='/v1/chat/completions') == 200)
+            Upstream.root_release.set()
+            pending_root.join(5)
+            check('root work admitted before disarm completed on its existing connection', result.get('pending_root') == 200)
             enable.touch()
             marker.touch()
             check('existence of current proof releases reservation', call(port, 'other') == 200 and
