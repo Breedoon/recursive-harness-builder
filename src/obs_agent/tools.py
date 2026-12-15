@@ -861,6 +861,10 @@ def create_obs_tools(
             )
         except ValueError:
             return _error_result(f"Cannot launch {tool_name}: notify_parent_on_completion must be true or false")
+        try:
+            hold_parent_notice = _coerce_bool_arg(args.get("hold_parent_notice", False), name="hold_parent_notice")
+        except ValueError:
+            return _error_result(f"Cannot launch {tool_name}: hold_parent_notice must be true or false")
         run_in_background = args.get("run_in_background")
         team_name = str(args.get("team_name", "")).strip() or None
         agent_name = str(args.get("agent_name") or "").strip() or None
@@ -1062,6 +1066,7 @@ def create_obs_tools(
                 "inherit_hooks": inherit_hooks,
                 "allow_cold_wake": allow_cold_wake,
                 "notify_parent_on_completion": notify_parent_on_completion,
+                "hold_parent_notice": hold_parent_notice,
             }
             if new_tree_chat is not None:
                 payload["new_tree_chat"] = new_tree_chat
@@ -1142,6 +1147,10 @@ def create_obs_tools(
             "notify_parent_on_completion": {
                 "type": "boolean",
                 "description": "Default true. Set false to suppress this child's successful completion notice to the launching parent; explicit messages and failure notices remain enabled.",
+            },
+            "hold_parent_notice": {
+                "type": "boolean",
+                "description": "Default false. Set true so this child's idle notice does not wake the launching parent while the child is only waiting on its own helpers; the parent gets it with its next turn, or when that work ends. Final results, failures, stops and stalls still wake the parent.",
             },
             # run_in_background: hardcoded true, not exposed in MCP schema
             # timeout_ms and max_turns: kept for internal/future use — not exposed in MCP schema

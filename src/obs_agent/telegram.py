@@ -454,6 +454,12 @@ class TelegramSessionState:
     # reused id() can never make a new notice look held): anything that
     # arrives later wakes the agent as before (review-1 B2, review-2 S1).
     held_notices: list = field(default_factory=list)
+    # obs-127: idle notices of children launched with hold_parent_notice, sent
+    # while the child still waits on its own helpers: (notice, task_id, held_at).
+    # They do not start a turn; any turn takes them, and the background poller
+    # releases each once its child's work has ended (_release_child_held_notices).
+    # In memory only: a restart snapshot keeps them as ordinary (waking) input.
+    child_held_notices: list = field(default_factory=list)
     # vault-b22t.5: the running turn's ConversationRunner, so restart
     # snapshots also carry the queued batch it owns until query() accepts it.
     active_runner: object | None = None
@@ -597,6 +603,12 @@ class _ForkTaskRecord:
     wake_source_route: TelegramRoute | None = None
     emit_parent_callback: bool = True
     notify_parent_on_completion: bool = True
+    # obs-127: an idle notice sent while this child still waits on its own
+    # helpers does not wake the launching parent (_enqueue_parent_notice).
+    hold_parent_notice: bool = False
+    # obs-127: this run answers a lineage parent's re-check; that parent is
+    # waiting, so its answer is never held. In memory only.
+    answering_recheck: bool = False
     # Restored after a maintenance restart or crash while mid-turn and not yet
     # called back: the launching parent is still owed a completion callback.
     # The next run of this child (inbox wake included) delivers it once.
@@ -699,6 +711,9 @@ _AUTO_DELIVERY_BACKOFF_BASE_SECONDS = 30.0
 _STARTUP_DELIVERY_HOLD_SECONDS = 120.0
 _CRASH_REFRESH_COALESCE_SECONDS = 1.0
 _AUTO_DELIVERY_BACKOFF_MAX_SECONDS = 30 * 60.0
+# obs-127: a held child idle notice wakes its parent after this long even if
+# the child still looks busy, so a stuck child can never strand a waiting parent.
+_CHILD_NOTICE_HOLD_MAX_SECONDS = 6 * 3600.0
 
 
 @dataclass(frozen=True)
@@ -2415,6 +2430,7 @@ class TelegramBot:
                 idle_ready=entry.idle_ready,
                 emit_parent_callback=False,
                 notify_parent_on_completion=entry.notify_parent_on_completion,
+                hold_parent_notice=entry.hold_parent_notice,
             )
             if (entry.created_at or 0.0) >= time.time() - 86400:
                 # vault-6dmhk.1: a restart restoring a recent handle is not a launch.
@@ -7147,6 +7163,7 @@ class TelegramBot:
             created_at=record.created_at,
             completed_at=record.completed_at,
             notify_parent_on_completion=record.notify_parent_on_completion,
+            hold_parent_notice=record.hold_parent_notice,
         )
 
     def _record_launch_attempt(self, record: _ForkTaskRecord, args: dict[str, Any], *, launch_kind: str) -> None:
@@ -9675,6 +9692,7 @@ class TelegramBot:
         await state.session_manager.async_reset()
         state.pending_messages.clear()
         state.held_notices.clear()
+        state.child_held_notices.clear()
         state.hook_state.reset()
         state.warning_sent = False
         self._prune_bindings_for_route(state.route)
@@ -12188,6 +12206,7 @@ class TelegramBot:
         state.hook_state.interrupt_flag = False
         state.hook_state.interrupt_requested = False
         state.held_notices.clear()  # this turn takes the kept queue
+        state.child_held_notices.clear()  # obs-127: and the held child notices
         state.turn_floor_message_id = (
             trigger_message.telegram_message_id
             if trigger_message is not None and isinstance(trigger_message.telegram_message_id, int)
@@ -13262,6 +13281,94 @@ class TelegramBot:
                 return True
         return False
 
+    def _subtree_has_unfinished(self, route: TelegramRoute, seen: set[TelegramRoute] | None = None) -> bool:
+        """obs-127: a task launched by ``route``, or by any task under it, is still working."""
+        seen = set() if seen is None else seen
+        if route in seen:
+            return False
+        seen.add(route)
+        for task_id, launcher in list(self._task_launch_parent.items()):
+            if launcher != route:
+                continue
+            child = self._fork_tasks_by_id.get(task_id)
+            if child is None or child.terminal_request:
+                continue
+            if (child.status or "completed") not in {"completed", "failed", "stopped"}:
+                return True
+            if child.child_route != route and self._subtree_has_unfinished(child.child_route, seen):
+                return True
+        return False
+
+    def _child_still_working(self, task_id: str, *, own_turn_ended: bool = False) -> bool:
+        """obs-127: the child of ``task_id``, or a helper under it, still has work to do.
+
+        True while the child waits on helpers it launched (obs-121.5 interim
+        wait or any unfinished task below it), has a turn running, or has
+        input queued that will start one. ``own_turn_ended`` skips the busy
+        check for the run whose notice is being sent right now.
+        """
+        record = self._fork_tasks_by_id.get(task_id)
+        if record is None or record.terminal_request:
+            return False
+        child = record.child_route
+        if child in self._interim_launchers:
+            return True
+        child_state = self._get_state(child, create=False)
+        if child_state is not None:
+            if child_state.busy and not own_turn_ended:
+                return True
+            if self._has_wake_worthy_queue(child_state):
+                return True
+        return self._subtree_has_unfinished(child)
+
+    def _enqueue_parent_notice(
+        self, parent_state: TelegramSessionState, record: _ForkTaskRecord, payload: str
+    ) -> None:
+        """Queue a child's run-end notice for its parent; obs-127 holds an interim idle one.
+
+        With ``hold_parent_notice`` an idle notice sent while the child still
+        waits on its own helpers does not start a parent turn: the parent gets
+        it with its next turn, or the background poller releases it once the
+        child's work has ended. Failures, stops, re-check answers and final
+        results are never held.
+        """
+        hold = (
+            record.hold_parent_notice
+            and record.status == "completed"
+            and not record.answering_recheck
+            and record.parent_route != record.child_route
+            and self._child_still_working(record.task_id, own_turn_ended=True)
+        )
+        if not hold:
+            parent_state.hook_state.enqueue(payload)
+            return
+        notice = QueuedMessage(text=payload)
+        parent_state.child_held_notices.append((notice, record.task_id, time.time()))
+        parent_state.hook_state.enqueue(notice)
+        logger.info(
+            "[team_wake] held idle notice while the child waits on its helpers task_id=%s parent=%s",
+            record.task_id,
+            parent_state.route,
+        )
+
+    def _release_child_held_notices(self, state: TelegramSessionState) -> None:
+        """obs-127: let a held idle notice wake its parent once its child's work has ended."""
+        if not state.child_held_notices:
+            return
+        now = time.time()
+        kept = []
+        for notice, task_id, held_at in state.child_held_notices:
+            if now - held_at < _CHILD_NOTICE_HOLD_MAX_SECONDS and self._child_still_working(task_id):
+                kept.append((notice, task_id, held_at))
+                continue
+            logger.info(
+                "[team_wake] released held idle notice task_id=%s parent=%s held_for=%.0fs",
+                task_id,
+                state.route,
+                now - held_at,
+            )
+        state.child_held_notices = kept
+
     def _note_interim_launcher(self, record: _ForkTaskRecord) -> None:
         """obs-121.5: after a task's run ends, settle whether its launcher still waits.
 
@@ -13652,6 +13759,7 @@ class TelegramBot:
         self._replay_parent_owed_wakes_once()
         self._resume_limit_ended_routes_once()
         for state in list(self._states_by_route.values()):
+            self._release_child_held_notices(state)
             delivery = self._background_delivery_tasks.get(state.route)
             if delivery is not None and not delivery.done():
                 continue
@@ -13707,10 +13815,11 @@ class TelegramBot:
 
     @staticmethod
     def _is_wake_worthy(state: TelegramSessionState, items: list) -> bool:
-        """A person's message, or anything not held back at a stop, starts a turn."""
-        if not state.held_notices:
+        """A person's message, or anything not held back (at a stop, or obs-127's held child notices), starts a turn."""
+        held = [*state.held_notices, *(notice for notice, _task_id, _at in state.child_held_notices)]
+        if not held:
             return bool(items)
-        return any(getattr(item, "is_human", False) or not any(item is h for h in state.held_notices)
+        return any(getattr(item, "is_human", False) or not any(item is h for h in held)
                    for item in items)
 
     @classmethod
@@ -15225,6 +15334,7 @@ class TelegramBot:
         if reply_state is not None and reply_state.hook_state.stop_requested_at is not None:
             reply_state = None
         if owed_callback:
+            record.answering_recheck = False
             logger.warning(
                 "[restore] delivering owed parent callback on wake task_id=%s parent=%s",
                 record.task_id,
@@ -15244,12 +15354,14 @@ class TelegramBot:
             # The parent asked and is waiting: a launch-time opt-out (ops-1014)
             # does not silence the answer to its own re-check.
             record.notify_parent_on_completion = True
+            record.answering_recheck = True
             logger.info(
                 "[team_wake] completion will call back the waking parent task_id=%s parent=%s",
                 record.task_id,
                 record.parent_route,
             )
         else:
+            record.answering_recheck = False
             record.parent_route = record.child_route
             record.parent_session_id_at_launch = (
                 current_child_session_id
@@ -15981,6 +16093,8 @@ class TelegramBot:
         record.wake_source_route = None
         record.emit_parent_callback = True
         record.notify_parent_on_completion = self._coerce_fork_flag(args.get("notify_parent_on_completion"))
+        record.hold_parent_notice = args.get("hold_parent_notice") is True
+        record.answering_recheck = False
         # The resumer gets the callback of this run; nothing else is owed.
         record.callback_owed = False
         self._register_team_worker_record(record)
@@ -16446,6 +16560,7 @@ class TelegramBot:
             team_name=team_name,
             agent_name=agent_name,
             notify_parent_on_completion=self._coerce_fork_flag(args.get("notify_parent_on_completion")),
+            hold_parent_notice=args.get("hold_parent_notice") is True,
         )
         self._fork_tasks_by_id[task_id] = record
         self._task_launch_parent[task_id] = record.parent_route
@@ -16735,8 +16850,8 @@ class TelegramBot:
             except Exception:
                 logger.exception("Failed to send parent completion marker for ForkTask task_id=%s", task_id)
             finally:
-                parent_state.hook_state.enqueue(
-                    self._build_fork_task_callback_payload(record)
+                self._enqueue_parent_notice(
+                    parent_state, record, self._build_fork_task_callback_payload(record)
                 )
 
         if (

@@ -98,6 +98,7 @@ class PersistedTaskHandleState:
     created_at: float
     completed_at: float | None
     notify_parent_on_completion: bool = True
+    hold_parent_notice: bool = False
 
 
 @dataclass(frozen=True)
@@ -448,6 +449,11 @@ class TelegramStateStore:
             column="notify_parent_on_completion",
             declaration="INTEGER NOT NULL DEFAULT 1",
         )
+        self._ensure_column_exists(
+            table="task_handle_state",
+            column="hold_parent_notice",
+            declaration="INTEGER NOT NULL DEFAULT 0",
+        )
         # Completion summaries are now always-on across all topic types.
         conn.execute(
             """
@@ -581,7 +587,8 @@ class TelegramStateStore:
                 parent_callback_message_id,
                 created_at,
                 completed_at,
-                notify_parent_on_completion
+                notify_parent_on_completion,
+                hold_parent_notice
             FROM task_handle_state
             ORDER BY updated_at ASC
             """
@@ -768,6 +775,7 @@ class TelegramStateStore:
                 created_at=float(row["created_at"] or 0.0),
                 completed_at=float(row["completed_at"]) if row["completed_at"] is not None else None,
                 notify_parent_on_completion=bool(row["notify_parent_on_completion"]),
+                hold_parent_notice=bool(row["hold_parent_notice"]),
             )
             for row in task_handle_rows
             if row["task_id"]
@@ -1173,6 +1181,7 @@ class TelegramStateStore:
         created_at: float,
         completed_at: float | None,
         notify_parent_on_completion: bool = True,
+        hold_parent_notice: bool = False,
     ) -> None:
         conn = self._require_conn()
         now = time.time()
@@ -1206,8 +1215,9 @@ class TelegramStateStore:
                 created_at,
                 completed_at,
                 updated_at,
-                notify_parent_on_completion
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                notify_parent_on_completion,
+                hold_parent_notice
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(task_id) DO UPDATE SET
                 parent_chat_id=excluded.parent_chat_id,
                 parent_thread_id=excluded.parent_thread_id,
@@ -1235,7 +1245,8 @@ class TelegramStateStore:
                 created_at=excluded.created_at,
                 completed_at=excluded.completed_at,
                 updated_at=excluded.updated_at,
-                notify_parent_on_completion=excluded.notify_parent_on_completion
+                notify_parent_on_completion=excluded.notify_parent_on_completion,
+                hold_parent_notice=excluded.hold_parent_notice
             """,
             (
                 task_id,
@@ -1266,6 +1277,7 @@ class TelegramStateStore:
                 completed_at,
                 now,
                 1 if notify_parent_on_completion else 0,
+                1 if hold_parent_notice else 0,
             ),
         )
 
