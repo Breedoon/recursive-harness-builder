@@ -37,6 +37,23 @@ def _tools() -> list[dict[str, Any]]:
     return response.get("tools") or []
 
 
+def _single_typed_properties(schema: dict[str, Any]) -> dict[str, Any]:
+    """obs-126: the Claude route accepts a flag or a count as its type or as text (``["boolean", "string"]``,
+    ``["integer", "string"]``), so callers that always sent text keep working. Antigravity gets the plain
+    ``boolean``/``integer`` the tool offered it before, and OBS's handlers still accept text from it."""
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        return schema
+    changed: dict[str, Any] = {}
+    for name, prop in properties.items():
+        kind = prop.get("type") if isinstance(prop, dict) else None
+        if isinstance(kind, list) and len(kind) == 2 and "string" in kind and ({"boolean", "integer"} & set(kind)):
+            changed[name] = {**prop, "type": next(k for k in kind if k != "string")}
+    if not changed:
+        return schema
+    return {**schema, "properties": {**properties, **changed}}
+
+
 def tool_json_schema(input_schema: Any) -> dict[str, Any]:
     """An OBS tool's input schema as JSON Schema (ops-826.4.14). Several OBS tools declare a bare
     ``{param: {"type": ..., "description": ...}}`` mapping or the SDK's ``{param: python_type}`` form
@@ -46,7 +63,7 @@ def tool_json_schema(input_schema: Any) -> dict[str, Any]:
     if not isinstance(input_schema, dict):
         return {"type": "object", "properties": {}}
     if "type" in input_schema and "properties" in input_schema:
-        return input_schema
+        return _single_typed_properties(input_schema)
     types = {str: "string", int: "integer", float: "number", bool: "boolean"}
     properties: dict[str, Any] = {}
     required = []

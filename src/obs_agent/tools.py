@@ -599,6 +599,62 @@ def _coerce_bool_arg(value, *, name: str) -> bool:
     raise ValueError(f"{name} must be true or false")
 
 
+class _ArgError(ValueError):
+    """A tool argument that is present but unusable; the text names the argument (obs-126)."""
+
+
+def _arg_blank(value: object) -> bool:
+    """Unset: absent, null or an empty string. Agents pass "" for the fields they do not use."""
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _arg_shown(value: object) -> str:
+    text = repr(value)
+    return text if len(text) <= 40 else text[:37] + "..."
+
+
+def _optional_bool_arg(args: dict, name: str, default: bool | None = None) -> bool | None:
+    """A boolean given as a boolean, 0/1, or text such as "true". Unset gives ``default``."""
+    value = args.get(name)
+    if _arg_blank(value):
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "1", "yes", "on"}:
+            return True
+        if lowered in {"false", "0", "no", "off"}:
+            return False
+    raise _ArgError(f"{name} must be true or false (got {_arg_shown(value)})")
+
+
+def _optional_int_arg(args: dict, name: str, default: int | None = None, *, minimum: int | None = None) -> int | None:
+    """A whole number given as a number or as text such as "3600". Unset gives ``default``."""
+    value = args.get(name)
+    if _arg_blank(value):
+        return default
+    number: int | None = None
+    if isinstance(value, bool):
+        number = None
+    elif isinstance(value, int):
+        number = value
+    elif isinstance(value, float) and value.is_integer():
+        number = int(value)
+    elif isinstance(value, str):
+        try:
+            number = int(value.strip())
+        except ValueError:
+            number = None
+    if number is None:
+        raise _ArgError(f"{name} must be a whole number (got {_arg_shown(value)})")
+    if minimum is not None and number < minimum:
+        raise _ArgError(f"{name} must be {minimum} or more (got {number})")
+    return number
+
+
 def _normalize_resume_arg(value: object) -> str | None:
     if value is None:
         return None
@@ -1195,35 +1251,28 @@ def create_obs_tools(
         return await _launch_task(args, tool_name="AgentTask", default_fork=True)
 
     async def _task_output(args: dict, *, tool_name: str) -> dict:
-        task_id = str(args.get("task_id", "")).strip()
-        team_name = str(args.get("team_name", "")).strip()
-        agent_name = str(args.get("agent_name", "")).strip()
+        task_id = str(args.get("task_id") or "").strip()
+        team_name = str(args.get("team_name") or "").strip()
+        agent_name = str(args.get("agent_name") or "").strip()
         if task_id and (team_name or agent_name):
-            return _error_result(f"Cannot use {tool_name}: task_id cannot be combined with stable identity")
+            return _error_result(f"Cannot use {tool_name}: task_id cannot be combined with team_name or agent_name; pass agent_name alone")
         if not task_id and not agent_name:
-            return _error_result(f"Cannot use {tool_name}: task_id or agent_name is required")
+            return _error_result(f"Cannot use {tool_name}: agent_name is required (task_id is the deprecated alternative)")
         if team_name and not agent_name:
             return _error_result(f"Cannot use {tool_name}: team_name requires agent_name")
         if team_name and not _SAFE_TEAM_IDENTITY_RE.fullmatch(team_name.lower()):
-            return _error_result(f"Cannot use {tool_name}: team_name must be a timestamp-prefixed stable identity")
+            return _error_result(f"Cannot use {tool_name}: team_name must be a timestamp-prefixed stable identity (got {_arg_shown(team_name)})")
         if agent_name and not _SAFE_AGENT_IDENTITY_RE.fullmatch(agent_name.lower()):
-            return _error_result(f"Cannot use {tool_name}: agent_name must be a hash-prefixed stable identity")
+            return _error_result(f"Cannot use {tool_name}: agent_name must be a hash-prefixed stable identity (got {_arg_shown(agent_name)})")
         if agent_name and not team_name:
             _caller_team, caller_error = _lookup_team_context()
             if caller_error:
                 return _error_result(f"Cannot use {tool_name}: {caller_error}")
-        block_raw = args.get("block")
-        timeout = args.get("timeout")
         try:
-            block = _coerce_bool_arg(block_raw, name="block")
-        except ValueError:
-            return _error_result(f"Cannot use {tool_name}: block must be true or false")
-        try:
-            timeout = int(timeout)
-        except (TypeError, ValueError):
-            return _error_result(f"Cannot use {tool_name}: timeout must be an integer")
-        if timeout < 0:
-            return _error_result(f"Cannot use {tool_name}: timeout must be non-negative")
+            block = _optional_bool_arg(args, "block", True)
+            timeout = _optional_int_arg(args, "timeout", 30000, minimum=0)
+        except _ArgError as exc:
+            return _error_result(f"Cannot use {tool_name}: {exc}")
         if hook_state is None or hook_state.fork_task_outputter is None:
             return _transport_unavailable(tool_name)
         try:
@@ -1246,26 +1295,30 @@ def create_obs_tools(
         "Inspect a running or completed AgentTask using stable agent_name with optional "
         "authorized team_name inference or deprecated/internal task_id compatibility, with bounded output.",
         {
-            "task_id": {
-                "type": "string",
-                "description": "Deprecated/internal compatibility task handle returned by AgentTask",
+            "type": "object",
+            "properties": {
+                "agent_name": {
+                    "type": "string",
+                    "description": "Stable hash-prefixed agent identity; team_name may be omitted to use the caller's accessible team. Required unless the deprecated task_id is given.",
+                },
+                "team_name": {
+                    "type": "string",
+                    "description": "Optional stable root team identity for an authorized on-behalf lookup; omit to infer the caller's accessible team",
+                },
+                "task_id": {
+                    "type": "string",
+                    "description": "Deprecated/internal compatibility task handle returned by AgentTask; use agent_name instead and do not combine the two",
+                },
+                "block": {
+                    "type": ["boolean", "string"],
+                    "description": "Whether to wait for completion. Defaults to true. Text \"true\"/\"false\" is accepted.",
+                },
+                "timeout": {
+                    "type": ["integer", "string"],
+                    "description": "Maximum wait time in milliseconds, 0 or more. Defaults to 30000. Whole-number text is accepted.",
+                },
             },
-            "team_name": {
-                "type": "string",
-                "description": "Optional stable root team identity for an authorized on-behalf lookup; omit to infer the caller's accessible team",
-            },
-            "agent_name": {
-                "type": "string",
-                "description": "Stable hash-prefixed agent identity; team_name may be omitted to use the caller's accessible team",
-            },
-            "block": {
-                "type": "boolean",
-                "description": "Whether to wait for completion",
-            },
-            "timeout": {
-                "type": "integer",
-                "description": "Maximum wait time in milliseconds",
-            },
+            "required": [],
         },
     )
     async def agent_task_output(args: dict) -> dict:
@@ -1273,18 +1326,18 @@ def create_obs_tools(
 
     async def _task_stop(args: dict, *, tool_name: str) -> dict:
         task_id = str(args.get("task_id") or args.get("shell_id") or "").strip()
-        team_name = str(args.get("team_name", "")).strip()
-        agent_name = str(args.get("agent_name", "")).strip()
+        team_name = str(args.get("team_name") or "").strip()
+        agent_name = str(args.get("agent_name") or "").strip()
         if task_id and (team_name or agent_name):
-            return _error_result(f"Cannot use {tool_name}: task_id cannot be combined with stable identity")
+            return _error_result(f"Cannot use {tool_name}: task_id cannot be combined with team_name or agent_name; pass agent_name alone")
         if not task_id and not agent_name:
-            return _error_result(f"Cannot use {tool_name}: task_id or agent_name is required")
+            return _error_result(f"Cannot use {tool_name}: agent_name is required (task_id is the deprecated alternative)")
         if team_name and not agent_name:
             return _error_result(f"Cannot use {tool_name}: team_name requires agent_name")
         if team_name and not _SAFE_TEAM_IDENTITY_RE.fullmatch(team_name.lower()):
-            return _error_result(f"Cannot use {tool_name}: team_name must be a timestamp-prefixed stable identity")
+            return _error_result(f"Cannot use {tool_name}: team_name must be a timestamp-prefixed stable identity (got {_arg_shown(team_name)})")
         if agent_name and not _SAFE_AGENT_IDENTITY_RE.fullmatch(agent_name.lower()):
-            return _error_result(f"Cannot use {tool_name}: agent_name must be a hash-prefixed stable identity")
+            return _error_result(f"Cannot use {tool_name}: agent_name must be a hash-prefixed stable identity (got {_arg_shown(agent_name)})")
         if agent_name and not team_name:
             _caller_team, caller_error = _lookup_team_context()
             if caller_error:
@@ -1308,101 +1361,64 @@ def create_obs_tools(
         "AgentTaskStop",
         "Stop a running AgentTask using stable agent_name with optional authorized team_name inference or deprecated/internal task_id input; repeated stable stops are idempotent.",
         {
-            "task_id": {
-                "type": "string",
-                "description": "Deprecated/internal compatibility task handle returned by AgentTask",
+            "type": "object",
+            "properties": {
+                "agent_name": {
+                    "type": "string",
+                    "description": "Stable hash-prefixed agent identity; team_name may be omitted to use the caller's accessible team. Required unless the deprecated task_id is given.",
+                },
+                "team_name": {
+                    "type": "string",
+                    "description": "Optional stable root team identity for an authorized on-behalf lookup; omit to infer the caller's accessible team",
+                },
+                "task_id": {
+                    "type": "string",
+                    "description": "Deprecated/internal compatibility task handle returned by AgentTask; use agent_name instead and do not combine the two",
+                },
+                "shell_id": {
+                    "type": "string",
+                    "description": "Deprecated alias for task_id, matching TaskStop.",
+                },
             },
-            "team_name": {
-                "type": "string",
-                "description": "Optional stable root team identity for an authorized on-behalf lookup; omit to infer the caller's accessible team",
-            },
-            "agent_name": {
-                "type": "string",
-                "description": "Stable hash-prefixed agent identity; team_name may be omitted to use the caller's accessible team",
-            },
-            "shell_id": {
-                "type": "string",
-                "description": "Deprecated alias for task_id, matching TaskStop.",
-            },
+            "required": [],
         },
     )
     async def agent_task_stop(args: dict) -> dict:
         return await _task_stop(args, tool_name="AgentTaskStop")
 
     async def _cron_create(args: dict, *, tool_name: str) -> dict:
-        prompt = str(args.get("prompt", "")).strip()
-        prompt_file = str(args.get("prompt_file", "") or "").strip()
+        prompt = str(args.get("prompt") or "").strip()
+        prompt_file = str(args.get("prompt_file") or "").strip()
         if not prompt and not prompt_file:
             return _error_result(f"Cannot use {tool_name}: prompt is required unless prompt_file is given")
-        cron = str(args.get("cron", "")).strip()
-        schedule_mode_raw = args.get("schedule_mode")
-        schedule_mode = (
-            str(schedule_mode_raw).strip().lower()
-            if schedule_mode_raw is not None
-            else ""
-        )
+        cron = str(args.get("cron") or "").strip()
+        schedule_mode = str(args.get("schedule_mode") or "").strip().lower()
+        try:
+            interval_seconds = _optional_int_arg(args, "interval_seconds", minimum=0)
+            max_runs = _optional_int_arg(args, "max_runs", 1, minimum=1)
+            reset_session = _optional_bool_arg(args, "reset_session")
+        except _ArgError as exc:
+            return _error_result(f"Cannot use {tool_name}: {exc}")
         if not schedule_mode:
-            if args.get("interval_seconds") is not None:
+            if interval_seconds is not None:
                 schedule_mode = "interval"
             elif cron:
                 schedule_mode = "cron"
         if schedule_mode not in {"interval", "cron"}:
             return _error_result(
-                f"Cannot use {tool_name}: schedule_mode must be interval or cron"
+                f"Cannot use {tool_name}: schedule_mode must be interval or cron "
+                f"(got {_arg_shown(schedule_mode)}; set interval_seconds or cron to have it inferred)"
             )
         if schedule_mode == "cron" and not cron:
             return _error_result(f"Cannot use {tool_name}: cron is required for schedule_mode=cron")
-
-        interval_seconds_raw = args.get("interval_seconds")
-        interval_seconds: int | None = None
-        if interval_seconds_raw is not None:
-            try:
-                interval_seconds = int(interval_seconds_raw)
-            except (TypeError, ValueError):
-                return _error_result(
-                    f"Cannot use {tool_name}: interval_seconds must be an integer"
-                )
-            if interval_seconds < 0:
-                return _error_result(
-                    f"Cannot use {tool_name}: interval_seconds must be non-negative"
-                )
-        max_runs_raw = args.get("max_runs")
-        max_runs: int = 1
-        if max_runs_raw is not None:
-            try:
-                max_runs = int(max_runs_raw)
-            except (TypeError, ValueError):
-                return _error_result(f"Cannot use {tool_name}: max_runs must be an integer")
-            if max_runs <= 0:
-                return _error_result(f"Cannot use {tool_name}: max_runs must be positive")
-
-        reset_session_raw = args.get("reset_session")
-        reset_session: bool | None = None
-        if reset_session_raw is not None:
-            if isinstance(reset_session_raw, bool):
-                reset_session = reset_session_raw
-            elif isinstance(reset_session_raw, (int, float)):
-                reset_session = bool(int(reset_session_raw))
-            elif isinstance(reset_session_raw, str):
-                normalized = reset_session_raw.strip().lower()
-                if normalized in {"true", "1", "yes", "on"}:
-                    reset_session = True
-                elif normalized in {"false", "0", "no", "off"}:
-                    reset_session = False
-                else:
-                    return _error_result(
-                        f"Cannot use {tool_name}: reset_session must be a boolean"
-                    )
-            else:
-                return _error_result(
-                    f"Cannot use {tool_name}: reset_session must be a boolean"
-                )
+        if schedule_mode == "interval" and interval_seconds is None:
+            return _error_result(f"Cannot use {tool_name}: interval_seconds is required for schedule_mode=interval")
 
         legacy_run_mode = str(args.get("run_mode") or "").strip().lower()
         if reset_session is None and legacy_run_mode:
             if legacy_run_mode not in {"continue", "reset_session"}:
                 return _error_result(
-                    f"Cannot use {tool_name}: run_mode must be continue or reset_session"
+                    f"Cannot use {tool_name}: run_mode must be continue or reset_session (got {_arg_shown(legacy_run_mode)})"
                 )
             reset_session = legacy_run_mode == "reset_session"
         if reset_session is None:
@@ -1411,7 +1427,7 @@ def create_obs_tools(
         inherit = str(args.get("inherit") or "").strip().lower() or "none"
         if inherit not in {"none", "fork", "all"}:
             return _error_result(
-                f"Cannot use {tool_name}: inherit must be none, fork, or all"
+                f"Cannot use {tool_name}: inherit must be none, fork, or all (got {_arg_shown(inherit)})"
             )
 
         if hook_state is None or hook_state.cron_creator is None:
@@ -1471,67 +1487,71 @@ def create_obs_tools(
         "Default behavior is one-shot (max_runs=1). "
         "Repeat by setting max_runs > 1.",
         {
-            "schedule_mode": {
-                "type": "string",
-                "description": (
-                    "interval or cron. interval = inactivity-based (re-anchored on topic completion/stop); "
-                    "cron = wall-clock. If omitted, inferred from provided fields."
-                ),
+            "type": "object",
+            "properties": {
+                "schedule_mode": {
+                    "type": "string",
+                    "description": (
+                        "interval or cron. interval = inactivity-based (re-anchored on topic completion/stop); "
+                        "cron = wall-clock. If omitted, inferred from provided fields."
+                    ),
+                },
+                "cron": {
+                    "type": "string",
+                    "description": (
+                        "Cron expression for schedule_mode=cron (wall-clock). "
+                        "Standard 5-field cron syntax."
+                    ),
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Prompt injected when this schedule fires. Optional when prompt_file is given.",
+                },
+                "prompt_file": {
+                    "type": "string",
+                    "description": (
+                        "Optional file (vault-relative, absolute or ~) re-read at EVERY fire and "
+                        "appended after prompt, so a memory/checkpoint file can be the wake prompt."
+                    ),
+                },
+                "interval_seconds": {
+                    "type": ["integer", "string"],
+                    "description": (
+                        "Interval seconds for schedule_mode=interval. "
+                        "After each topic completion/stop, next run is scheduled after this many seconds. "
+                        "0 means trigger on topic stop."
+                    ),
+                },
+                "reset_session": {
+                    "type": ["boolean", "string"],
+                    "description": "If true, clear the session before each scheduled run.",
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Optional short schedule name shown in completion messages.",
+                },
+                "max_runs": {
+                    "type": ["integer", "string"],
+                    "description": "Run cap. Defaults to 1 when omitted.",
+                },
+                "from": {
+                    "type": "string",
+                    "description": "Optional RFC3339 start timestamp for active window start (inclusive).",
+                },
+                "until": {
+                    "type": "string",
+                    "description": "Optional RFC3339 cutoff timestamp; schedule stops at/after this time.",
+                },
+                "inherit": {
+                    "type": "string",
+                    "description": "Optional inheritance mode: none, fork, or all.",
+                },
+                "run_mode": {
+                    "type": "string",
+                    "description": "Deprecated alias: continue or reset_session.",
+                },
             },
-            "cron": {
-                "type": "string",
-                "description": (
-                    "Cron expression for schedule_mode=cron (wall-clock). "
-                    "Standard 5-field cron syntax."
-                ),
-            },
-            "prompt": {
-                "type": "string",
-                "description": "Prompt injected when this schedule fires. Optional when prompt_file is given.",
-            },
-            "prompt_file": {
-                "type": "string",
-                "description": (
-                    "Optional file (vault-relative, absolute or ~) re-read at EVERY fire and "
-                    "appended after prompt, so a memory/checkpoint file can be the wake prompt."
-                ),
-            },
-            "interval_seconds": {
-                "type": "integer",
-                "description": (
-                    "Interval seconds for schedule_mode=interval. "
-                    "After each topic completion/stop, next run is scheduled after this many seconds. "
-                    "0 means trigger on topic stop."
-                ),
-            },
-            "reset_session": {
-                "type": "boolean",
-                "description": "If true, clear the session before each scheduled run.",
-            },
-            "description": {
-                "type": "string",
-                "description": "Optional short schedule name shown in completion messages.",
-            },
-            "max_runs": {
-                "type": "integer",
-                "description": "Run cap. Defaults to 1 when omitted.",
-            },
-            "from": {
-                "type": "string",
-                "description": "Optional RFC3339 start timestamp for active window start (inclusive).",
-            },
-            "until": {
-                "type": "string",
-                "description": "Optional RFC3339 cutoff timestamp; schedule stops at/after this time.",
-            },
-            "inherit": {
-                "type": "string",
-                "description": "Optional inheritance mode: none, fork, or all.",
-            },
-            "run_mode": {
-                "type": "string",
-                "description": "Deprecated alias: continue or reset_session.",
-            },
+            "required": [],
         },
     )
     async def cron_create(args: dict) -> dict:
@@ -1549,10 +1569,14 @@ def create_obs_tools(
         "CronDelete",
         "Delete one schedule by ID in the current topic route.",
         {
-            "id": {
-                "type": "string",
-                "description": "Schedule ID returned by CronCreate.",
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "Schedule ID returned by CronCreate.",
+                },
             },
+            "required": ["id"],
         },
     )
     async def cron_delete(args: dict) -> dict:
@@ -1603,9 +1627,9 @@ def create_obs_tools(
                 "Cannot send must_reply to yourself — this would cause an infinite wake loop."
             )
         try:
-            allow_cold_wake = _coerce_bool_arg(args.get("allow_cold_wake", False), name="allow_cold_wake")
-        except ValueError:
-            return _error_result("Cannot use SendInboxMessage: allow_cold_wake must be true or false")
+            allow_cold_wake = bool(_optional_bool_arg(args, "allow_cold_wake", False))
+        except _ArgError as exc:
+            return _error_result(f"Cannot use SendInboxMessage: {exc}")
 
         from obs_agent.spark_morning import CHECK_INS
 
@@ -1909,14 +1933,12 @@ def create_obs_tools(
             return _error_result(
                 "Cannot use ReadInbox: agent is required or must be inferable from current lineage"
             )
-        include_read = _coerce_bool_arg(args.get("include_read", False), name="include_read")
-        mark_read = _coerce_bool_arg(args.get("mark_read", True), name="mark_read")
         try:
-            limit = int(args.get("limit", 50))
-        except (TypeError, ValueError):
-            return _error_result("Cannot use ReadInbox: limit must be an integer")
-        if limit <= 0:
-            return _error_result("Cannot use ReadInbox: limit must be positive")
+            include_read = bool(_optional_bool_arg(args, "include_read", False))
+            mark_read = bool(_optional_bool_arg(args, "mark_read", True))
+            limit = _optional_int_arg(args, "limit", 50, minimum=1)
+        except _ArgError as exc:
+            return _error_result(f"Cannot use ReadInbox: {exc}")
         own = bootstrap is not None and agent == bootstrap.agent_name and team_name == bootstrap.root_team_key
         read_gate = hook_state.inbox_read_gate if hook_state is not None else None
         if not own and read_gate is not None:
@@ -2098,14 +2120,21 @@ def create_obs_tools(
         "session_lineage",
         "Return the current OBS lineage/bootstrap identity for this session.",
         {
-            "include_xml": {
-                "type": "boolean",
-                "description": "Include the raw bootstrap XML payload in the response. Defaults to false.",
+            "type": "object",
+            "properties": {
+                "include_xml": {
+                    "type": ["boolean", "string"],
+                    "description": "Include the raw bootstrap XML payload in the response. Defaults to false. Text \"true\"/\"false\" is accepted.",
+                },
             },
+            "required": [],
         },
     )
     async def session_lineage(args: dict) -> dict:
-        include_xml = _coerce_bool_arg(args.get("include_xml", False), name="include_xml")
+        try:
+            include_xml = bool(_optional_bool_arg(args, "include_xml", False))
+        except _ArgError as exc:
+            return _error_result(f"Cannot use session_lineage: {exc}")
         bootstrap = _current_obs_bootstrap()
         if bootstrap is None:
             return _error_result("Cannot use session_lineage: no OBS bootstrap found for current session")
