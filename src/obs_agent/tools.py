@@ -1264,15 +1264,15 @@ def create_obs_tools(
             return _error_result(f"Cannot use {tool_name}: team_name must be a timestamp-prefixed stable identity (got {_arg_shown(team_name)})")
         if agent_name and not _SAFE_AGENT_IDENTITY_RE.fullmatch(agent_name.lower()):
             return _error_result(f"Cannot use {tool_name}: agent_name must be a hash-prefixed stable identity (got {_arg_shown(agent_name)})")
-        if agent_name and not team_name:
-            _caller_team, caller_error = _lookup_team_context()
-            if caller_error:
-                return _error_result(f"Cannot use {tool_name}: {caller_error}")
         try:
             block = _optional_bool_arg(args, "block", True)
             timeout = _optional_int_arg(args, "timeout", 30000, minimum=0)
         except _ArgError as exc:
             return _error_result(f"Cannot use {tool_name}: {exc}")
+        if agent_name and not team_name:
+            _caller_team, caller_error = _lookup_team_context()
+            if caller_error:
+                return _error_result(f"Cannot use {tool_name}: {caller_error}")
         if hook_state is None or hook_state.fork_task_outputter is None:
             return _transport_unavailable(tool_name)
         try:
