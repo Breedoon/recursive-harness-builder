@@ -26,6 +26,14 @@ class NoPublication(Exception):
     """The route did not send, or Telegram positively rejected the first send."""
 
 
+class PublicationRateLimited(NoPublication):
+    """Telegram positively rate-limited the first send on an admitted route."""
+
+
+class PublicationUncertain(Exception):
+    """Telegram delivery is uncertain but the attested root and ledger are intact."""
+
+
 class MorningInbox:
     def __init__(self, state_dir: Path):
         self.enable = state_dir / ENABLE.name
@@ -40,11 +48,14 @@ class MorningInbox:
         self.directory.mkdir(mode=0o700, exist_ok=True)
         con = sqlite3.connect(self.db, isolation_level=None)
         try:
+            con.execute("BEGIN IMMEDIATE")
             con.execute("""CREATE TABLE IF NOT EXISTS inbox (
                 day TEXT PRIMARY KEY, key TEXT UNIQUE NOT NULL, chat INTEGER NOT NULL,
                 thread INTEGER NOT NULL, state TEXT NOT NULL, wakes INTEGER NOT NULL,
-                planned INTEGER NOT NULL DEFAULT 0, ack TEXT NOT NULL DEFAULT '[]')""")
-            con.execute("BEGIN IMMEDIATE")
+                planned INTEGER NOT NULL DEFAULT 0, ack TEXT NOT NULL DEFAULT '[]',
+                reservation_retained INTEGER NOT NULL DEFAULT 0)""")
+            if not any(row[1] == "reservation_retained" for row in con.execute("PRAGMA table_info(inbox)")):
+                con.execute("ALTER TABLE inbox ADD COLUMN reservation_retained INTEGER NOT NULL DEFAULT 0")
             yield con
             con.commit()
         finally:
@@ -56,7 +67,8 @@ class MorningInbox:
         today = (now or datetime.now(timezone.utc)).astimezone(WARSAW).date().isoformat()
         with self._transaction() as db:
             if db.execute(
-                "SELECT 1 FROM inbox WHERE state='claimed' OR (day=? AND state IN ('zero','ambiguous','duplicate','refused'))",
+                "SELECT 1 FROM inbox WHERE state='claimed' OR "
+                "(day=? AND reservation_retained=0 AND state IN ('zero','ambiguous','duplicate','refused'))",
                 (today,),
             ).fetchone():
                 disarm(enable=self.enable)
@@ -69,7 +81,8 @@ class MorningInbox:
             return db.execute("SELECT 1 FROM inbox WHERE day=?", (day,)).fetchone() is not None
 
     @staticmethod
-    def _result(key: str | None, state: str, wakes: int = 0, ack: list | None = None) -> dict:
+    def _result(key: str | None, state: str, wakes: int = 0, ack: list | None = None,
+                *, reservation_retained: bool = False) -> dict:
         return {
             "success": state == "one",
             "outcome": f"pi_handoff_{state}",
@@ -77,6 +90,7 @@ class MorningInbox:
             "wake_claims": wakes,
             "telegram_message_ids": ack or [],
             "recovery_allowed": state == "zero" and wakes == 1,
+            "reservation_retained": reservation_retained,
         }
 
     async def submit(self, content: str, summary: str | None, *, source_attested: bool,
@@ -109,9 +123,11 @@ class MorningInbox:
                            (day, secrets.token_hex(16), *route))
             return self._result(None, "refused")
         with self._transaction() as db:
-            row = db.execute("SELECT key, state, wakes, ack FROM inbox WHERE day=?", (day,)).fetchone()
+            row = db.execute(
+                "SELECT key,state,wakes,ack,reservation_retained FROM inbox WHERE day=?", (day,),
+            ).fetchone()
             if row:
-                key, state, wakes, ack = row
+                key, state, wakes, ack, retained = row
                 if state == "claimed":
                     if key in self.active:
                         return self._result(key, "pending", wakes)
@@ -119,11 +135,12 @@ class MorningInbox:
                     db.execute("UPDATE inbox SET state='ambiguous' WHERE key=?", (key,))
                     return self._result(key, "ambiguous", wakes, json.loads(ack))
                 if state != "zero" or not recovery or wakes != 1:
-                    return self._result(key, state, wakes, json.loads(ack))
+                    return self._result(key, state, wakes, json.loads(ack), reservation_retained=bool(retained))
                 # Explicit recovery consumes the one remaining wake claim. The
                 # original local inbox entry is immutable; ignore a new body.
                 wakes = 2
-                db.execute("UPDATE inbox SET state='claimed', wakes=2, planned=0 WHERE key=?", (key,))
+                db.execute("UPDATE inbox SET state='claimed',wakes=2,planned=0,reservation_retained=0 WHERE key=?",
+                           (key,))
             else:
                 if recovery:
                     return self._result(None, "refused")
@@ -142,6 +159,10 @@ class MorningInbox:
                 tag, text = json.loads(private_path.read_text())
                 await wake(route, private_path, day, text, tag, lambda n: self._plan(key, n),
                            lambda slot, msg_id: self._ack(key, route, slot, msg_id))
+            except PublicationRateLimited:
+                return self._finish(key, wakes, zero=True, retain=True)
+            except PublicationUncertain:
+                return self._finish(key, wakes, interrupted=True, retain=True)
             except NoPublication:
                 return self._finish(key, wakes, zero=True)
             except asyncio.CancelledError:
@@ -179,10 +200,12 @@ class MorningInbox:
             db.execute("UPDATE inbox SET state='duplicate' WHERE key=?", (key,))
         raise RuntimeError("conflicting Telegram acknowledgement")
 
-    def _finish(self, key: str, wakes: int, *, zero: bool = False, interrupted: bool = False) -> dict:
+    def _finish(self, key: str, wakes: int, *, zero: bool = False, interrupted: bool = False,
+                retain: bool = False) -> dict:
         with self._transaction() as db:
             status, planned, raw = db.execute("SELECT state,planned,ack FROM inbox WHERE key=?", (key,)).fetchone()
             ack = json.loads(raw)
+            retain = retain and status == "claimed" and planned > 0 and self.enable.exists()
             if status == "claimed":
                 if not interrupted and not zero and planned > 0 and planned == len(ack):
                     status = "one"
@@ -190,9 +213,9 @@ class MorningInbox:
                     status = "zero"
                 else:
                     status = "ambiguous"
-            if status != "one":
+            if status != "one" and not retain:
                 disarm(enable=self.enable)
-            db.execute("UPDATE inbox SET state=? WHERE key=?", (status, key))
+            db.execute("UPDATE inbox SET state=?,reservation_retained=? WHERE key=?", (status, retain, key))
         if status == "zero" and wakes >= 2:
             (self.private_inbox / key).unlink(missing_ok=True)
-        return self._result(key, status, wakes, ack)
+        return self._result(key, status, wakes, ack, reservation_retained=retain)

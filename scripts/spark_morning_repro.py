@@ -60,6 +60,10 @@ class Api(BaseHTTPRequestHandler):
         if plan == 'reject':
             self.reply(400, {'ok': False, 'error_code': 400, 'description': 'Bad Request: fixture reject'})
             return
+        if plan == 'rate_limit':
+            self.reply(429, {'ok': False, 'error_code': 429, 'description': 'Too Many Requests',
+                             'parameters': {'retry_after': 3}})
+            return
         Api.effects.append(args)
         if plan == 'lose_response':
             self.close_connection = True
@@ -221,15 +225,46 @@ async def run(folder, port):
               and not zero_twice['recovery_allowed'] and await send(tool(), retry=True) == zero_twice
               and len(Api.calls) == before + 2)
 
+        daemon, root, proof, _, tool = await fixture(folder / 'rate-limited', bot)
+        inbox = daemon._spark_morning
+        Api.plans[:] = ['rate_limit', 'rate_limit']
+        before = len(Api.calls)
+        zero = await send(tool())
+        check('rate-limited first send retains PI and allows one known-zero recovery',
+              zero['outcome'] == 'pi_handoff_zero' and zero['reservation_retained']
+              and zero['recovery_allowed'] and not zero['telegram_message_ids']
+              and phase(NOW, enable=inbox.enable, proof=proof) == 'pi' and await send(tool()) == zero)
+        zero_twice = await send(tool(), retry=True)
+        check('second rate limit retains PI but permits no third keyed send',
+              zero_twice['outcome'] == 'pi_handoff_zero' and zero_twice['reservation_retained']
+              and not zero_twice['recovery_allowed'] and await send(tool(), retry=True) == zero_twice
+              and len(Api.calls) == before + 2 and inbox.enable.exists())
+
         daemon, root, proof, _, tool = await fixture(folder / 'lost-response', bot)
         Api.plans[:] = ['lose_response']
         before = len(Api.calls)
         effects_before = len(Api.effects)
         ambig = await send(tool())
-        check('accepted request with lost response disarms without either kind of resend',
+        check('accepted request with lost response retains PI but permits no keyed resend',
               ambig['outcome'] == 'pi_handoff_ambiguous' and not ambig['recovery_allowed']
-              and not daemon._spark_morning.enable.exists() and await send(tool(), retry=True) == ambig
+              and ambig['reservation_retained'] and daemon._spark_morning.enable.exists()
+              and await send(tool(), retry=True) == ambig
               and len(Api.calls) == before + 1 and len(Api.effects) == effects_before + 1)
+        inbox = daemon._spark_morning
+        daemon._spark_morning = MorningInbox(inbox.directory.parent)
+        daemon._spark_morning.recover_interrupted(now=NOW)
+        daemon._spark_morning.submit = partial(daemon._spark_morning.submit, now=NOW)
+        check('classified transport ambiguity survives a daemon reload without a keyed replay',
+              inbox.enable.exists() and await send(tool(), retry=True) == ambig and len(Api.calls) == before + 1)
+        daemon._run_and_send = AsyncMock()
+        notice = await tool()({'recipient': CHECK_INS, 'team_name': CHECK_INS,
+                               'content': f'pi-handoff-check {DAY} retained'})
+        await asyncio.gather(*list(daemon._detached_wake_tasks))
+        received = daemon._run_and_send.await_args.kwargs
+        check('ordinary status notice wakes only the background-eligible Check-ins root while armed',
+              notice['tool_use_result']['delivered'] and received['state'] is root
+              and daemon._spark_night_role(root) == 'check-ins-root' and 'pi-handoff-check' in received['user_text']
+              and phase(NOW, enable=inbox.enable, proof=proof) == 'pi' and len(Api.calls) == before + 1)
 
         daemon, root, proof, _, tool = await fixture(folder / 'partial', bot)
         Api.plans[:] = ['ok', 'reject']
@@ -244,10 +279,32 @@ async def run(folder, port):
         Api.plans[:] = ['trim_text']
         before = len(Api.effects)
         trimmed = await send(tool())
-        check('Telegram changed returned text: known side effect, no exact receipt, disarm and never resend',
+        check('Telegram changed returned text: no exact receipt, retain PI but never replay the key',
               trimmed['outcome'] == 'pi_handoff_ambiguous' and len(trimmed['telegram_message_ids']) == 1
-              and not daemon._spark_morning.enable.exists() and await send(tool(), retry=True) == trimmed
+              and trimmed['reservation_retained'] and daemon._spark_morning.enable.exists()
+              and await send(tool(), retry=True) == trimmed
               and len(Api.effects) == before + 1)
+
+        for name, plans, expected_calls, stage, error, retain in (
+            ('second-readback', ['ok', 'trim_text'], 2, 'text_readback', 'PublicationUncertain', True),
+            ('third-rejected', ['ok', 'ok', 'reject'], 3, 'send', 'BadRequest', False),
+            ('third-response-lost', ['ok', 'ok', 'lose_response'], 3, 'send', 'NetworkError', True),
+        ):
+            daemon, _, _, _, tool = await fixture(folder / name, bot)
+            Api.plans[:] = plans
+            before = len(Api.calls)
+            with patch('obs_agent.telegram.logger.warning') as warn, patch('obs_agent.telegram.logger.info') as info:
+                outcome = await send(tool(), content='a' * 7800 + '\n' * 300 + 'c' * 800)
+            check(f'{name}: same incomplete receipt, distinct content-free per-chunk evidence',
+                  outcome['outcome'] == 'pi_handoff_ambiguous' and len(outcome['telegram_message_ids']) == 2
+                  and len(Api.calls) == before + expected_calls and outcome['reservation_retained'] is retain
+                  and daemon._spark_morning.enable.exists() is retain
+                  and info.call_args_list[-1].args == (
+                      'Spark PI morning chunk attempt: day=%s slot=%d total=%d', DAY, expected_calls, 3,
+                  ) and warn.call_args.args == (
+                      'Spark PI morning chunk failed: day=%s slot=%d stage=%s class=%s',
+                      DAY, expected_calls, stage, error,
+                  ))
 
         daemon, root, proof, _, tool = await fixture(folder / 'many-chunks', bot)
         before = len(Api.effects)
@@ -297,6 +354,22 @@ async def run(folder, port):
               row == ('ambiguous', 1, '[]') and not inbox.enable.exists())
         abandoned.cancel()
         await asyncio.gather(abandoned, return_exceptions=True)
+
+        daemon, _, _, _, tool = await fixture(folder / 'legacy-ledger', bot)
+        inbox = daemon._spark_morning
+        inbox.directory.mkdir()
+        with sqlite3.connect(inbox.db) as db:
+            db.execute("""CREATE TABLE inbox (day TEXT PRIMARY KEY, key TEXT UNIQUE NOT NULL,
+                chat INTEGER NOT NULL, thread INTEGER NOT NULL, state TEXT NOT NULL, wakes INTEGER NOT NULL,
+                planned INTEGER NOT NULL DEFAULT 0, ack TEXT NOT NULL DEFAULT '[]')""")
+            db.execute("INSERT INTO inbox VALUES (?, 'fixture-legacy-key', ?, ?, 'ambiguous', 1, 3, '[800, 801]')",
+                       (DAY, *CHECK_INS_ROOT_ROUTE))
+        inbox.recover_interrupted(now=NOW)
+        before = len(Api.calls)
+        legacy = await send(tool(), retry=True)
+        check('old ledger migrates without treating old ambiguity as retained or reopening it',
+              legacy['outcome'] == 'pi_handoff_ambiguous' and legacy['telegram_message_ids'] == [800, 801]
+              and not legacy['reservation_retained'] and not inbox.enable.exists() and len(Api.calls) == before)
 
         daemon, root, proof, _, tool = await fixture(folder / 'root-check', bot)
         root.agent_lineage *= 2

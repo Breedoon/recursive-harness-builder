@@ -15620,7 +15620,7 @@ class TelegramBot:
 
     async def _wake_spark_morning_root(self, route_key, private_path, day, text, tag, plan, ack) -> None:
         """The Check-ins route handles this inbox item itself, without a model retyping it."""
-        from obs_agent.spark_morning import CHECK_INS, NoPublication
+        from obs_agent.spark_morning import CHECK_INS, NoPublication, PublicationRateLimited, PublicationUncertain
         from obs_agent.spark_night import PI_TEAM
         from obs_agent.tools import append_inbox_entry_once, inbox_has_delivery
 
@@ -15656,9 +15656,12 @@ class TelegramBot:
                     plan(len(chunks))
                     ids = []
                     for i, chunk in enumerate(chunks):
-                        await self._wait_for_chat_send_slot(route.chat_id)
-                        attempted = True
+                        stage = "send_slot"
+                        logger.info("Spark PI morning chunk attempt: day=%s slot=%d total=%d", day, i + 1, len(chunks))
                         try:
+                            await self._wait_for_chat_send_slot(route.chat_id)
+                            attempted = True
+                            stage = "send"
                             # Never use the ordinary retrying/alternate-bot transport here.
                             sent = await bot.send_message(
                                 chat_id=route.chat_id, message_thread_id=route.thread_id,
@@ -15666,17 +15669,34 @@ class TelegramBot:
                                 entities=mention if tag and i == 0 else None,
                                 disable_notification=not tag or i > 0,
                             )
-                        except (BadRequest, Forbidden, RetryAfter):
-                            if i == 0:
-                                raise NoPublication from None
+                            stage = "route_readback"
+                            if sent.chat_id != route.chat_id or sent.message_thread_id != route.thread_id:
+                                raise RuntimeError("Telegram publication did not confirm the intended route")
+                            stage = "ack"
+                            ack(i, sent.message_id)
+                            ids.append(sent.message_id)
+                            stage = "text_readback"
+                            if sent.text != chunk:
+                                raise PublicationUncertain("Telegram did not confirm the original text")
+                            stage = "send_pacing"
+                            self._note_chat_send_success(route.chat_id)
+                        except (Exception, asyncio.CancelledError) as exc:
+                            # Neither Telegram exceptions nor the text readback are safe to log.
+                            logger.warning("Spark PI morning chunk failed: day=%s slot=%d stage=%s class=%s",
+                                           day, i + 1, stage, type(exc).__name__)
+                            if stage == "send":
+                                if isinstance(exc, (BadRequest, Forbidden)):
+                                    if i == 0:
+                                        raise NoPublication from None
+                                elif isinstance(exc, RetryAfter):
+                                    if i == 0:
+                                        raise PublicationRateLimited from None
+                                    raise PublicationUncertain from None
+                                elif isinstance(exc, NetworkError):
+                                    raise PublicationUncertain from None
                             raise
-                        if sent.chat_id != route.chat_id or sent.message_thread_id != route.thread_id:
-                            raise RuntimeError("Telegram publication did not confirm the intended route")
-                        ack(i, sent.message_id)
-                        ids.append(sent.message_id)
-                        if sent.text != chunk:
-                            raise RuntimeError("Telegram did not confirm the original text")
-                        self._note_chat_send_success(route.chat_id)
+                        logger.info("Spark PI morning chunk confirmed: day=%s slot=%d message_id=%d",
+                                    day, i + 1, sent.message_id)
                     # No body in the ordinary inbox, notifier, or event tap. The
                     # local root may read its R38-protected copy to answer replies.
                     delivery_id = f"pi-morning-posted:{private_path.name}"
