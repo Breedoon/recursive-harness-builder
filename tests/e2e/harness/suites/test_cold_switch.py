@@ -9,7 +9,7 @@ then written with ``existing_when_cold`` and percentage 100:
  - B resumes after its last call is older than the lifetime (cold): moves to obs-cli, recalls its
    codeword, is recorded ``percentage`` on the binary, stays there on its next (warm) resume, and
    the binary's request after the move reads at least 90 percent from cache;
- - A, now cold too, moves on its next resume.
+ - A, now cold too, moves on its next resume; percentage 0 then returns it to bundled (rollback).
 Proof: ``tests/<lane>/cold-switch/proof.json``.
 """
 from __future__ import annotations
@@ -205,3 +205,15 @@ async def _scenario(lane, p, proof):
     assert convs["A"]["code"] in a3.text, a3.messages
     assert mine and _is_obs_cli(mine[-1][0]) and mine[-1][1] == "resume moves to obs-cli at a cold turn", mine
     assert a3.end.get("cli_path") == p.canary, a3.end
+
+    # Rollback by edit: percentage 0 returns a moved conversation to bundled at its next spawn, context kept.
+    p.write(percentage=0, models=[model], existing_when_cold=True)
+    await _wait_reaped(lane)
+    p.new_window()
+    a4 = await lane.turn(convs["A"]["topic"], ask)
+    mine = p.lines(convs["A"]["sid"])
+    proof["rollback"] = {"lines": mine, "end_cli_path": a4.end.get("cli_path"), "record": p.record(convs["A"]["sid"])}
+    assert convs["A"]["code"] in a4.text, a4.messages
+    assert mine and mine[-1][0].startswith("bundled-") and mine[-1][1] == "not selected", mine
+    assert a4.end.get("cli_path") != p.canary, a4.end
+    assert proof["rollback"]["record"]["cli_path"] is None, proof["rollback"]
