@@ -510,6 +510,12 @@ class SessionManager:
             and _is_cache_proxy_url(base_url, self.config.cache_proxy_port)
         )
         env = self._sdk_env_overrides
+        transcript_path = None
+        if options.resume and canary.existing_when_cold:
+            # Only a resume of an existing conversation can move at a cold turn (obs-90.9.18).
+            from obs_agent.context_jsonl import find_session_jsonl
+
+            transcript_path = find_session_jsonl(session_id=options.resume, cwd=Path(self.config.vault_path))
         selection = cli_runtime.select_runtime(
             canary=canary,
             agent_name=env.get("CLAUDE_CODE_AGENT_NAME", "").strip() or None,
@@ -520,6 +526,7 @@ class SessionManager:
             # The percentage draw needs the model; a session whose explicit environment hands the
             # CLI another credential (obs-cli reads this key, OBS does not strip it) is never drawn.
             model=None if "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR" in env else clean_model,
+            transcript_path=transcript_path,
         )
         if selection.cli_path and not cli_runtime.mark_used(selection.cli_path, state_db):
             # Fail closed: a canary whose path cannot be persisted would be invisible to a restarted

@@ -31,6 +31,18 @@ means no draw at all.  The draw is sticky through the per-session record:
   back is never drawn again.  Raising the stage therefore only affects new
   conversations; lowering it keeps the conversations already on obs-cli.
 
+Existing conversations (obs-90.9.18): with ``"existing_when_cold": true`` in the
+canary file, a resumed conversation that is on the bundled CLI (or has no
+record, or lost or was rolled back from its draw) is drawn at ``percentage``
+when its resume would re-bill its whole prompt anyway, that is when
+``cache_readiness`` finds its transcript idle past the provider's cache
+lifetime.  A win records ``assignment`` = ``percentage`` on the binary, so the
+conversation then stays there like any drawn one; the move costs nothing extra
+because the prefix was already cold.  A warm, unknown-family or
+transcript-less conversation is never moved.  A lost draw records nothing and
+leaves today's record, so at a percentage below 100 each later cold resume
+draws again; at 100 every cold resume moves.  Absent or false: unchanged.
+
 A spawn that dies before the CLI reports its session id is drawn again at the
 next build: no conversation exists yet.  Named agents and teams are matched
 first and keep their own rules.
@@ -153,6 +165,7 @@ class Canary:
     detail: str = ""
     percentage: float = 0.0  # share of new eligible conversations drawn onto cli_path
     models: frozenset[str] = frozenset()  # lower-case model ids the draw may apply to
+    existing_when_cold: bool = False  # move resumed bundled conversations at a cold turn (obs-90.9.18)
 
     def draws_for(self, model: str | None) -> bool:
         """True when the percentage stage is in force for this model."""
@@ -227,8 +240,18 @@ def load_canary(path: Path) -> Canary:
             f"obs-cli canary percentage {percentage!r} is not a number from 0 to 100; using bundled {BUNDLED_RUNTIME}",
         )
         return Canary("invalid", detail="percentage")
-    with _lock:
-        _warned.pop(str(path), None)
+    cold_flag = data.get("existing_when_cold", False)
+    if isinstance(cold_flag, bool):
+        with _lock:
+            _warned.pop(str(path), None)
+    else:
+        # Not a boolean: treated as false; the warning stays recorded until the file changes.
+        cold_flag = False
+        _warn_once(
+            path,
+            f"existing_when_cold:{data.get('existing_when_cold')!r}",
+            f"obs-cli canary existing_when_cold {data.get('existing_when_cold')!r} is not true or false; treating it as false",
+        )
     runtime_id_for_path(cli_path)  # start hashing off-thread so the id is known by the first spawn
     return Canary(
         "valid",
@@ -238,6 +261,7 @@ def load_canary(path: Path) -> Canary:
         new_sessions_only=data.get("new_sessions_only", True) is not False,
         percentage=float(percentage),
         models=frozenset(name.lower() for name in _names(data.get("models"))),
+        existing_when_cold=cold_flag,
     )
 
 
@@ -649,6 +673,19 @@ def put_selection(db_path: Path, session_id: str, selection: Selection) -> None:
 _rng = random.SystemRandom()
 
 
+def _cold_transcript(transcript_path: Path | None, model: str | None) -> bool:
+    """True only when the transcript shows its prompt cache has already expired (never on doubt)."""
+    if transcript_path is None:
+        return False
+    try:
+        from obs_agent import cache_readiness
+
+        return bool(cache_readiness.assess(jsonl_path=Path(transcript_path), model_hint=model).cold)
+    except Exception:
+        logger.debug("cold-turn check failed for %s", transcript_path, exc_info=True)
+        return False
+
+
 def _draw(percentage: float) -> bool:
     return _rng.random() * 100.0 < percentage
 
@@ -662,6 +699,7 @@ def select_runtime(
     resume_session_id: str | None,
     db_path: Path,
     model: str | None = None,
+    transcript_path: Path | None = None,
 ) -> Selection:
     if canary.state != "valid" or not eligible:
         reason = canary.state if canary.state != "valid" else "route not eligible"
@@ -672,7 +710,7 @@ def select_runtime(
     if not matched:
         if not canary.draws_for(model):
             return Selection(BUNDLED_RUNTIME, None, True, "not selected", "unselected")
-        return _select_by_percentage(canary, resume_session_id, db_path)
+        return _select_by_percentage(canary, resume_session_id, db_path, model=model, transcript_path=transcript_path)
     if resume_session_id and canary.new_sessions_only:
         record = get_record(db_path, resume_session_id)
         if record is None or record.runtime == BUNDLED_RUNTIME:
@@ -689,13 +727,22 @@ def select_runtime(
     return Selection(runtime_id_for_path(canary.cli_path, db_path=db_path), canary.cli_path, True, "selected", "named")
 
 
-def _select_by_percentage(canary: Canary, resume_session_id: str | None, db_path: Path) -> Selection:
+def _select_by_percentage(
+    canary: Canary,
+    resume_session_id: str | None,
+    db_path: Path,
+    *,
+    model: str | None = None,
+    transcript_path: Path | None = None,
+) -> Selection:
     """The percentage stage for a route no name matched (the stage is in force for its model).
 
     A resumed conversation is never drawn: it stays on obs-cli only when its
     record says it won a percentage draw, and is bundled otherwise (lost the
     draw, written before the canary, or rolled back once). A new conversation
-    is drawn once; the record written at its init keeps the result.
+    is drawn once; the record written at its init keeps the result.  With
+    ``existing_when_cold`` a resumed bundled conversation is drawn when its
+    transcript is cold (see the module docstring).
     """
     if resume_session_id:
         record = get_record(db_path, resume_session_id)
@@ -713,6 +760,12 @@ def _select_by_percentage(canary: Canary, resume_session_id: str | None, db_path
             return Selection(
                 runtime_id_for_path(canary.cli_path, db_path=db_path), canary.cli_path, True,
                 "resume moves to the canary binary (percentage; recorded binary gone)", "percentage", record.percentage,
+            )
+        if canary.existing_when_cold and _cold_transcript(transcript_path, model) and _draw(canary.percentage):
+            # put_record replaces a bundled or missing assignment because the cli_path differs.
+            return Selection(
+                runtime_id_for_path(canary.cli_path, db_path=db_path), canary.cli_path, True,
+                "resume moves to obs-cli at a cold turn", "percentage", canary.percentage,
             )
         return Selection(BUNDLED_RUNTIME, None, True, "resume stays on the bundled CLI (never drawn)")
     if _draw(canary.percentage):
