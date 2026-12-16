@@ -5,7 +5,11 @@ Production runs every Claude session on the Agent SDK's bundled Claude Code
 agents or root teams that should use it::
 
     {"cli_path": "/abs/path/obs-cli", "agents": ["name"], "teams": ["root-team-key"],
-     "new_sessions_only": true, "percentage": 5, "models": ["claude-opus-5-5"]}
+     "new_sessions_only": true, "percentage": 5, "models": ["claude-opus-5-5"],
+     "routes": ["claude", "gpt"]}
+
+``routes`` opts route families in; absent means Claude only. GPT means a
+``gpt-`` model through OBS's cache proxy, not a custom or direct endpoint.
 
 The file is read at every session build, so adding or removing an agent takes
 effect at that agent's next CLI spawn with no OBS restart.  Anything wrong with
@@ -34,12 +38,11 @@ means no draw at all.  The draw is sticky through the per-session record:
 Existing conversations (obs-90.9.18): with ``"existing_when_cold": true`` in the
 canary file, a resumed conversation that is on the bundled CLI (or has no
 record, or lost or was rolled back from its draw) is drawn at ``percentage``
-when its resume would re-bill its whole prompt anyway, that is when
-``cache_readiness`` finds its transcript idle past the provider's cache
-lifetime.  A win records ``assignment`` = ``percentage`` on the binary, so the
-conversation then stays there like any drawn one; the move costs nothing extra
-because the prefix was already cold.  A warm, unknown-family or
-transcript-less conversation is never moved.  A lost draw records nothing and
+when ``cache_readiness`` finds its transcript idle past the configured
+provider readiness window. A win records ``assignment`` = ``percentage`` on the
+binary, so the conversation then stays there like any drawn one. The GPT window
+is a soft threshold for a gradient cache, not proof that the prefix has expired.
+A warm, unknown-family or transcript-less conversation is never moved.  A lost draw records nothing and
 leaves today's record, so at a percentage below 100 each later cold resume
 draws again; at 100 every cold resume moves.  Absent or false: unchanged.
 
@@ -165,6 +168,7 @@ class Canary:
     detail: str = ""
     percentage: float = 0.0  # share of new eligible conversations drawn onto cli_path
     models: frozenset[str] = frozenset()  # lower-case model ids the draw may apply to
+    routes: frozenset[str] = frozenset({"claude"})
     existing_when_cold: bool = False  # move resumed bundled conversations at a cold turn (obs-90.9.18)
 
     def draws_for(self, model: str | None) -> bool:
@@ -261,6 +265,7 @@ def load_canary(path: Path) -> Canary:
         new_sessions_only=data.get("new_sessions_only", True) is not False,
         percentage=float(percentage),
         models=frozenset(name.lower() for name in _names(data.get("models"))),
+        routes=frozenset(name.lower() for name in _names(data.get("routes", ["claude"]))),
         existing_when_cold=cold_flag,
     )
 
@@ -674,7 +679,7 @@ _rng = random.SystemRandom()
 
 
 def _cold_transcript(transcript_path: Path | None, model: str | None) -> bool:
-    """True only when the transcript shows its prompt cache has already expired (never on doubt)."""
+    """True when the transcript exceeds its configured readiness window (never on doubt)."""
     if transcript_path is None:
         return False
     try:

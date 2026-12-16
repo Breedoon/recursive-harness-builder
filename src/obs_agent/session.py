@@ -504,11 +504,11 @@ class SessionManager:
             return
         clean_model = resolve_model_context(self.effective_model).model
         base_url = (options.env or {}).get("ANTHROPIC_BASE_URL", "")
-        eligible = (
-            is_claude_model(clean_model)
-            and not clean_model.lower().startswith("local-")
-            and _is_cache_proxy_url(base_url, self.config.cache_proxy_port)
+        model_lower = clean_model.lower()
+        route = "claude" if is_claude_model(clean_model) and not model_lower.startswith("local-") else (
+            "gpt" if model_lower.startswith("gpt-") else ""
         )
+        eligible = route in canary.routes and _is_cache_proxy_url(base_url, self.config.cache_proxy_port)
         env = self._sdk_env_overrides
         transcript_path = None
         if options.resume and canary.existing_when_cold:
