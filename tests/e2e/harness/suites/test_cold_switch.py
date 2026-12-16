@@ -95,6 +95,19 @@ class _Probe:
         return sorted(rows, key=lambda r: r.get("ts") or 0)
 
 
+def _clis(procs):
+    return [r for r in procs if r.get("args") and "--output-format" in r["args"] and r.get("state") != "Z"]
+
+
+async def _wait_reaped(lane):
+    """Kill-on-idle ends the CLI a couple of seconds after a turn; the next turn then builds a resumed one."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 30
+    while _clis(await lane.procs()):  # obs-e2e-lint: allow (process reaping emits no tap event)
+        assert loop.time() < deadline, "idle route CLI was not killed within 30 s of its turn"
+        await asyncio.sleep(1)  # obs-e2e-lint: allow (bounded reaping poll)
+
+
 def _is_obs_cli(runtime):
     return runtime.startswith("obs-cli:")
 
@@ -133,6 +146,7 @@ async def _scenario(lane, p, proof):
     ask = "What codeword did I ask you to remember? Reply with only the codeword."
 
     # A: warm resume stays bundled.
+    await _wait_reaped(lane)
     p.new_window()
     idle_a, _ = p.idle_seconds(convs["A"]["sid"])
     assert idle_a < TTL, f"setup: A is already cold ({idle_a:.0f}s)"
@@ -150,6 +164,7 @@ async def _scenario(lane, p, proof):
         if idle_b > TTL + 5:
             break
         await asyncio.sleep(max(1.0, TTL + 5 - idle_b))  # obs-e2e-lint: allow (waiting out a wall-clock cache lifetime)
+    await _wait_reaped(lane)
     p.new_window()
     moved_at = time.time()
     b2 = await lane.turn(convs["B"]["topic"], ask)
@@ -163,6 +178,7 @@ async def _scenario(lane, p, proof):
     assert rec["assignment"] == "percentage" and rec["cli_path"] == p.canary and rec["percentage"] == 100, rec
 
     # B again, warm now: stays on the binary; its request after the move reads from the binary's own cache.
+    await _wait_reaped(lane)
     p.new_window()
     b3 = await lane.turn(convs["B"]["topic"], f"Reply with exactly: AGAIN-{nonce}")
     mine = p.lines(convs["B"]["sid"])
@@ -181,6 +197,7 @@ async def _scenario(lane, p, proof):
         if idle_a2 > TTL + 5:
             break
         await asyncio.sleep(max(1.0, TTL + 5 - idle_a2))  # obs-e2e-lint: allow (waiting out a wall-clock cache lifetime)
+    await _wait_reaped(lane)
     p.new_window()
     a3 = await lane.turn(convs["A"]["topic"], ask)
     mine = p.lines(convs["A"]["sid"])
