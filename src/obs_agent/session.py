@@ -505,14 +505,19 @@ class SessionManager:
         clean_model = resolve_model_context(self.effective_model).model
         base_url = (options.env or {}).get("ANTHROPIC_BASE_URL", "")
         model_lower = clean_model.lower()
-        route = "claude" if is_claude_model(clean_model) and not model_lower.startswith("local-") else (
-            "gpt" if model_lower.startswith("gpt-") else ""
+        route = "local" if model_lower.startswith("local-") else (
+            "claude" if is_claude_model(clean_model) else "gpt" if model_lower.startswith("gpt-") else ""
         )
-        eligible = route in canary.routes and _is_cache_proxy_url(base_url, self.config.cache_proxy_port)
+        proxy_url = _is_cache_proxy_url(base_url, self.config.cache_proxy_port) or (
+            model_lower.startswith("local-sparks-") and _is_cache_proxy_url(base_url, 28931)
+        )
+        eligible = route in canary.routes and proxy_url
+        if route == "local":
+            canary = dataclasses.replace(canary, new_sessions_only=True)
         env = self._sdk_env_overrides
         transcript_path = None
-        if options.resume and canary.existing_when_cold:
-            # Only a resume of an existing conversation can move at a cold turn (obs-90.9.18).
+        if options.resume and canary.existing_when_cold and route != "local":
+            # Local prefix-cache eviction has no verified cold threshold.
             from obs_agent.context_jsonl import find_session_jsonl
 
             transcript_path = find_session_jsonl(session_id=options.resume, cwd=Path(self.config.vault_path))
