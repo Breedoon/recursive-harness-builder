@@ -15626,8 +15626,10 @@ class TelegramBot:
 
         route = TelegramRoute(*route_key)
         attempted = False
+        stage = "root_check"
+        deadline = asyncio.timeout(120)
         try:
-            async with asyncio.timeout(120):
+            async with deadline:
                 async with self._get_route_lock(route):
                     state = self._get_state(route, create=False)
                     if (state is None or self._spark_night_role(state) != "check-ins-root"
@@ -15699,6 +15701,7 @@ class TelegramBot:
                                     day, i + 1, sent.message_id)
                     # No body in the ordinary inbox, notifier, or event tap. The
                     # local root may read its R38-protected copy to answer replies.
+                    stage = "root_notice"
                     delivery_id = f"pi-morning-posted:{private_path.name}"
                     await append_inbox_entry_once(CHECK_INS, CHECK_INS, {
                         "from": "PI morning relay",
@@ -15715,6 +15718,8 @@ class TelegramBot:
         except TimeoutError:
             if not attempted:
                 raise NoPublication from None
+            if deadline.expired() and stage in {"send_slot", "send"}:
+                raise PublicationUncertain from None
             raise
 
     async def _handle_inbox_message_notification(

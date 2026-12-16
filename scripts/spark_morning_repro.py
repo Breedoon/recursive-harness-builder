@@ -266,6 +266,33 @@ async def run(folder, port):
               and daemon._spark_night_role(root) == 'check-ins-root' and 'pi-handoff-check' in received['user_text']
               and phase(NOW, enable=inbox.enable, proof=proof) == 'pi' and len(Api.calls) == before + 1)
 
+        for name, owned_timeout in (('send-deadline', True), ('external-cancellation', False)):
+            daemon, _, _, _, tool = await fixture(folder / name, bot)
+            entered = asyncio.Event()
+
+            async def block_send(**_):
+                entered.set()
+                await asyncio.Event().wait()
+
+            daemon._bot_for_state = lambda _: SimpleNamespace(send_message=block_send)
+            trusted_timeout = asyncio.timeout
+            if owned_timeout:
+                with patch('obs_agent.telegram.asyncio.timeout', side_effect=lambda n: trusted_timeout(0 if n == 120 else n)):
+                    stopped = await send(tool())
+                check('handler-owned deadline during send retains PI as delivery uncertainty',
+                      entered.is_set() and stopped['outcome'] == 'pi_handoff_ambiguous'
+                      and stopped['reservation_retained'] and daemon._spark_morning.enable.exists()
+                      and await send(tool(), retry=True) == stopped)
+            else:
+                request = asyncio.create_task(send(tool()))
+                await entered.wait()
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+                stopped = await send(tool(), retry=True)
+                check('external cancellation remains ambiguous and disarms',
+                      stopped['outcome'] == 'pi_handoff_ambiguous' and not stopped['reservation_retained']
+                      and not daemon._spark_morning.enable.exists())
+
         daemon, root, proof, _, tool = await fixture(folder / 'partial', bot)
         Api.plans[:] = ['ok', 'reject']
         before = len(Api.calls)
