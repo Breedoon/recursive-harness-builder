@@ -73,6 +73,17 @@ def test_ordinary_errors_are_not_counted(text):
     assert fh.classify_error(text, None) is None
 
 
+def test_spark_night_reservation_is_not_auth_failed():
+    # 2026-12-16 (ops-1192): the PI night drain's 403 tripped "auth-failed" on five local routes
+    from obs_agent.spark_night import RESERVED
+    body = json.dumps({"type": "error", "error": {"type": "permission_error", "message": RESERVED}})
+    assert fh.classify_error(f"API Error: 403 {body}", None) is None
+    assert fh.classify_error(None, RuntimeError(f"API Error: 403 {body}")) is None
+    # a plain 403 is still an auth failure
+    plain = 'API Error: 403 {"type":"error","error":{"type":"permission_error","message":"nope"}}'
+    assert fh.classify_error(plain, None) == "auth-failed"
+
+
 @pytest.mark.parametrize("exc", [
     RuntimeError("API Error: 429 rate_limit_error"),
     RuntimeError("Prompt is too long"),

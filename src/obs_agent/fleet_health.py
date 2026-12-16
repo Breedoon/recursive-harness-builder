@@ -30,6 +30,7 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 
 from obs_agent import credit_limit as _credit_limit
+from obs_agent.spark_night import RESERVED as _SPARK_RESERVED
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +98,11 @@ _ORDINARY_RX = re.compile(
     r"invalid_request_error|interrupted|\bcancell?ed\b",
     re.I,
 )
+# The Spark proxy's PI night reservation (vault-2069) refuses non-PI local requests with a 403
+# permission_error carrying this text. It is an intended state, not a broken credential: on
+# 2026-12-16 00:38Z five local GLM routes refused this way read as "auth-failed" and Daniel was told
+# agents were failing across the board (ops-1192).
+_SPARK_RESERVED_RX = re.compile(re.escape(_SPARK_RESERVED[:40]), re.I)
 
 _ERRNO_CLASS = {
     errno.EACCES: "permission-denied",
@@ -133,7 +139,7 @@ def classify_error(error_text: str | None, exc: BaseException | None = None) -> 
     chain = _chain(exc)
     texts = [error_text or ""] + [f"{type(e).__name__}: {e}" for e in chain]
     blob = "\n".join(texts)
-    if _credit_limit.is_credit_limit_error(blob):
+    if _credit_limit.is_credit_limit_error(blob) or _SPARK_RESERVED_RX.search(blob):
         return None
     for e in chain:
         if isinstance(e, MemoryError):
