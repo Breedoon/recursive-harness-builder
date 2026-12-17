@@ -346,9 +346,29 @@ async def run(folder, port):
                       DAY, expected_calls, stage, error,
                   ))
 
+        daemon, _, _, _, tool = await fixture(folder / 'fallback-original-present', bot)
+        first_effect = len(Api.effects)
+        complete_text = PAYLOAD * 167
+        Api.plans[:] = ['ok', 'ok', 'lose_response']
+        ambiguous = await send(tool(), content=complete_text, tag='yes')
+        assert ambiguous['reservation_retained'] and len(ambiguous['telegram_message_ids']) == 2
+        assert ''.join(x['text'] for x in Api.effects[first_effect:]) == 'Daniel\n\n' + complete_text
+        after_original = len(Api.calls)
+        decision = {'recipient': CHECK_INS, 'team_name': CHECK_INS,
+                    'content': f"pi-direct-fallback {DAY} {ambiguous['key']} present"}
+        with sqlite3.connect(daemon._spark_morning.db) as db:
+            db.execute('UPDATE inbox SET finished_utc=? WHERE day=?', ((NOW - timedelta(minutes=31)).isoformat(), DAY))
+        with patch.object(fallback, 'deliver', partial(fallback.deliver, clock=lambda: NOW)):
+            with patch.object(fallback, '_bot_send', side_effect=AssertionError('present has no transport')):
+                no_send = (await tool(ROOT)(decision))['tool_use_result']
+        veto = daemon._spark_morning.directory / 'fallback' / f'{DAY}.claim'
+        check('verified complete original vetoes fallback even when the last response was lost',
+              no_send == {'status': 'original_present'} and len(Api.calls) == after_original
+              and json.loads(veto.read_text())['status'] == 'original_present')
+
         daemon, root, proof, child, tool = await fixture(folder / 'direct-fallback', bot)
         inbox = daemon._spark_morning
-        text = PAYLOAD * 320
+        text = PAYLOAD * 470
         envelope = f'morning-update {DAY} tag: yes team: fixture holder: fixture runner: none\n{text}'
         pin_root = folder / 'direct-pin'
         index = pin_root / 'managed-morning-index'
@@ -359,11 +379,14 @@ async def run(folder, port):
             'delivery_date': DAY, 'morning_md': str(source), 'start_line': 3,
             'end_line': 3 + envelope.count('\n'), 'sha256': sha256(envelope.encode()).hexdigest(),
         }))
+        first_effect = len(Api.effects)
         Api.plans[:] = ['ok', 'ok', 'lose_response']
         incomplete = await send(tool(), content=text, tag='yes')
         assert incomplete['reservation_retained'] and len(incomplete['telegram_message_ids']) == 2
+        assert ''.join(x['text'] for x in Api.effects[first_effect:]) != 'Daniel\n\n' + text
         command = {'recipient': CHECK_INS, 'team_name': CHECK_INS,
-                   'content': f"pi-fallback-unresolved {DAY} {incomplete['key']}"}
+                   'content': f"pi-direct-fallback {DAY} {incomplete['key']} unresolved"}
+        readback = dict(command, content=f"pi-direct-fallback {DAY} {incomplete['key']} receipt")
         with sqlite3.connect(inbox.db) as db:
             db.execute('UPDATE inbox SET finished_utc=? WHERE day=?',
                        ((NOW - timedelta(minutes=31)).isoformat(), DAY))
@@ -371,23 +394,35 @@ async def run(folder, port):
                             connect=lambda _host, *, timeout: HTTPConnection('127.0.0.1', port, timeout=timeout))
         delivery = partial(fallback.deliver, pin_root=pin_root, clock=lambda: NOW)
         before = len(Api.calls)
-        with patch.object(fallback, '_bot_send', transport), patch.object(fallback, 'deliver', delivery):
-            refused = (await tool(child)(dict(command, sender='fixture')))['tool_use_result']
+        saved_receipt = partial(fallback.posted_receipt, clock=lambda: NOW)
+        with (patch.object(fallback, '_bot_send', transport), patch.object(fallback, 'deliver', delivery),
+              patch.object(fallback, 'posted_receipt', saved_receipt)):
+            refused = (await tool(child)(dict(command, sender=CHECK_INS)))['tool_use_result']
+            refused_pi = (await tool()(command))['tool_use_result']
             root.hook_state.pause_queue_delivery = True
-            paused = (await tool()(command))['tool_use_result']
+            paused = (await tool(ROOT)(command))['tool_use_result']
             root.hook_state.pause_queue_delivery = False
-            check('wrong caller and paused exact root cannot invoke the direct fallback',
-                  refused == {'status': 'ineligible'} and paused == {'status': 'unavailable'}
-                  and len(Api.calls) == before)
-            posted = (await tool()(command))['tool_use_result']
-            check('attested local tool posts the sealed original once while armed',
-                  posted['status'] == 'posted' and posted['check_ins_notice'] is True
+            premature = (await tool(ROOT)(readback))['tool_use_result']
+            check('wrong callers and paused root cannot send; pending receipt lookup cannot post',
+                  refused == refused_pi == {'status': 'ineligible'} and paused == {'status': 'unavailable'}
+                  and premature == {'status': 'not_verified'} and len(Api.calls) == before)
+            with patch('obs_agent.tools.append_inbox_entry_once', side_effect=OSError('synthetic failure')):
+                posted = (await tool(ROOT)(command))['tool_use_result']
+            check('exact local root decision posts the sealed original once while armed',
+                  posted['status'] == 'posted' and posted['check_ins_notice'] is False
                   and posted['planned'] == posted['accepted'] == len(Api.calls) - before
                   and ''.join(x['text'] for x in Api.calls[before:]) == 'Daniel\n\n' + text
                   and phase(NOW, enable=inbox.enable, proof=proof) == 'pi')
-            repeat = (await tool()(command))['tool_use_result']
+            repeat = (await tool(ROOT)(command))['tool_use_result']
             check('repeat command finds the shared durable claim and sends nothing',
                   repeat == {'status': 'already_claimed'} and len(Api.calls) == before + posted['planned'])
+            with patch.object(fallback, '_bot_send', side_effect=AssertionError('notice-only')):
+                repaired = (await tool(ROOT)(readback))['tool_use_result']
+                again = (await tool(ROOT)(readback))['tool_use_result']
+            check('durable posted receipt repairs the failed notice without another send',
+                  repaired == again and repaired['status'] == 'posted' and repaired['check_ins_notice'] is True
+                  and repaired['telegram_message_ids'] == posted['telegram_message_ids']
+                  and len(Api.calls) == before + posted['planned'])
         records = json.loads(daemon._team_inbox_path(CHECK_INS, CHECK_INS).read_text())
         notices = [r for r in records if 'by direct fallback' in r['text']]
         check('Check-ins receives one non-posting notice containing IDs but not the original or key',

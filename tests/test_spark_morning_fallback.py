@@ -61,8 +61,8 @@ def state(tmp_path, route):
     return tmp_path
 
 
-def _deliver(state, send, *, day=DAY, key=KEY, unresolved=True, route=TARGET):
-    return helper.deliver(day, key, topic_unresolved=unresolved, send=send, state_dir=state,
+def _deliver(state, send, *, day=DAY, key=KEY, topic_status="unresolved", route=TARGET):
+    return helper.deliver(day, key, topic_status=topic_status, send=send, state_dir=state,
                           spool=state / "spool", pin_root=state / "pins", clock=lambda: NOW, route=route)
 
 
@@ -228,7 +228,7 @@ def test_receipt_must_be_exact_retained_terminal_and_past_deadline(state, api, c
     assert not calls and not _fallback(state).exists()
 
 
-@pytest.mark.parametrize("override", [{"day": "2026-12-16"}, {"key": "b" * 32}, {"unresolved": False}])
+@pytest.mark.parametrize("override", [{"day": "2026-12-16"}, {"key": "b" * 32}, {"topic_status": ""}])
 def test_exact_warsaw_day_key_and_operator_assertion_required(state, api, override):
     send, calls, *_ = api
     assert _deliver(state, send, **override) == {"status": "ineligible"}
@@ -263,7 +263,7 @@ def test_both_sealed_sources_must_verify_and_agree(state, api, fault):
 @pytest.mark.parametrize("route", [(-1000123456789, 875)])
 def test_fixture_route_rejects_source_outside_fixture(state, api, route):
     send, calls, *_ = api
-    result = helper.deliver(DAY, KEY, topic_unresolved=True, send=send, state_dir=state,
+    result = helper.deliver(DAY, KEY, topic_status="unresolved", send=send, state_dir=state,
                             spool=state / "spool", pin_root=state.parent / "outside-fixture",
                             clock=lambda: NOW, route=route)
     assert result == {"status": "ineligible"}
@@ -293,3 +293,20 @@ def test_disarmed_reservation_blocks_direct_fallback(state, api):
     (state / "spark-pi-night.enabled").unlink()
     assert _deliver(state, send) == {"status": "ineligible"}
     assert not calls and not _fallback(state).exists()
+
+
+def test_original_present_durably_blocks_fallback(state, api):
+    send, calls, *_ = api
+    assert _deliver(state, send, topic_status="present") == {"status": "original_present"}
+    assert _deliver(state, send, topic_status="unresolved") == {"status": "already_claimed"}
+    assert not calls
+
+
+def test_notice_readback_rejects_partial_result_and_wrong_key(state, api):
+    send, calls, _, planned, _, _ = api
+    planned[:] = ["ok", "lose"]
+    assert _deliver(state, send)["status"] == "partial"
+    lookup = dict(state_dir=state, clock=lambda: NOW)
+    assert helper.posted_receipt(DAY, KEY, **lookup) == {"status": "not_verified"}
+    assert helper.posted_receipt(DAY, "b" * 32, **lookup) == {"status": "ineligible"}
+    assert len(calls) == 2

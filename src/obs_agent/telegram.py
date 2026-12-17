@@ -15724,32 +15724,38 @@ class TelegramBot:
 
     async def _receive_spark_morning_fallback(self, sender_route: TelegramRoute, content: str) -> dict[str, Any]:
         from obs_agent.spark_morning import CHECK_INS
-        from obs_agent.spark_morning_fallback import REQUEST, _bot_send, deliver
+        from obs_agent.spark_morning_fallback import REQUEST, _bot_send, deliver, posted_receipt
         from obs_agent.spark_night import CHECK_INS_ROOT_ROUTE, PI_TEAM
         from obs_agent.tools import append_inbox_entry_once, inbox_has_delivery
 
         try:
             request = REQUEST.fullmatch(content)
-            sender = self._get_state(sender_route, create=False)
-            if (request is None or sender is None or not self._r38_route_is_local(sender_route)
-                    or self._spark_night_role(sender) != "pi"):
-                return {"status": "ineligible"}
-            day, key = request.groups()
             route = TelegramRoute(*CHECK_INS_ROOT_ROUTE)
+            if request is None or sender_route != route:
+                return {"status": "ineligible"}
+            # The exact local Check-ins root owns the history decision. An
+            # attested PI producer still cannot use the command on its behalf.
             state = self._get_state(route, create=False)
             if (state is None or self._spark_night_role(state) != "check-ins-root"
                     or not self._r38_route_is_local(route) or len(state.agent_lineage) != 1
                     or self._state_inbox_projection(state, allow_jsonl_lookup=False) != (CHECK_INS, CHECK_INS)
                     or state.hook_state.pause_queue_delivery):
                 return {"status": "unavailable"}
-            bot = self._bot_for_state(state)
-            if bot is None:
-                return {"status": "unavailable"}
+            day, key, topic_status = request.groups()
             inbox = self._spark_morning
-            record = await asyncio.to_thread(
-                deliver, day, key, topic_unresolved=True, send=_bot_send(bot.token),
-                state_dir=inbox.enable.parent, spool=inbox.private_inbox,
-            )
+            if topic_status == "receipt":
+                record = await asyncio.to_thread(posted_receipt, day, key, state_dir=inbox.enable.parent)
+            else:
+                send = None
+                if topic_status != "present":
+                    bot = self._bot_for_state(state)
+                    if bot is None:
+                        return {"status": "unavailable"}
+                    send = _bot_send(bot.token)
+                record = await asyncio.to_thread(
+                    deliver, day, key, topic_status=topic_status, send=send,
+                    state_dir=inbox.enable.parent, spool=inbox.private_inbox,
+                )
         except Exception as exc:
             logger.warning("Spark PI fallback unavailable: %s", type(exc).__name__)
             return {"status": "unavailable"}

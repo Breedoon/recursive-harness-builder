@@ -17,8 +17,8 @@ from obs_agent.spark_night import CHECK_INS_ROOT_ROUTE, ENABLE, PROOF, WARSAW
 
 SPOOL = PROOF.parent / "managed-morning"
 PIN_ROOT = Path("/workspace/runtime/git/obs-artifacts/Drafts/Artifacts/2026-10-19-17-24-pi")
-REQUEST_PREFIX = "pi-fallback-unresolved "
-REQUEST = re.compile(r"pi-fallback-unresolved (\d{4}-\d{2}-\d{2}) ([0-9a-f]{32})")
+REQUEST_PREFIX = "pi-direct-fallback "
+REQUEST = re.compile(r"pi-direct-fallback (\d{4}-\d{2}-\d{2}) ([0-9a-f]{32}) (present|absent|unresolved|receipt)")
 KEY = re.compile(r"[0-9a-f]{32}")
 UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)")
 HEADING = re.compile(rb"## Sent to the trunk \([^()\r\n]+\)")
@@ -31,7 +31,7 @@ def _now():
     return datetime.now(timezone.utc)
 
 
-def _eligible(db_path: Path, day: str, key: str, now: datetime, route: tuple[int, int]) -> bool:
+def _eligible(db_path: Path, day: str, key: str, now: datetime, route: tuple[int, int], *, delay=30) -> bool:
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
         row = db.execute(
             "SELECT chat, thread, state, wakes, reservation_retained, finished_utc "
@@ -45,7 +45,32 @@ def _eligible(db_path: Path, day: str, key: str, now: datetime, route: tuple[int
             or not isinstance(finished, str) or not UTC.fullmatch(finished)):
         return False
     observed = datetime.fromisoformat(finished)
-    return now - observed >= timedelta(minutes=30)
+    return now - observed >= timedelta(minutes=delay)
+
+
+def posted_receipt(day: str, key: str, *, state_dir=ENABLE.parent, clock=_now) -> dict:
+    """Repair the root's notice from durable metadata only; never send to Telegram."""
+    route = CHECK_INS_ROOT_ROUTE
+    now = clock()
+    directory = state_dir / "spark-pi-morning"
+    if (date.fromisoformat(day).isoformat() != day or not KEY.fullmatch(key)
+            or not _eligible(directory / "receipts.sqlite3", day, key, now, route, delay=0)):
+        return {"status": "ineligible"}
+    path = directory / "fallback" / f"{day}.direct-receipt.json"
+    if not path.is_file():
+        return {"status": "not_verified"}
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
+        record = json.load(handle)
+    ids, sent_at = record.get("telegram_message_ids"), record.get("telegram_posted_utc")
+    if (record.get("status") != "posted" or record.get("day") != day
+            or (record.get("chat_id"), record.get("message_thread_id")) != route
+            or not isinstance(ids, list) or not ids or any(type(i) is not int or i <= 0 for i in ids)
+            or len(set(ids)) != len(ids) or not len(ids) == record.get("accepted")
+            == record.get("attempted") == record.get("planned")
+            or not isinstance(sent_at, str) or not UTC.fullmatch(sent_at)):
+        return {"status": "not_verified"}
+    return {"status": "posted", "day": day, "chat_id": route[0], "message_thread_id": route[1],
+            "telegram_message_ids": ids, "telegram_posted_utc": sent_at}
 
 
 def _pinned_body(root: Path, day: str) -> tuple[bool, str]:
@@ -188,13 +213,13 @@ def _save(path: Path, record: dict) -> None:
             temp.unlink(missing_ok=True)
 
 
-def deliver(day: str, key: str, *, topic_unresolved: bool, send, state_dir=ENABLE.parent,
+def deliver(day: str, key: str, *, topic_status: str, send, state_dir=ENABLE.parent,
             spool=SPOOL, pin_root=PIN_ROOT, clock=_now, route=CHECK_INS_ROOT_ROUTE) -> dict:
-    """Python fixture callers may inject an exact test route and isolated roots."""
+    """Apply the exact local root's history decision to the retained date/key."""
     started = False
     try:
         now = clock()
-        if (topic_unresolved is not True or date.fromisoformat(day).isoformat() != day
+        if (topic_status not in {"present", "absent", "unresolved"} or date.fromisoformat(day).isoformat() != day
                 or now.astimezone(WARSAW).date().isoformat() != day or not KEY.fullmatch(key)):
             return {"status": "ineligible"}
         directory = state_dir / "spark-pi-morning"
@@ -213,17 +238,22 @@ def deliver(day: str, key: str, *, topic_unresolved: bool, send, state_dir=ENABL
         receipt = fallback / f"{day}.direct-receipt.json"
         if os.path.lexists(claim) or os.path.lexists(receipt):
             return {"status": "already_claimed"}
-        if not (state_dir / ENABLE.name).is_file() or not _eligible(db_path, day, key, now, route):
+        present = topic_status == "present"
+        if ((not present and not (state_dir / ENABLE.name).is_file())
+                or not _eligible(db_path, day, key, now, route, delay=30 if topic_status == "unresolved" else 0)):
             return {"status": "ineligible"}
-        tag, body = _body(spool, pin_root, day, key)
-        parts = _parts(body, tag)
+        tag, parts = False, []
+        if not present:
+            tag, body = _body(spool, pin_root, day, key)
+            parts = _parts(body, tag)
         fallback.mkdir(mode=0o700, exist_ok=True)
         _sync_dir(directory)
         if fallback.is_symlink():
             raise ValueError
         chat, thread = route
         record = {
-            "day": day, "chat_id": chat, "message_thread_id": thread, "status": "started",
+            "day": day, "chat_id": chat, "message_thread_id": thread,
+            "status": "original_present" if present else "started",
             "planned": len(parts), "attempted": 0, "accepted": 0, "telegram_message_ids": [],
             "telegram_posted_utc": None, "normalized_edge_parts": 0, "updated_utc": now.isoformat(),
         }
@@ -237,6 +267,8 @@ def deliver(day: str, key: str, *, topic_unresolved: bool, send, state_dir=ENABL
         with os.fdopen(fd, "w") as handle:
             _write(handle, record)
         _sync_dir(fallback)
+        if present:
+            return {"status": "original_present"}
         _save(receipt, record)
         for index, chunk in enumerate(parts):
             record["attempted"] = index + 1
