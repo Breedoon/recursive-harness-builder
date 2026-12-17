@@ -29,6 +29,7 @@ class StatusEvent:
     summary: str
     count: int | None = None
     messages: list[str] | None = None
+    direct_human: bool = False
 
     def to_sse(self) -> str:
         """Serialize to SSE wire format.

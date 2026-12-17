@@ -12182,6 +12182,8 @@ class TelegramBot:
         latest_turn_uuid: str | None = None
         interrupt_discarded_count: int | None = None
         captured_text_parts: list[str] = []
+        last_answer_text = ""
+        human_input_delivered = direct_human
         failed = False
         error_text: str | None = None
         caught_exc: BaseException | None = None
@@ -12331,6 +12333,8 @@ class TelegramBot:
             async for event in runner_events:
                 event_count += 1
                 if isinstance(event, StatusEvent) and event.type == "queue_delivered":
+                    human_input_delivered = human_input_delivered or event.direct_human
+                    last_answer_text = ""
                     # vault-b22t.5: the batch left the queue; a crash snapshot
                     # still listing it would hand it over a second time.
                     self._refresh_crash_snapshot("queue_delivered")
@@ -12489,6 +12493,12 @@ class TelegramBot:
                             latest_turn_uuid=latest_turn_uuid,
                             source="assistant_turn",
                         )
+                    if event.message_role == "assistant":
+                        last_answer_text = ""
+                        if not any(isinstance(item, StatusEvent) and item.type == "tool_use" for item in turn_items):
+                            last_answer_text = "\n".join(
+                                item.text for item in turn_items if isinstance(item, TextEvent)
+                            ).strip()
                     await self._flush_turn(
                         state=state,
                         bot=bot,
@@ -12506,6 +12516,11 @@ class TelegramBot:
                     )
                     # Safety flush in case a producer emitted text without TurnEndEvent.
                     if turn_items:
+                        last_answer_text = ""
+                        if not any(isinstance(item, StatusEvent) and item.type == "tool_use" for item in turn_items):
+                            text = "\n".join(item.text for item in turn_items if isinstance(item, TextEvent)).strip()
+                            if text:
+                                last_answer_text = text
                         await self._flush_turn(
                             state=state,
                             bot=bot,
@@ -12533,14 +12548,18 @@ class TelegramBot:
                                 route=state.route,
                                 base_ts=time.time(),
                             )
+                        summary_text = self._build_completion_summary(
+                            state,
+                            triggered_schedule_id=triggered_schedule_id,
+                            interrupt_discarded_count=_completion_interrupt_count(),
+                        )
+                        if human_input_delivered and last_answer_text and not failed and not state.hook_state.interrupt_requested:
+                            first_line = last_answer_text.splitlines()[0][:300]
+                            summary_text = f"{first_line}\n\n{summary_text}"
                         summary_message = await self._send_system_message(
                             route=state.route,
                             bot=bot,
-                            text=self._build_completion_summary(
-                                state,
-                                triggered_schedule_id=triggered_schedule_id,
-                                interrupt_discarded_count=_completion_interrupt_count(),
-                            ),
+                            text=summary_text,
                             disable_notification=False,
                             reply_to_message_id=reply_to_message_id,
                             priority=_PRIORITY_ASSISTANT,

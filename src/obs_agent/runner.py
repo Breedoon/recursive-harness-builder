@@ -909,6 +909,7 @@ class ConversationRunner:
                 summary="queued message delivered",
                 count=pending_count,
                 messages=queued_texts(pending),
+                direct_human=any(message.direct_human for message in pending),
             )
 
         # 3. Stream response (with reconnect on recoverable errors)
@@ -981,6 +982,7 @@ class ConversationRunner:
                 summary="queued message delivered",
                 count=len(group),
                 messages=queued_texts(group),
+                direct_human=any(message.direct_human for message in group),
             )
 
             async for event in self._stream_with_silent_recovery(
@@ -1054,6 +1056,7 @@ class ConversationRunner:
                 summary="background fork result delivered",
                 count=len(bg_remaining),
                 messages=queued_texts(bg_remaining),
+                direct_human=any(message.direct_human for message in bg_remaining),
             )
 
             async for event in self._stream_with_silent_recovery(
