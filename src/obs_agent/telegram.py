@@ -723,6 +723,7 @@ class _RunOutcome:
     assistant_text: str
     failed: bool = False
     error: str | None = None
+    notification_preview: str = ""
 
 
 @dataclass
@@ -6050,16 +6051,20 @@ class TelegramBot:
         run_succeeded = False
         run_failed = False
         failure_text: str | None = None
+        outcome: _RunOutcome | None = None
 
         async def _emit_post_schedule_summary() -> None:
             try:
+                summary_text = self._build_completion_summary(
+                    state,
+                    triggered_schedule_id=record.schedule_id,
+                )
+                if outcome is not None and outcome.notification_preview:
+                    summary_text = f"{outcome.notification_preview}\n\n{summary_text}"
                 await self._send_system_message(
                     route=record.route,
                     bot=bot,
-                    text=self._build_completion_summary(
-                        state,
-                        triggered_schedule_id=record.schedule_id,
-                    ),
+                    text=summary_text,
                     disable_notification=False,
                 )
             except Exception:
@@ -12183,6 +12188,7 @@ class TelegramBot:
         interrupt_discarded_count: int | None = None
         captured_text_parts: list[str] = []
         last_answer_text = ""
+        notification_preview = ""
         human_input_delivered = direct_human
         failed = False
         error_text: str | None = None
@@ -12542,6 +12548,8 @@ class TelegramBot:
                     )
                     _store_remaining_pending()
                     await self._flush_observability_buffer(route=state.route, bot=bot, priority=_PRIORITY_ASSISTANT)
+                    if human_input_delivered and last_answer_text and not failed and not state.hook_state.interrupt_requested:
+                        notification_preview = last_answer_text.splitlines()[0][:300]
                     if not suppress_completion_summary and self._should_emit_completion_summary(state):
                         if triggered_schedule_id is None:
                             self._reanchor_interval_schedules_for_route(
@@ -12553,9 +12561,8 @@ class TelegramBot:
                             triggered_schedule_id=triggered_schedule_id,
                             interrupt_discarded_count=_completion_interrupt_count(),
                         )
-                        if human_input_delivered and last_answer_text and not failed and not state.hook_state.interrupt_requested:
-                            first_line = last_answer_text.splitlines()[0][:300]
-                            summary_text = f"{first_line}\n\n{summary_text}"
+                        if notification_preview:
+                            summary_text = f"{notification_preview}\n\n{summary_text}"
                         summary_message = await self._send_system_message(
                             route=state.route,
                             bot=bot,
@@ -12884,6 +12891,7 @@ class TelegramBot:
             assistant_text=assistant_text,
             failed=failed,
             error=error_text,
+            notification_preview=notification_preview,
         )
 
     # ------------------------------------------------------------------
