@@ -15722,12 +15722,65 @@ class TelegramBot:
                 raise PublicationUncertain from None
             raise
 
+    async def _receive_spark_morning_fallback(self, sender_route: TelegramRoute, content: str) -> dict[str, Any]:
+        from obs_agent.spark_morning import CHECK_INS
+        from obs_agent.spark_morning_fallback import REQUEST, _bot_send, deliver
+        from obs_agent.spark_night import CHECK_INS_ROOT_ROUTE, PI_TEAM
+        from obs_agent.tools import append_inbox_entry_once, inbox_has_delivery
+
+        try:
+            request = REQUEST.fullmatch(content)
+            sender = self._get_state(sender_route, create=False)
+            if (request is None or sender is None or not self._r38_route_is_local(sender_route)
+                    or self._spark_night_role(sender) != "pi"):
+                return {"status": "ineligible"}
+            day, key = request.groups()
+            route = TelegramRoute(*CHECK_INS_ROOT_ROUTE)
+            state = self._get_state(route, create=False)
+            if (state is None or self._spark_night_role(state) != "check-ins-root"
+                    or not self._r38_route_is_local(route) or len(state.agent_lineage) != 1
+                    or self._state_inbox_projection(state, allow_jsonl_lookup=False) != (CHECK_INS, CHECK_INS)
+                    or state.hook_state.pause_queue_delivery):
+                return {"status": "unavailable"}
+            bot = self._bot_for_state(state)
+            if bot is None:
+                return {"status": "unavailable"}
+            inbox = self._spark_morning
+            record = await asyncio.to_thread(
+                deliver, day, key, topic_unresolved=True, send=_bot_send(bot.token),
+                state_dir=inbox.enable.parent, spool=inbox.private_inbox,
+            )
+        except Exception as exc:
+            logger.warning("Spark PI fallback unavailable: %s", type(exc).__name__)
+            return {"status": "unavailable"}
+        if record["status"] == "posted":
+            record["check_ins_notice"] = False
+            try:
+                ids = record["telegram_message_ids"]
+                delivery_id = f"pi-retained-fallback-posted:{day}"
+                await append_inbox_entry_once(CHECK_INS, CHECK_INS, {
+                    "from": "PI morning relay",
+                    "from_team": PI_TEAM,
+                    "summary": f"morning-update already delivered {day}",
+                    "text": (f"morning-update already delivered {day} by direct fallback; "
+                             f"Telegram message IDs: {ids}; posted UTC: {record['telegram_posted_utc']}. "
+                             "Do not repost. For replies only, verify the pinned original locally."),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "read": False,
+                }, delivery_id=delivery_id)
+                record["check_ins_notice"] = await inbox_has_delivery(CHECK_INS, CHECK_INS, delivery_id)
+            except Exception as exc:
+                logger.warning("Spark PI fallback notice unavailable: %s", type(exc).__name__)
+        return record
+
     async def _handle_inbox_message_notification(
         self,
         *,
         sender_route: TelegramRoute,
         payload: dict[str, Any],
     ) -> dict[str, Any] | None:
+        if payload.get("_pi_fallback_probe"):
+            return await self._receive_spark_morning_fallback(sender_route, payload["content"])
         if payload.get("_pi_morning_probe"):
             return await self._receive_spark_morning(sender_route, payload["content"], payload.get("summary"))
         team_name = str(payload.get("team_name") or "").strip()

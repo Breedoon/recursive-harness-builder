@@ -53,9 +53,12 @@ class MorningInbox:
                 day TEXT PRIMARY KEY, key TEXT UNIQUE NOT NULL, chat INTEGER NOT NULL,
                 thread INTEGER NOT NULL, state TEXT NOT NULL, wakes INTEGER NOT NULL,
                 planned INTEGER NOT NULL DEFAULT 0, ack TEXT NOT NULL DEFAULT '[]',
-                reservation_retained INTEGER NOT NULL DEFAULT 0)""")
-            if not any(row[1] == "reservation_retained" for row in con.execute("PRAGMA table_info(inbox)")):
+                reservation_retained INTEGER NOT NULL DEFAULT 0, finished_utc TEXT)""")
+            columns = {row[1] for row in con.execute("PRAGMA table_info(inbox)")}
+            if "reservation_retained" not in columns:
                 con.execute("ALTER TABLE inbox ADD COLUMN reservation_retained INTEGER NOT NULL DEFAULT 0")
+            if "finished_utc" not in columns:
+                con.execute("ALTER TABLE inbox ADD COLUMN finished_utc TEXT")
             yield con
             con.commit()
         finally:
@@ -139,8 +142,8 @@ class MorningInbox:
                 # Explicit recovery consumes the one remaining wake claim. The
                 # original local inbox entry is immutable; ignore a new body.
                 wakes = 2
-                db.execute("UPDATE inbox SET state='claimed',wakes=2,planned=0,reservation_retained=0 WHERE key=?",
-                           (key,))
+                db.execute("UPDATE inbox SET state='claimed',wakes=2,planned=0,reservation_retained=0,"
+                           "finished_utc=NULL WHERE key=?", (key,))
             else:
                 if recovery:
                     return self._result(None, "refused")
@@ -215,7 +218,8 @@ class MorningInbox:
                     status = "ambiguous"
             if status != "one" and not retain:
                 disarm(enable=self.enable)
-            db.execute("UPDATE inbox SET state=?,reservation_retained=? WHERE key=?", (status, retain, key))
-        if status == "zero" and wakes >= 2:
+            db.execute("UPDATE inbox SET state=?,reservation_retained=?,finished_utc=? WHERE key=?",
+                       (status, retain, datetime.now(timezone.utc).isoformat(), key))
+        if status == "zero" and wakes >= 2 and not retain:
             (self.private_inbox / key).unlink(missing_ok=True)
         return self._result(key, status, wakes, ack, reservation_retained=retain)

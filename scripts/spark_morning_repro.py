@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
+from hashlib import sha256
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -21,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from telegram import Bot
 
+from obs_agent import spark_morning_fallback as fallback
 from obs_agent.config import OBSConfig
 from obs_agent.spark_morning import CHECK_INS, MorningInbox
 from obs_agent.spark_night import CHECK_INS_ROOT_ROUTE, PI_RUNNER_ROUTE, PI_TEAM, phase
@@ -54,7 +57,9 @@ class Api(BaseHTTPRequestHandler):
             self.reply(200, {'ok': True, 'result': {'id': 42, 'is_bot': True, 'first_name': 'Fixture'}})
             return
         assert self.path.endswith('/sendMessage'), self.path
-        args = {k: v[0] for k, v in parse_qs(self.rfile.read(int(self.headers['content-length'])).decode()).items()}
+        raw = self.rfile.read(int(self.headers['content-length'])).decode()
+        args = (json.loads(raw) if self.headers.get_content_type() == 'application/json'
+                else {k: v[0] for k, v in parse_qs(raw).items()})
         Api.calls.append(args)
         plan = Api.plans.pop(0) if Api.plans else 'ok'
         if plan == 'reject':
@@ -76,6 +81,8 @@ class Api(BaseHTTPRequestHandler):
             'chat': {'id': int(args['chat_id']), 'type': 'supergroup'},
             'message_thread_id': int(args['message_thread_id']), 'is_topic_message': True,
             'text': args['text'].strip() if plan == 'trim_text' else args['text'],
+            'entities': (json.loads(args['entities']) if isinstance(args.get('entities'), str)
+                         else args.get('entities', [])),
         }})
 
     def log_message(self, *_):
@@ -234,11 +241,17 @@ async def run(folder, port):
               zero['outcome'] == 'pi_handoff_zero' and zero['reservation_retained']
               and zero['recovery_allowed'] and not zero['telegram_message_ids']
               and phase(NOW, enable=inbox.enable, proof=proof) == 'pi' and await send(tool()) == zero)
+        before_terminal = datetime.now(timezone.utc)
         zero_twice = await send(tool(), retry=True)
         check('second rate limit retains PI but permits no third keyed send',
               zero_twice['outcome'] == 'pi_handoff_zero' and zero_twice['reservation_retained']
               and not zero_twice['recovery_allowed'] and await send(tool(), retry=True) == zero_twice
               and len(Api.calls) == before + 2 and inbox.enable.exists())
+        with sqlite3.connect(inbox.db) as db:
+            finished = db.execute('SELECT finished_utc FROM inbox WHERE day=?', (DAY,)).fetchone()[0]
+        check('retained second zero preserves original and terminal UTC for separate fallback',
+              before_terminal <= datetime.fromisoformat(finished) <= datetime.now(timezone.utc)
+              and json.loads((inbox.private_inbox / zero_twice['key']).read_text()) == [False, PAYLOAD])
 
         daemon, root, proof, _, tool = await fixture(folder / 'lost-response', bot)
         Api.plans[:] = ['lose_response']
@@ -332,6 +345,55 @@ async def run(folder, port):
                       'Spark PI morning chunk failed: day=%s slot=%d stage=%s class=%s',
                       DAY, expected_calls, stage, error,
                   ))
+
+        daemon, root, proof, child, tool = await fixture(folder / 'direct-fallback', bot)
+        inbox = daemon._spark_morning
+        text = PAYLOAD * 320
+        envelope = f'morning-update {DAY} tag: yes team: fixture holder: fixture runner: none\n{text}'
+        pin_root = folder / 'direct-pin'
+        index = pin_root / 'managed-morning-index'
+        index.mkdir(parents=True)
+        source = pin_root / 'morning.md'
+        source.write_text(f'## Sent to the trunk (synthetic)\n\n{envelope}\n')
+        (index / f'{DAY}.json').write_text(json.dumps({
+            'delivery_date': DAY, 'morning_md': str(source), 'start_line': 3,
+            'end_line': 3 + envelope.count('\n'), 'sha256': sha256(envelope.encode()).hexdigest(),
+        }))
+        Api.plans[:] = ['ok', 'ok', 'lose_response']
+        incomplete = await send(tool(), content=text, tag='yes')
+        assert incomplete['reservation_retained'] and len(incomplete['telegram_message_ids']) == 2
+        command = {'recipient': CHECK_INS, 'team_name': CHECK_INS,
+                   'content': f"pi-fallback-unresolved {DAY} {incomplete['key']}"}
+        with sqlite3.connect(inbox.db) as db:
+            db.execute('UPDATE inbox SET finished_utc=? WHERE day=?',
+                       ((NOW - timedelta(minutes=31)).isoformat(), DAY))
+        transport = partial(fallback._bot_send, interval=0,
+                            connect=lambda _host, *, timeout: HTTPConnection('127.0.0.1', port, timeout=timeout))
+        delivery = partial(fallback.deliver, pin_root=pin_root, clock=lambda: NOW)
+        before = len(Api.calls)
+        with patch.object(fallback, '_bot_send', transport), patch.object(fallback, 'deliver', delivery):
+            refused = (await tool(child)(dict(command, sender='fixture')))['tool_use_result']
+            root.hook_state.pause_queue_delivery = True
+            paused = (await tool()(command))['tool_use_result']
+            root.hook_state.pause_queue_delivery = False
+            check('wrong caller and paused exact root cannot invoke the direct fallback',
+                  refused == {'status': 'ineligible'} and paused == {'status': 'unavailable'}
+                  and len(Api.calls) == before)
+            posted = (await tool()(command))['tool_use_result']
+            check('attested local tool posts the sealed original once while armed',
+                  posted['status'] == 'posted' and posted['check_ins_notice'] is True
+                  and posted['planned'] == posted['accepted'] == len(Api.calls) - before
+                  and ''.join(x['text'] for x in Api.calls[before:]) == 'Daniel\n\n' + text
+                  and phase(NOW, enable=inbox.enable, proof=proof) == 'pi')
+            repeat = (await tool()(command))['tool_use_result']
+            check('repeat command finds the shared durable claim and sends nothing',
+                  repeat == {'status': 'already_claimed'} and len(Api.calls) == before + posted['planned'])
+        records = json.loads(daemon._team_inbox_path(CHECK_INS, CHECK_INS).read_text())
+        notices = [r for r in records if 'by direct fallback' in r['text']]
+        check('Check-ins receives one non-posting notice containing IDs but not the original or key',
+              len(notices) == 1 and str(posted['telegram_message_ids']) in notices[0]['text']
+              and 'Do not repost' in notices[0]['text'] and 'Synthetic letters' not in notices[0]['text']
+              and incomplete['key'] not in notices[0]['text'])
 
         daemon, root, proof, _, tool = await fixture(folder / 'many-chunks', bot)
         before = len(Api.effects)

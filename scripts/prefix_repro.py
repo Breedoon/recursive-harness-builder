@@ -128,9 +128,8 @@ def _options(args, *, session_id=None, resume=None, env_extra=None, hooks=None, 
         "ENABLE_TOOL_SEARCH": "false",
         "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
     }
-    if args.provider == "codex":
-        for key in ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"):
-            env[key] = args.model
+    for key in ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"):
+        env[key] = args.model
     # Keep the GrowthBook-driven system marker deterministic unless a scenario
     # flips it on purpose (see boundary_flip).
     env["CLAUDE_CODE_FORCE_GLOBAL_CACHE"] = "0"
@@ -1192,17 +1191,30 @@ def _run(args, name):
         rows, verdicts = _rows(args.log_dir, sids, since), meta["direct_verdicts"]
     else:
         rows, verdicts = evaluate(args.log_dir, sids, since, args.threshold, pairs=pairs)
-    scoped_rows = [r for r in pd.read_index(args.log_dir) if r.get("session_id") in set(sids)
-                   and r.get("ts", 0) >= since and str(r.get("path", "")).startswith("/v1/messages")
-                   and "count_tokens" not in str(r.get("path", ""))]
-    route_ok = all(r.get("route") == "cli-proxy" and r.get("model") == args.model for r in scoped_rows) if args.provider == "codex" else True
-    utility_ids = []
+    def scoped_requests():
+        return [r for r in pd.read_index(args.log_dir) if r.get("session_id") in set(sids)
+                and r.get("ts", 0) >= since and str(r.get("path", "")).startswith("/v1/messages")
+                and "count_tokens" not in str(r.get("path", ""))]
+
+    scoped_rows = scoped_requests()
+    utility_rows = []
     if name == "utility_route":
-        for row in scoped_rows:
-            wire = pd.load_request(row["req_id"], "wire", args.log_dir)
-            if "Extract any file paths" in str(wire.get("system")):
-                utility_ids.append(row["req_id"])
-        route_ok = route_ok and bool(utility_ids)
+        # The CLI does not wait for this side call; its index row is written only
+        # after forwarding finishes, sometimes after the normal three-second settle.
+        deadline = time.monotonic() + 30
+        while True:
+            scoped_rows = scoped_requests()
+            utility_rows = [r for r in scoped_rows if "Extract any file paths" in str(
+                pd.load_request(r["req_id"], "wire", args.log_dir).get("system"))]
+            if utility_rows or time.monotonic() >= deadline:
+                break
+            time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+    expected_route = "cli-proxy" if args.provider == "codex" else "anthropic"
+    route_ok = (all(r.get("route") == expected_route and r.get("model") == args.model
+                    for r in scoped_rows) if args.provider == "codex" or name == "utility_route" else True)
+    utility_ids = [r["req_id"] for r in utility_rows]
+    if name == "utility_route":
+        route_ok = route_ok and bool(utility_rows) and all(r.get("http_status") == 200 for r in utility_rows)
     meta_ok = not meta or (meta.get("effects_unchanged", True) and meta.get("source_unchanged", True)
                            and meta.get("final_response_preserved", True)
                            and meta.get("enough_pairs_at_cap", True))

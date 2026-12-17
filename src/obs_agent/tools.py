@@ -1641,8 +1641,17 @@ def create_obs_tools(
             return _error_result(f"Cannot use SendInboxMessage: {exc}")
 
         from obs_agent.spark_morning import CHECK_INS
+        from obs_agent.spark_morning_fallback import REQUEST_PREFIX
 
         notifier = hook_state.inbox_message_notifier if hook_state is not None else None
+        if team_name == recipient == CHECK_INS and raw_content.startswith(REQUEST_PREFIX):
+            # This is an attested delivery command, not an ordinary inbox item.
+            result = await notifier({"_pi_fallback_probe": True, "content": raw_content}) if notifier else None
+            result = result or {"status": "unavailable"}
+            return {
+                "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=True)}],
+                "tool_use_result": result,
+            }
         if notifier is not None and team_name == recipient == CHECK_INS and raw_content.startswith("morning-update "):
             # This route owns its own attestation, private inbox, and ACK. Do
             # not append a second generic inbox entry or fall back on error.
