@@ -12001,6 +12001,7 @@ class TelegramBot:
         text = html_text.strip() if html_text.strip() else "(no response)"
         chunks = split_message(text)
         sent_messages: list = []
+        skipped_chunk = object()
         force_pending = force_first_notification
         in_assistant = False
         answer_started = False
@@ -12011,6 +12012,7 @@ class TelegramBot:
             next_origin = in_assistant
             if origin_markers:
                 start, end = origin_markers
+                had_marker = start in text or end in text
                 segments = re.split(f"([{re.escape(start + end)}])", text)
                 eligible_parts = []
                 clean_parts = []
@@ -12024,6 +12026,12 @@ class TelegramBot:
                         eligible_parts.append(segment if next_origin else " ")
                 text = "".join(clean_parts)
                 eligible = "\n".join(eligible_parts)
+                if not text.strip() or (
+                    had_marker and parse_mode == ParseMode.HTML
+                    and not re.sub(r"<[^>]+>", "", text).strip()
+                ):
+                    in_assistant = next_origin
+                    return skipped_chunk
             starts_answer = not answer_started and bool(eligible.strip())
             tagged = bool(notify_tag and await notify_tag(eligible, is_html=parse_mode == ParseMode.HTML))
             force_this_chunk = force_pending and bool(eligible.strip())
@@ -12046,15 +12054,17 @@ class TelegramBot:
             if index > 0:
                 await asyncio.sleep(_CHUNK_DELAY_SECONDS)
             try:
-                sent = await send_chunk(chunk, ParseMode.HTML, reply_to_message_id if index == 0 else None)
-                sent_messages.append(sent)
+                sent = await send_chunk(chunk, ParseMode.HTML, reply_to_message_id if not sent_messages else None)
+                if sent is not skipped_chunk:
+                    sent_messages.append(sent)
             except BadRequest as exc:
                 msg_lower = str(exc).lower()
                 if "can't parse entities" in msg_lower:
                     logger.warning("HTML parse failed, sending plain text: %s", exc)
                     plain = re.sub(r"<[^>]+>", "", chunk)
-                    sent = await send_chunk(plain, None, reply_to_message_id if index == 0 else None)
-                    sent_messages.append(sent)
+                    sent = await send_chunk(plain, None, reply_to_message_id if not sent_messages else None)
+                    if sent is not skipped_chunk:
+                        sent_messages.append(sent)
                     continue
                 if "too long" in msg_lower:
                     logger.warning(
@@ -12063,12 +12073,13 @@ class TelegramBot:
                     )
                     plain = re.sub(r"<[^>]+>", "", chunk)
                     sub_chunks = split_message(plain)
-                    for sub_index, sub in enumerate(sub_chunks):
+                    for sub in sub_chunks:
                         sent = await send_chunk(
                             sub, None,
-                            reply_to_message_id if index == 0 and sub_index == 0 else None,
+                            reply_to_message_id if not sent_messages else None,
                         )
-                        sent_messages.append(sent)
+                        if sent is not skipped_chunk:
+                            sent_messages.append(sent)
                     continue
                 raise
         return sent_messages
