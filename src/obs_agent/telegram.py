@@ -724,6 +724,7 @@ class _RunOutcome:
     failed: bool = False
     error: str | None = None
     notification_preview: str = ""
+    completion_notifies: bool = True
 
 
 @dataclass
@@ -6065,7 +6066,7 @@ class TelegramBot:
                     route=record.route,
                     bot=bot,
                     text=summary_text,
-                    disable_notification=False,
+                    disable_notification=outcome is not None and not outcome.completion_notifies,
                 )
             except Exception:
                 logger.debug(
@@ -12189,6 +12190,7 @@ class TelegramBot:
         captured_text_parts: list[str] = []
         last_answer_text = ""
         notification_preview = ""
+        completion_notifies = direct_human
         human_input_delivered = direct_human
         failed = False
         error_text: str | None = None
@@ -12238,6 +12240,29 @@ class TelegramBot:
             if state.hook_state.interrupt_requested:
                 return 0
             return None
+
+        async def _completion_should_notify() -> bool:
+            if human_input_delivered:
+                return True
+            text = "\n".join(captured_text_parts)
+            mentioned_ids = {int(user_id) for user_id in re.findall(r"tg://user\?id=(\d+)", text)}
+            if mentioned_ids.intersection(self._config.direct_human_user_ids):
+                return True
+            mentions = {name.casefold() for name in re.findall(
+                r"(?<![\w@])@([A-Za-z0-9_]{5,32})\b", text
+            )}
+            if not mentions:
+                return False
+            try:
+                for user_id in self._config.direct_human_user_ids:
+                    member = await bot.get_chat_member(state.route.chat_id, user_id)
+                    username = getattr(member.user, "username", None)
+                    if username and username.casefold() in mentions:
+                        return True
+            except Exception:
+                logger.debug("Could not resolve notification recipient for route=%s", state.route, exc_info=True)
+                return True
+            return False
 
         logger.info(
             "[run_and_send] START route=%s msg=%s",
@@ -12548,7 +12573,8 @@ class TelegramBot:
                     )
                     _store_remaining_pending()
                     await self._flush_observability_buffer(route=state.route, bot=bot, priority=_PRIORITY_ASSISTANT)
-                    if human_input_delivered and last_answer_text and not failed and not state.hook_state.interrupt_requested:
+                    completion_notifies = await _completion_should_notify()
+                    if completion_notifies and last_answer_text and not failed and not state.hook_state.interrupt_requested:
                         notification_preview = last_answer_text.splitlines()[0][:300]
                     if not suppress_completion_summary and self._should_emit_completion_summary(state):
                         if triggered_schedule_id is None:
@@ -12567,7 +12593,7 @@ class TelegramBot:
                             route=state.route,
                             bot=bot,
                             text=summary_text,
-                            disable_notification=False,
+                            disable_notification=not completion_notifies,
                             reply_to_message_id=reply_to_message_id,
                             priority=_PRIORITY_ASSISTANT,
                         )
@@ -12620,6 +12646,7 @@ class TelegramBot:
                         route=state.route,
                         base_ts=time.time(),
                     )
+                completion_notifies = await _completion_should_notify()
                 summary_message = await self._send_system_message(
                     route=state.route,
                     bot=bot,
@@ -12628,7 +12655,7 @@ class TelegramBot:
                         triggered_schedule_id=triggered_schedule_id,
                         interrupt_discarded_count=_completion_interrupt_count(),
                     ),
-                    disable_notification=False,
+                    disable_notification=not completion_notifies,
                     reply_to_message_id=reply_to_message_id,
                     priority=_PRIORITY_ASSISTANT,
                 )
@@ -12729,6 +12756,7 @@ class TelegramBot:
                             route=state.route,
                             base_ts=time.time(),
                         )
+                    completion_notifies = await _completion_should_notify()
                     summary_message = await self._send_system_message(
                         route=state.route,
                         bot=bot,
@@ -12737,7 +12765,7 @@ class TelegramBot:
                             triggered_schedule_id=triggered_schedule_id,
                             interrupt_discarded_count=_completion_interrupt_count(),
                         ),
-                        disable_notification=False,
+                        disable_notification=not completion_notifies,
                         reply_to_message_id=reply_to_message_id,
                         priority=_PRIORITY_ASSISTANT,
                     )
@@ -12892,6 +12920,7 @@ class TelegramBot:
             failed=failed,
             error=error_text,
             notification_preview=notification_preview,
+            completion_notifies=await _completion_should_notify() if suppress_completion_summary else completion_notifies,
         )
 
     # ------------------------------------------------------------------
