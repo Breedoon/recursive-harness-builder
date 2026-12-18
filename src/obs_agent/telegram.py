@@ -12124,22 +12124,40 @@ class TelegramBot:
         marked_html = self._render_turn_html(turn_items, origin_markers=markers)
 
         async def chunk_mentions(text, *, is_html):
-            if markers is None:
-                return False
             names, user_ids = _visible_mentions(text, is_html=is_html)
             return await notify_tag(names, user_ids) if notify_tag else False
 
-        sent_messages = await self._send_html(
-            route=state.route,
-            bot=bot,
-            html_text=marked_html,
-            disable_notification=True,
-            priority=_PRIORITY_ASSISTANT,
-            notify_tag=chunk_mentions,
-            tag_sent=tag_sent,
-            force_first_notification=force_first_notification,
-            origin_markers=markers,
-        )
+        if markers is None:
+            # With no unused marker, keep event origin by sending each item
+            # separately rather than conflating status and assistant text.
+            sent_messages = []
+            force_pending = force_first_notification
+            for item in turn_items:
+                item_html = self._render_turn_html([item])
+                if not item_html:
+                    continue
+                assistant_item = isinstance(item, TextEvent) and not self._is_interrupt_marker_text(item.text)
+                sent_messages.extend(await self._send_html(
+                    route=state.route, bot=bot, html_text=item_html,
+                    disable_notification=True, priority=_PRIORITY_ASSISTANT,
+                    notify_tag=chunk_mentions if assistant_item else None,
+                    tag_sent=(lambda _starts: tag_sent(False)) if assistant_item and tag_sent else None,
+                    force_first_notification=force_pending and assistant_item,
+                ))
+                if assistant_item:
+                    force_pending = False
+        else:
+            sent_messages = await self._send_html(
+                route=state.route,
+                bot=bot,
+                html_text=marked_html,
+                disable_notification=True,
+                priority=_PRIORITY_ASSISTANT,
+                notify_tag=chunk_mentions,
+                tag_sent=tag_sent,
+                force_first_notification=force_first_notification,
+                origin_markers=markers,
+            )
         session_id = state.session_id
         if not jsonl_uuid:
             logger.info(
@@ -12486,8 +12504,8 @@ class TelegramBot:
                         pending_tags.clear()
                         answer_recipient_id = None
                         last_answer_alerted = False
+                        last_answer_text = ""
                     human_input_delivered = human_input_delivered or event.direct_human
-                    last_answer_text = ""
                     # vault-b22t.5: the batch left the queue; a crash snapshot
                     # still listing it would hand it over a second time.
                     self._refresh_crash_snapshot("queue_delivered")
@@ -12555,20 +12573,12 @@ class TelegramBot:
                 if isinstance(event, TurnEndEvent):
                     if event.is_error:
                         failed = True
-                        visible_error_text = event.error_text or "\n".join(
-                            item.text.strip()
-                            for item in turn_items
-                            if isinstance(item, TextEvent) and item.text.strip()
-                        ).strip()
+                        visible_error_text = (event.error_text or "").strip()
                         if visible_error_text:
                             error_text = visible_error_text
-                        if event.error_text:
-                            if not any(
-                                isinstance(item, TextEvent) and item.text.strip()
-                                for item in turn_items
-                            ):
-                                turn_items.append(TextEvent(text=event.error_text))
-                                captured_text_parts.append(event.error_text)
+                        elif not any(isinstance(item, TextEvent) and item.text.strip() for item in turn_items):
+                            visible_error_text = "error: turn failed"
+                            error_text = visible_error_text
                         if state.session_id and last_good_turn_uuid:
                             self._set_session_head(
                                 session_id=state.session_id,
@@ -12577,15 +12587,32 @@ class TelegramBot:
                             latest_turn_uuid = last_good_turn_uuid
                         alerted_tags.clear()
                         pending_tags.clear()
-                        await self._flush_turn(
-                            state=state,
-                            bot=bot,
-                            turn_items=turn_items,
-                            deferred_bindings=deferred_bindings,
-                            notify_tag=_notify_tag,
-                            tag_sent=_tag_sent,
-                            force_first_notification=bool(visible_error_text),
-                        )
+                        if visible_error_text:
+                            # Keep the error in its own notifying message, rather than
+                            # alerting on unrelated text that happened to precede it.
+                            already_captured = bool(turn_items and isinstance(turn_items[-1], TextEvent) and turn_items[-1].text.strip() == visible_error_text)
+                            if already_captured:
+                                turn_items.pop()
+                            await self._flush_turn(
+                                state=state, bot=bot, turn_items=turn_items,
+                                deferred_bindings=deferred_bindings,
+                                notify_tag=_notify_tag, tag_sent=_tag_sent,
+                            )
+                            await self._flush_turn(
+                                state=state, bot=bot, turn_items=[TextEvent(text=visible_error_text)],
+                                deferred_bindings=deferred_bindings,
+                                notify_tag=_notify_tag, tag_sent=_tag_sent,
+                                force_first_notification=True,
+                            )
+                            if not already_captured:
+                                captured_text_parts.append(visible_error_text)
+                        else:
+                            await self._flush_turn(
+                                state=state, bot=bot, turn_items=turn_items,
+                                deferred_bindings=deferred_bindings,
+                                notify_tag=_notify_tag, tag_sent=_tag_sent,
+                                force_first_notification=True,
+                            )
                         turn_items.clear()
                         trigger_status_ids.clear()
                         continue
@@ -12755,6 +12782,24 @@ class TelegramBot:
                             )
                         completion_sent = True
                     break
+
+            # A producer may exhaust without DoneEvent; preserve any remaining
+            # text and status rather than emitting only a completion footer.
+            if turn_items:
+                has_assistant_text = any(isinstance(item, TextEvent) and item.text.strip() for item in turn_items)
+                if has_assistant_text:
+                    next_answer_text = "\n".join(item.text for item in turn_items if isinstance(item, TextEvent)).strip()
+                    last_answer_alerted = False
+                    alerted_tags.clear()
+                    pending_tags.clear()
+                await self._flush_turn(
+                    state=state, bot=bot, turn_items=turn_items,
+                    deferred_bindings=deferred_bindings,
+                    notify_tag=_notify_tag, tag_sent=_tag_sent,
+                )
+                if has_assistant_text:
+                    last_answer_text = next_answer_text
+                turn_items.clear()
 
             _store_remaining_pending()
             self._flush_deferred_bindings(
