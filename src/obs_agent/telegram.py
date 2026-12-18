@@ -1021,6 +1021,7 @@ class TelegramBot:
         super_task_monitor_tick_seconds: float = _SUPER_TASK_MONITOR_TICK_SECONDS,
     ) -> None:
         self._config = config
+        self._notification_username_cache: dict[int, tuple[str, float]] = {}
         try:
             self._user_timezone = ZoneInfo(config.user_timezone)
         except ZoneInfoNotFoundError as exc:
@@ -12292,7 +12293,6 @@ class TelegramBot:
             return None
 
         tag_alert_sent = False
-        recipient_names: dict[int, str] = {}
 
         async def _notify_tag(names: set[str], user_ids: set[int]) -> bool:
             if tag_alert_sent:
@@ -12303,7 +12303,8 @@ class TelegramBot:
                 return False
             unresolved = False
             for user_id in self._config.direct_human_user_ids:
-                username = recipient_names.get(user_id)
+                cached = self._notification_username_cache.get(user_id)
+                username = cached[0] if cached and cached[1] > time.monotonic() else None
                 if username is None and user_id == self._config.telegram_principal_user_id:
                     username = self._config.telegram_notify_username
                 if username is None:
@@ -12311,7 +12312,7 @@ class TelegramBot:
                         member = await asyncio.wait_for(bot.get_chat_member(state.route.chat_id, user_id), timeout=2)
                         username = getattr(member.user, "username", None)
                         if username:
-                            recipient_names[user_id] = username.casefold()
+                            self._notification_username_cache[user_id] = (username.casefold(), time.monotonic() + 60)
                     except Exception:
                         username = None
                     if not username:
@@ -13135,6 +13136,12 @@ class TelegramBot:
         """Process a complete (possibly reassembled) user message."""
         if update.effective_message is None or update.effective_user is None:
             return
+        user = update.effective_user
+        if user.id in self._config.direct_human_user_ids and user.is_bot is False:
+            if user.username:
+                self._notification_username_cache[user.id] = (user.username.casefold(), time.monotonic() + 60)
+            else:
+                self._notification_username_cache.pop(user.id, None)
 
         route = self._route_for_message(update.effective_message)
         message_id = update.effective_message.message_id
