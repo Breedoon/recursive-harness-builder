@@ -1021,7 +1021,6 @@ class TelegramBot:
         super_task_monitor_tick_seconds: float = _SUPER_TASK_MONITOR_TICK_SECONDS,
     ) -> None:
         self._config = config
-        self._notification_username_cache: dict[int, tuple[str, float]] = {}
         try:
             self._user_timezone = ZoneInfo(config.user_timezone)
         except ZoneInfoNotFoundError as exc:
@@ -12004,9 +12003,10 @@ class TelegramBot:
         sent_messages: list = []
         force_pending = force_first_notification
         in_assistant = False
+        answer_started = False
 
         async def send_chunk(text, parse_mode, reply):
-            nonlocal force_pending, in_assistant
+            nonlocal force_pending, in_assistant, answer_started
             eligible = text
             next_origin = in_assistant
             if origin_markers:
@@ -12024,6 +12024,7 @@ class TelegramBot:
                         eligible_parts.append(segment if next_origin else " ")
                 text = "".join(clean_parts)
                 eligible = "\n".join(eligible_parts)
+            starts_answer = not answer_started and bool(eligible.strip())
             tagged = bool(notify_tag and await notify_tag(eligible, is_html=parse_mode == ParseMode.HTML))
             force_this_chunk = force_pending and bool(eligible.strip())
             notify = tagged or force_this_chunk
@@ -12033,7 +12034,9 @@ class TelegramBot:
                 reply_to_message_id=reply, priority=priority, max_attempts=max_attempts,
             )
             if notify and tag_sent:
-                tag_sent()
+                tag_sent(starts_answer)
+            if starts_answer:
+                answer_started = True
             in_assistant = next_origin
             if force_this_chunk:
                 force_pending = False
@@ -12108,11 +12111,21 @@ class TelegramBot:
                 "route=%s session_id=%s model=%s",
                 state.route, state.session_id, state.session_manager.effective_model,
             )
-        marker_chars = (chr(code) for code in range(0xE000, 0xF900) if chr(code) not in html_text)
-        markers = (next(marker_chars), next(marker_chars))
+        present_chars = set(html_text)
+        marker_chars = (
+            chr(code)
+            for start, end in ((0xE000, 0xF900), (0xF0000, 0xFFFFE), (0x100000, 0x10FFFE))
+            for code in range(start, end)
+            if chr(code) not in present_chars
+        )
+        markers = next(marker_chars, None), next(marker_chars, None)
+        if None in markers:
+            markers = None
         marked_html = self._render_turn_html(turn_items, origin_markers=markers)
 
         async def chunk_mentions(text, *, is_html):
+            if markers is None:
+                return False
             names, user_ids = _visible_mentions(text, is_html=is_html)
             return await notify_tag(names, user_ids) if notify_tag else False
 
@@ -12330,35 +12343,43 @@ class TelegramBot:
             pending_tags.clear()
             pending_tags.update(f"id:{user_id}" for user_id in user_ids.intersection(self._config.direct_human_user_ids))
             unresolved = False
+            matched_names: set[str] = set()
             if names:
                 for user_id in self._config.direct_human_user_ids:
-                    cached = self._notification_username_cache.get(user_id)
-                    username = cached[0] if cached and cached[1] > time.monotonic() else None
-                    if username is None:
-                        try:
-                            member = await asyncio.wait_for(bot.get_chat_member(state.route.chat_id, user_id), timeout=2)
-                            username = getattr(member.user, "username", None)
-                            if username:
-                                self._notification_username_cache[user_id] = (username.casefold(), time.monotonic() + 60)
-                        except Exception:
-                            username = None
-                        if not username:
-                            unresolved = True
-                            continue
-                    if username.casefold() in names:
+                    try:
+                        member = await asyncio.wait_for(bot.get_chat_member(state.route.chat_id, user_id), timeout=2)
+                    except Exception:
+                        unresolved = True
+                        continue
+                    username = getattr(member.user, "username", None)
+                    if username and username.casefold() in names:
+                        matched_names.add(username.casefold())
                         pending_tags.add(f"id:{user_id}")
-                if unresolved and not pending_tags:
-                    pending_tags.update(f"name:{name}" for name in names)
+                if unresolved:
+                    pending_tags.update(f"name:{name}" for name in names - matched_names)
             pending_tags.difference_update(alerted_tags)
             return bool(pending_tags)
 
-        def _tag_sent() -> None:
+        def _tag_sent(starts_answer: bool) -> None:
+            nonlocal last_answer_alerted
             alerted_tags.update(pending_tags)
+            if starts_answer and answer_recipient_id is not None and f"id:{answer_recipient_id}" in pending_tags:
+                last_answer_alerted = True
 
         async def _completion_should_notify() -> bool:
             # Queue and restart records do not identify which human sent the input.
             # A tag to someone else must never silence the human answer.
             return human_input_delivered and not last_answer_alerted
+
+        def _completion_text() -> str:
+            summary = self._build_completion_summary(
+                state,
+                triggered_schedule_id=triggered_schedule_id,
+                interrupt_discarded_count=_completion_interrupt_count(),
+            )
+            if human_input_delivered and not last_answer_alerted and last_answer_text:
+                return f"{last_answer_text.splitlines()[0][:300]}\n\n{summary}"
+            return summary
 
         logger.info(
             "[run_and_send] START route=%s msg=%s",
@@ -12633,13 +12654,11 @@ class TelegramBot:
                     has_assistant_text = event.message_role == "assistant" and any(
                         isinstance(item, TextEvent) and item.text.strip() for item in turn_items
                     )
-                    if event.message_role == "assistant":
-                        last_answer_text = ""
-                        if not any(isinstance(item, StatusEvent) and item.type == "tool_use" for item in turn_items):
-                            last_answer_text = "\n".join(
-                                item.text for item in turn_items if isinstance(item, TextEvent)
-                            ).strip()
                     if has_assistant_text:
+                        next_answer_text = "\n".join(
+                            item.text for item in turn_items if isinstance(item, TextEvent)
+                        ).strip()
+                        last_answer_alerted = False
                         alerted_tags.clear()
                         pending_tags.clear()
                     await self._flush_turn(
@@ -12652,7 +12671,7 @@ class TelegramBot:
                         tag_sent=_tag_sent,
                     )
                     if has_assistant_text:
-                        last_answer_alerted = answer_recipient_id is not None and f"id:{answer_recipient_id}" in alerted_tags
+                        last_answer_text = next_answer_text
                     turn_items.clear()
                     continue
 
@@ -12665,13 +12684,10 @@ class TelegramBot:
                     if turn_items:
                         has_assistant_text = any(isinstance(item, TextEvent) and item.text.strip() for item in turn_items)
                         if has_assistant_text:
+                            next_answer_text = "\n".join(item.text for item in turn_items if isinstance(item, TextEvent)).strip()
+                            last_answer_alerted = False
                             alerted_tags.clear()
                             pending_tags.clear()
-                        last_answer_text = ""
-                        if not any(isinstance(item, StatusEvent) and item.type == "tool_use" for item in turn_items):
-                            text = "\n".join(item.text for item in turn_items if isinstance(item, TextEvent)).strip()
-                            if text:
-                                last_answer_text = text
                         await self._flush_turn(
                             state=state,
                             bot=bot,
@@ -12681,7 +12697,7 @@ class TelegramBot:
                             tag_sent=_tag_sent,
                         )
                         if has_assistant_text:
-                            last_answer_alerted = answer_recipient_id is not None and f"id:{answer_recipient_id}" in alerted_tags
+                            last_answer_text = next_answer_text
                         turn_items.clear()
 
                     self._flush_deferred_bindings(
@@ -12698,7 +12714,7 @@ class TelegramBot:
                     _store_remaining_pending()
                     await self._flush_observability_buffer(route=state.route, bot=bot, priority=_PRIORITY_ASSISTANT)
                     completion_notifies = await _completion_should_notify()
-                    if human_input_delivered and not last_answer_alerted and last_answer_text and not failed and not state.hook_state.interrupt_requested:
+                    if human_input_delivered and not last_answer_alerted and last_answer_text:
                         notification_preview = last_answer_text.splitlines()[0][:300]
                     if not suppress_completion_summary and self._should_emit_completion_summary(state):
                         if triggered_schedule_id is None:
@@ -12706,13 +12722,7 @@ class TelegramBot:
                                 route=state.route,
                                 base_ts=time.time(),
                             )
-                        summary_text = self._build_completion_summary(
-                            state,
-                            triggered_schedule_id=triggered_schedule_id,
-                            interrupt_discarded_count=_completion_interrupt_count(),
-                        )
-                        if notification_preview:
-                            summary_text = f"{notification_preview}\n\n{summary_text}"
+                        summary_text = _completion_text()
                         summary_message = await self._send_system_message(
                             route=state.route,
                             bot=bot,
@@ -12774,11 +12784,7 @@ class TelegramBot:
                 summary_message = await self._send_system_message(
                     route=state.route,
                     bot=bot,
-                    text=self._build_completion_summary(
-                        state,
-                        triggered_schedule_id=triggered_schedule_id,
-                        interrupt_discarded_count=_completion_interrupt_count(),
-                    ),
+                    text=_completion_text(),
                     disable_notification=not completion_notifies,
                     reply_to_message_id=reply_to_message_id,
                     priority=_PRIORITY_ASSISTANT,
@@ -12884,11 +12890,7 @@ class TelegramBot:
                     summary_message = await self._send_system_message(
                         route=state.route,
                         bot=bot,
-                        text=self._build_completion_summary(
-                            state,
-                            triggered_schedule_id=triggered_schedule_id,
-                            interrupt_discarded_count=_completion_interrupt_count(),
-                        ),
+                        text=_completion_text(),
                         disable_notification=not completion_notifies,
                         reply_to_message_id=reply_to_message_id,
                         priority=_PRIORITY_ASSISTANT,
@@ -13039,6 +13041,8 @@ class TelegramBot:
                 or interrupt_discarded_count is not None
             ),
         )
+        if suppress_completion_summary and human_input_delivered and not last_answer_alerted and last_answer_text:
+            notification_preview = last_answer_text.splitlines()[0][:300]
         return _RunOutcome(
             assistant_text=assistant_text,
             failed=failed,
@@ -13186,13 +13190,6 @@ class TelegramBot:
         """Process a complete (possibly reassembled) user message."""
         if update.effective_message is None or update.effective_user is None:
             return
-        user = update.effective_user
-        if user.id in self._config.direct_human_user_ids and user.is_bot is False:
-            if user.username:
-                self._notification_username_cache[user.id] = (user.username.casefold(), time.monotonic() + 60)
-            else:
-                self._notification_username_cache.pop(user.id, None)
-
         route = self._route_for_message(update.effective_message)
         message_id = update.effective_message.message_id
         last_seen = self._last_inbound_message_id_by_route.get(route)
