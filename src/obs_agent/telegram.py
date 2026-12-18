@@ -26,6 +26,7 @@ import time
 import uuid
 from dataclasses import dataclass, field, replace as _dc_replace
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -98,6 +99,50 @@ if TYPE_CHECKING:
     from obs_agent.config import OBSConfig
 
 logger = logging.getLogger("obs_agent.telegram")
+
+
+class _VisibleMentions(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.hidden_depth = 0
+        self.link_depth = 0
+        self.visible = []
+        self.user_ids = set()
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"code", "pre"}:
+            self.hidden_depth += 1
+        elif tag == "a":
+            if not self.hidden_depth:
+                href = dict(attrs).get("href", "") or ""
+                match = re.fullmatch(r"tg://user\?id=(\d+)", href, re.IGNORECASE)
+                if match:
+                    self.user_ids.add(int(match.group(1)))
+            self.link_depth += 1
+
+    def handle_endtag(self, tag):
+        if tag in {"code", "pre"} and self.hidden_depth:
+            self.hidden_depth -= 1
+        elif tag == "a" and self.link_depth:
+            self.link_depth -= 1
+
+    def handle_data(self, data):
+        if not self.hidden_depth and not self.link_depth:
+            self.visible.append(data)
+
+
+def _visible_mentions(text: str, *, is_html: bool) -> tuple[set[str], set[int]]:
+    parser = _VisibleMentions()
+    if is_html:
+        parser.feed(text)
+        visible = "".join(parser.visible)
+        user_ids = parser.user_ids
+    else:
+        visible, user_ids = text, set()
+    # URL paths and email addresses are not Telegram username mentions.
+    visible = re.sub(r"\b(?:https?://|www\.)\S+", " ", visible, flags=re.IGNORECASE)
+    names = {name.casefold() for name in re.findall(r"(?<![\w@])@([A-Za-z0-9_]{5,32})\b", visible)}
+    return names, user_ids
 
 # Delay between sending split message chunks (Telegram rate limit: ~1 msg/sec/chat)
 _CHUNK_DELAY_SECONDS = 1.0
@@ -724,7 +769,7 @@ class _RunOutcome:
     failed: bool = False
     error: str | None = None
     notification_preview: str = ""
-    completion_notifies: bool = True
+    completion_notifies: bool = False
 
 
 @dataclass
@@ -6066,7 +6111,7 @@ class TelegramBot:
                     route=record.route,
                     bot=bot,
                     text=summary_text,
-                    disable_notification=outcome is not None and not outcome.completion_notifies,
+                    disable_notification=outcome is None or not outcome.completion_notifies,
                 )
             except Exception:
                 logger.debug(
@@ -11944,40 +11989,36 @@ class TelegramBot:
         reply_to_message_id: int | None = None,
         priority: int = _PRIORITY_ASSISTANT,
         max_attempts: int | None = None,
+        notify_tag=None,
+        tag_sent=None,
     ) -> list:
         text = html_text.strip() if html_text.strip() else "(no response)"
         chunks = split_message(text)
         sent_messages: list = []
 
+        async def send_chunk(text, parse_mode, reply):
+            tagged = bool(notify_tag and await notify_tag(text, is_html=parse_mode == ParseMode.HTML))
+            sent = await self._send_plain_with_retry(
+                route=route, bot=bot, text=text, parse_mode=parse_mode,
+                disable_notification=disable_notification and not tagged,
+                reply_to_message_id=reply, priority=priority, max_attempts=max_attempts,
+            )
+            if tagged and tag_sent:
+                tag_sent()
+            return sent
+
         for index, chunk in enumerate(chunks):
             if index > 0:
                 await asyncio.sleep(_CHUNK_DELAY_SECONDS)
             try:
-                sent = await self._send_plain_with_retry(
-                    route=route,
-                    bot=bot,
-                    text=chunk,
-                    parse_mode=ParseMode.HTML,
-                    disable_notification=disable_notification,
-                    reply_to_message_id=reply_to_message_id if index == 0 else None,
-                    priority=priority,
-                    max_attempts=max_attempts,
-                )
+                sent = await send_chunk(chunk, ParseMode.HTML, reply_to_message_id if index == 0 else None)
                 sent_messages.append(sent)
             except BadRequest as exc:
                 msg_lower = str(exc).lower()
                 if "can't parse entities" in msg_lower:
                     logger.warning("HTML parse failed, sending plain text: %s", exc)
                     plain = re.sub(r"<[^>]+>", "", chunk)
-                    sent = await self._send_plain_with_retry(
-                        route=route,
-                        bot=bot,
-                        text=plain,
-                        disable_notification=disable_notification,
-                        reply_to_message_id=reply_to_message_id if index == 0 else None,
-                        priority=priority,
-                        max_attempts=max_attempts,
-                    )
+                    sent = await send_chunk(plain, None, reply_to_message_id if index == 0 else None)
                     sent_messages.append(sent)
                     continue
                 if "too long" in msg_lower:
@@ -11988,18 +12029,9 @@ class TelegramBot:
                     plain = re.sub(r"<[^>]+>", "", chunk)
                     sub_chunks = split_message(plain)
                     for sub_index, sub in enumerate(sub_chunks):
-                        sent = await self._send_plain_with_retry(
-                            route=route,
-                            bot=bot,
-                            text=sub,
-                            disable_notification=disable_notification,
-                            reply_to_message_id=(
-                                reply_to_message_id
-                                if index == 0 and sub_index == 0
-                                else None
-                            ),
-                            priority=priority,
-                            max_attempts=max_attempts,
+                        sent = await send_chunk(
+                            sub, None,
+                            reply_to_message_id if index == 0 and sub_index == 0 else None,
                         )
                         sent_messages.append(sent)
                     continue
@@ -12014,6 +12046,8 @@ class TelegramBot:
         turn_items: list[TextEvent | StatusEvent],
         jsonl_uuid: str | None = None,
         deferred_bindings: list[tuple[int, str, str]] | None = None,
+        notify_tag=None,
+        tag_sent=None,
     ) -> None:
         if not turn_items:
             return
@@ -12041,12 +12075,28 @@ class TelegramBot:
                 "route=%s session_id=%s model=%s",
                 state.route, state.session_id, state.session_manager.effective_model,
             )
+        eligible_names, eligible_ids, eligible_plain_names = set(), set(), set()
+        for item in turn_items:
+            if isinstance(item, TextEvent):
+                rendered = md_to_telegram_html(item.text)
+                names, user_ids = _visible_mentions(rendered, is_html=True)
+                eligible_names.update(names)
+                eligible_ids.update(user_ids)
+                eligible_plain_names.update(_visible_mentions(re.sub(r"<[^>]+>", "", rendered), is_html=False)[0])
+
+        async def chunk_mentions(text, *, is_html):
+            names, user_ids = _visible_mentions(text, is_html=is_html)
+            allowed = eligible_names if is_html else eligible_plain_names
+            return await notify_tag(names & allowed, user_ids & eligible_ids) if notify_tag else False
+
         sent_messages = await self._send_html(
             route=state.route,
             bot=bot,
             html_text=html_text,
             disable_notification=True,
             priority=_PRIORITY_ASSISTANT,
+            notify_tag=chunk_mentions,
+            tag_sent=tag_sent,
         )
         session_id = state.session_id
         if not jsonl_uuid:
@@ -12241,28 +12291,43 @@ class TelegramBot:
                 return 0
             return None
 
-        async def _completion_should_notify() -> bool:
-            if human_input_delivered:
-                return True
-            text = "\n".join(captured_text_parts)
-            mentioned_ids = {int(user_id) for user_id in re.findall(r"tg://user\?id=(\d+)", text)}
-            if mentioned_ids.intersection(self._config.direct_human_user_ids):
-                return True
-            mentions = {name.casefold() for name in re.findall(
-                r"(?<![\w@])@([A-Za-z0-9_]{5,32})\b", text
-            )}
-            if not mentions:
+        tag_alert_sent = False
+        recipient_names: dict[int, str] = {}
+
+        async def _notify_tag(names: set[str], user_ids: set[int]) -> bool:
+            if tag_alert_sent:
                 return False
-            try:
-                for user_id in self._config.direct_human_user_ids:
-                    member = await bot.get_chat_member(state.route.chat_id, user_id)
-                    username = getattr(member.user, "username", None)
-                    if username and username.casefold() in mentions:
-                        return True
-            except Exception:
-                logger.debug("Could not resolve notification recipient for route=%s", state.route, exc_info=True)
+            if user_ids.intersection(self._config.direct_human_user_ids):
                 return True
-            return False
+            if not names:
+                return False
+            unresolved = False
+            for user_id in self._config.direct_human_user_ids:
+                username = recipient_names.get(user_id)
+                if username is None and user_id == self._config.telegram_principal_user_id:
+                    username = self._config.telegram_notify_username
+                if username is None:
+                    try:
+                        member = await asyncio.wait_for(bot.get_chat_member(state.route.chat_id, user_id), timeout=2)
+                        username = getattr(member.user, "username", None)
+                        if username:
+                            recipient_names[user_id] = username.casefold()
+                    except Exception:
+                        username = None
+                    if not username:
+                        unresolved = True
+                        continue
+                if username.casefold() in names:
+                    return True
+            # An unavailable identity cannot distinguish an unrelated mention from a real tag.
+            return unresolved
+
+        def _tag_sent() -> None:
+            nonlocal tag_alert_sent
+            tag_alert_sent = True
+
+        async def _completion_should_notify() -> bool:
+            return human_input_delivered and not tag_alert_sent
 
         logger.info(
             "[run_and_send] START route=%s msg=%s",
@@ -12364,6 +12429,8 @@ class TelegramBot:
             async for event in runner_events:
                 event_count += 1
                 if isinstance(event, StatusEvent) and event.type == "queue_delivered":
+                    if event.direct_human:
+                        tag_alert_sent = False
                     human_input_delivered = human_input_delivered or event.direct_human
                     last_answer_text = ""
                     # vault-b22t.5: the batch left the queue; a crash snapshot
@@ -12458,6 +12525,8 @@ class TelegramBot:
                             bot=bot,
                             turn_items=turn_items,
                             deferred_bindings=deferred_bindings,
+                            notify_tag=_notify_tag,
+                            tag_sent=_tag_sent,
                         )
                         turn_items.clear()
                         trigger_status_ids.clear()
@@ -12536,6 +12605,8 @@ class TelegramBot:
                         turn_items=turn_items,
                         jsonl_uuid=mapped_uuid,
                         deferred_bindings=deferred_bindings,
+                        notify_tag=_notify_tag,
+                        tag_sent=_tag_sent,
                     )
                     turn_items.clear()
                     continue
@@ -12557,6 +12628,8 @@ class TelegramBot:
                             bot=bot,
                             turn_items=turn_items,
                             deferred_bindings=deferred_bindings,
+                            notify_tag=_notify_tag,
+                            tag_sent=_tag_sent,
                         )
                         turn_items.clear()
 
@@ -12574,7 +12647,7 @@ class TelegramBot:
                     _store_remaining_pending()
                     await self._flush_observability_buffer(route=state.route, bot=bot, priority=_PRIORITY_ASSISTANT)
                     completion_notifies = await _completion_should_notify()
-                    if completion_notifies and last_answer_text and not failed and not state.hook_state.interrupt_requested:
+                    if human_input_delivered and not tag_alert_sent and last_answer_text and not failed and not state.hook_state.interrupt_requested:
                         notification_preview = last_answer_text.splitlines()[0][:300]
                     if not suppress_completion_summary and self._should_emit_completion_summary(state):
                         if triggered_schedule_id is None:
