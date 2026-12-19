@@ -35,6 +35,7 @@ class PersistedRouteState:
     effort_override: str | None = None
     explicit_env_json: str | None = None
     spark_night_pi: bool = False
+    idle_reset_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -445,6 +446,11 @@ class TelegramStateStore:
             declaration="INTEGER NOT NULL DEFAULT 0",
         )
         self._ensure_column_exists(
+            table="route_state",
+            column="idle_reset_pending",
+            declaration="INTEGER NOT NULL DEFAULT 0",
+        )
+        self._ensure_column_exists(
             table="task_handle_state",
             column="notify_parent_on_completion",
             declaration="INTEGER NOT NULL DEFAULT 1",
@@ -509,7 +515,8 @@ class TelegramStateStore:
                 user_hooks_json,
                 effort_override,
                 explicit_env_json,
-                spark_night_pi
+                spark_night_pi,
+                idle_reset_pending
             FROM route_state
             ORDER BY updated_at ASC
             """
@@ -670,6 +677,7 @@ class TelegramStateStore:
                     else None
                 ),
                 spark_night_pi=row["spark_night_pi"] == 1,
+                idle_reset_pending=row["idle_reset_pending"] == 1,
             )
             for row in route_rows
         ]
@@ -870,6 +878,7 @@ class TelegramStateStore:
         effort_override: str | None = None,
         explicit_env_json: str | None = None,
         spark_night_pi: bool = False,
+        idle_reset_pending: bool = False,
     ) -> None:
         conn = self._require_conn()
         now = time.time()
@@ -894,8 +903,9 @@ class TelegramStateStore:
                 effort_override,
                 explicit_env_json,
                 spark_night_pi,
+                idle_reset_pending,
                 updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(route_key) DO UPDATE SET
                 session_id=excluded.session_id,
                 topic_title=excluded.topic_title,
@@ -911,6 +921,7 @@ class TelegramStateStore:
                 effort_override=excluded.effort_override,
                 explicit_env_json=excluded.explicit_env_json,
                 spark_night_pi=excluded.spark_night_pi,
+                idle_reset_pending=excluded.idle_reset_pending,
                 updated_at=excluded.updated_at
             """,
             (
@@ -938,6 +949,7 @@ class TelegramStateStore:
                 effort_override,
                 explicit_env_json,
                 int(spark_night_pi),
+                int(idle_reset_pending),
                 now,
             ),
         )

@@ -1979,12 +1979,27 @@ def create_obs_tools(
         lock = _inbox_lock(inbox_path)
         async with lock:
             entries: list[dict] = []
-            if inbox_path.exists():
+            valid_inbox = True
+            try:
+                inbox_path.stat()
+                inbox_exists = True
+            except FileNotFoundError:
+                inbox_exists = False
+                valid_inbox = False
+            except OSError:
+                inbox_exists = False
+                valid_inbox = False
+            if inbox_exists:
                 try:
                     loaded = json.loads(inbox_path.read_text(encoding="utf-8"))
+                    valid_inbox = isinstance(loaded, list) and all(
+                        isinstance(item, dict) and ("read" not in item or type(item["read"]) is bool)
+                        for item in loaded
+                    )
                     if isinstance(loaded, list):
                         entries = [item for item in loaded if isinstance(item, dict)]
                 except Exception:
+                    valid_inbox = False
                     logger.warning("Failed reading inbox JSON: %s", inbox_path, exc_info=True)
 
             selected = [
@@ -2002,6 +2017,9 @@ def create_obs_tools(
                 if changed:
                     inbox_path.parent.mkdir(parents=True, exist_ok=True)
                     inbox_path.write_text(json.dumps(entries, ensure_ascii=True), encoding="utf-8")
+            if (own and mark_read and valid_inbox and all(item.get("read") is True for item in entries)
+                and hook_state is not None and hook_state.inbox_read_acknowledged is not None):
+                hook_state.inbox_read_acknowledged(team_name, agent)
 
         result = {
             "team_name": team_name,

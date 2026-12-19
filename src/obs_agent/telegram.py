@@ -525,6 +525,7 @@ class TelegramSessionState:
     agent_lineage: tuple[str, ...] | None = None
     pending_obs_bootstrap: str | None = None
     spark_night_pi: bool = False
+    idle_reset_pending: bool = False
     # Inbox wake queueing: when a message arrives while the agent is busy,
     # store the wake request so it fires when the turn completes.
     inbox_wake_pending: bool = False
@@ -2121,6 +2122,7 @@ class TelegramBot:
             effort_override=state.session_manager.effort_override,
             explicit_env_json=explicit_env_json,
             spark_night_pi=state.spark_night_pi,
+            idle_reset_pending=state.idle_reset_pending,
         )
 
     def _restore_state_from_store(self) -> None:
@@ -2154,6 +2156,7 @@ class TelegramBot:
             state.agent_lineage = entry.agent_lineage
             state.pending_obs_bootstrap = entry.pending_obs_bootstrap
             state.spark_night_pi = entry.spark_night_pi
+            state.idle_reset_pending = entry.idle_reset_pending
             # Restore model_override and user_hooks for non-Claude sessions
             if entry.model_override:
                 state.session_manager.model_override = entry.model_override
@@ -4009,7 +4012,11 @@ class TelegramBot:
 
     def _mark_restored_team_inboxes_read(self, inbox_keys: set[tuple[str, str]]) -> None:
         for team_name, agent_name in sorted(inbox_keys):
+            route = self._route_inbox_targets.get((team_name, agent_name))
+            state = self._get_state(route, create=False) if route is not None else None
             inbox_path = self._team_inbox_path(team_name, agent_name)
+            if state is not None and state.idle_reset_pending:
+                continue
             if not inbox_path.exists():
                 continue
             try:
@@ -4538,6 +4545,16 @@ class TelegramBot:
         hook_state.external_agent_router = _ExternalAgentRouterProxy(self)
         hook_state.inbox_content_gate = self._make_inbox_content_gate(route)
         hook_state.inbox_read_gate = self._make_inbox_read_gate(route)
+        def acknowledge_reset_inbox(team: str, agent: str) -> None:
+            if not state.idle_reset_pending or self._state_inbox_projection(state, allow_jsonl_lookup=False) != (team, agent):
+                return
+            state.idle_reset_pending = False
+            try:
+                self._persist_state_for_route(route)
+            except Exception:
+                state.idle_reset_pending = True
+                logger.warning("Could not persist reset inbox acknowledgment for route=%s", route)
+        hook_state.inbox_read_acknowledged = acknowledge_reset_inbox
         hook_state.stop_event_notifier = self._make_stop_event_notifier(route)
         hook_state.context_snapshot_provider = self._make_context_snapshot_provider(route)
         hook_state.team_status_provider = self._make_team_status_provider(route)
@@ -8383,6 +8400,180 @@ class TelegramBot:
                 return state
         return self._resolve_route_inbox_target(team_name=team_name, agent_name=agent_name)
 
+    async def _control_idle_reset(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Reset exactly one quiet, over-budget route without cancelling its task handles."""
+        from obs_agent.config import resolve_model_context
+        from obs_agent.context_jsonl import find_session_jsonl
+        from obs_agent.jsonl_replay import _default_replay_target, select_replay_entries
+
+        team, agent = str(args["team_name"]).strip(), str(args["agent_name"]).strip()
+        route = TelegramRoute(chat_id=args["chat_id"], thread_id=args["thread_id"])
+        state = self._control_agent_state(team, agent)
+        if state is None or state.route != route or self._state_inbox_projection(state, allow_jsonl_lookup=False) != (team, agent):
+            return {"ok": False, "error": "target identity and route do not match"}
+        lock = self._get_route_lock(route)
+        if lock.locked():
+            return {"ok": False, "error": "route is active or locked"}
+
+        def inspect() -> dict[str, Any]:
+            if self._control_agent_state(team, agent) is not state or self._state_inbox_projection(state, allow_jsonl_lookup=False) != (team, agent):
+                return {"ok": False, "error": "target binding changed"}
+            hook = state.hook_state
+            task = self._background_delivery_tasks.get(route)
+            if (state.busy or hook.execution_active or hook.schedule_run_active or state.inflight_user_text
+                or state.active_runner is not None or state.pending_messages or state.held_notices
+                or state.child_held_notices or state.inbox_wake_pending or hook.post_stop_messages
+                or not hook.message_queue.empty() or any(not t.done() for t in hook.background_tasks)
+                or self._pending_inbound_message_ids_by_route.get(route) or (task is not None and not task.done())
+                or route in self._pending_resume_entries or route in self._superseded_resume_entries
+                or route in self._route_limit_resume_at or route in self._route_limit_resume_inflight
+                or hook.stop_latched_at is not None or hook.stop_requested_at is not None
+                or hook.interrupt_flag or hook.interrupt_requested or hook.pause_queue_delivery
+                or not hook.status_queue.empty() or _cli_has_child_processes(state)):
+                return {"ok": False, "error": "route has active or queued work"}
+            active = self._active_fork_task_ids()
+            if any((r.parent_route == route or r.child_route == route) and self._is_fork_task_running(r, active_task_ids=active)
+                   for r in self._fork_tasks_by_id.values()):
+                return {"ok": False, "error": "route has an active task handle"}
+            owners = [r for r in self._fork_tasks_by_id.values() if r.child_route == route]
+            if len(owners) > 1:
+                return {"ok": False, "error": "route has ambiguous historical task ownership"}
+            if owners:
+                owner = owners[0]
+                key = self._team_worker_key(owner.team_name, owner.agent_name)
+                if key != (team, agent) or self._team_worker_records.get(key) != owner.task_id or owner.child_session_id != state.session_id:
+                    return {"ok": False, "error": "route task ownership cannot be proven"}
+            session = state.session_id
+            head = self._session_heads.get(session or "")
+            if not session or not head:
+                return {"ok": False, "error": "session or current head unavailable"}
+            if args.get("apply") and (session != args.get("expected_session") or head != args.get("expected_head")):
+                return {"ok": False, "error": "session or head changed since inspection"}
+            path = find_session_jsonl(session_id=session, cwd=self._config.vault_path)
+            try:
+                if path is None:
+                    raise ValueError("missing session")
+                before = path.stat()
+                entries = []
+                payloads = {}
+                with path.open("r", encoding="utf-8") as source:
+                    for raw in source:
+                        if not raw.strip():
+                            continue
+                        entry = json.loads(raw)
+                        if not isinstance(entry, dict):
+                            raise ValueError("invalid entry")
+                        uid = entry.get("uuid")
+                        if uid:
+                            signature = (entry.get("type"), entry.get("sessionId"), entry.get("isSidechain"), entry.get("message"))
+                            if uid in payloads and payloads[uid] != signature:
+                                return {"ok": False, "error": "ambiguous duplicate session row"}
+                            payloads[uid] = signature
+                        entries.append((entry, raw))
+                effective = {entry.get("uuid"): entry for entry, _ in entries if entry.get("uuid")}
+                if _default_replay_target(effective) != head:
+                    return {"ok": False, "error": "persisted head differs from resume target"}
+                selected = select_replay_entries(entries, target_uuid=head)
+                head_entry = effective[head]
+                if head_entry.get("type") != "assistant" or head_entry.get("sessionId") != session:
+                    raise ValueError("head is not a same-session assistant")
+                assistants = [entry for entry, _ in selected if entry.get("type") == "assistant"]
+                message = head_entry.get("message")
+                if not isinstance(message, dict) or not message.get("id") or not assistants or assistants[-1].get("message", {}).get("id") != message["id"]:
+                    raise ValueError("ambiguous latest message")
+                usage = message.get("usage")
+                if not isinstance(usage, dict):
+                    raise ValueError("missing latest usage")
+                fields = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+                values = [usage.get(k, 0) for k in fields]
+                if any(type(v) is not int or v < 0 for v in values) or not sum(values):
+                    raise ValueError("invalid latest usage")
+                for entry in assistants:
+                    other = entry.get("message", {})
+                    if other.get("id") != message["id"] or not isinstance(other.get("usage"), dict):
+                        continue
+                    observed = [other["usage"].get(k, 0) for k in fields]
+                    if any(type(v) is not int or v < 0 for v in observed) or (sum(observed) and observed != values):
+                        raise ValueError("conflicting latest usage")
+                used = sum(values)
+                after = path.stat()
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, UnicodeError, RecursionError):
+                return {"ok": False, "error": "current branch usage unavailable or ambiguous"}
+            if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+                return {"ok": False, "error": "session changed during inspection"}
+            revision = f"{after.st_dev:x}-{after.st_ino:x}-{after.st_size:x}-{after.st_mtime_ns:x}"
+            if args.get("apply") and revision != args.get("expected_revision"):
+                return {"ok": False, "error": "session changed since inspection"}
+            budget = resolve_model_context(state.session_manager.effective_model, default_context_tokens=self._config.context_window_estimate_tokens).context_tokens
+            result = {"ok": True, "session": session, "head": head, "revision": revision, "used_tokens": used, "budget_tokens": budget, "eligible": used >= budget}
+            if used < budget:
+                return {**result, "ok": False, "error": "session is below its configured budget"}
+            return result
+
+        async with lock:
+            result = inspect()
+            if not result.get("ok") or not args.get("apply"):
+                return result
+            await state.session_manager.disconnect()
+            if args.get("apply"):
+                result = inspect()
+                if not result.get("ok"):
+                    return result
+                self._r38_note_session(state)
+                store = self._r38_store()
+                mode = self._r38_mode(route)
+                if store.degraded:
+                    return {"ok": False, "error": "privacy state unavailable"}
+                if mode is not None:
+                    try:
+                        marks = json.loads(store.marks_path.read_text(encoding="utf-8"))
+                        route_mode = marks[store.route_key(route.chat_id, route.thread_id)]["mode"]
+                        session_mode = marks[store.session_key(state.session_id)]["mode"]
+                        if _r38.stricter(route_mode, mode) != route_mode or _r38.stricter(session_mode, mode) != session_mode:
+                            raise ValueError("privacy mark missing")
+                    except (OSError, ValueError, KeyError, TypeError):
+                        return {"ok": False, "error": "privacy state not durable"}
+                records = [r for r in self._fork_tasks_by_id.values() if r.child_route == route]
+                old_sessions = [(r, r.child_session_id) for r in records]
+                old_session = state.session_id
+                old_activity = state.session_manager.last_activity
+                old_idle_reset_pending = state.idle_reset_pending
+                state.session_manager.reset()
+                state.idle_reset_pending = True
+                try:
+                    with self._state_store.transaction():
+                        for record in records:
+                            record.child_session_id = ""
+                            self._persist_task_handle_record(record)
+                            key = self._team_worker_key(record.team_name, record.agent_name)
+                            if key is not None and self._team_worker_records.get(key) == record.task_id:
+                                self._persist_team_worker_record(record)
+                        self._state_store.delete_message_bindings_for_route(chat_id=route.chat_id, thread_id=route.thread_id)
+                        self._state_store.delete_system_messages_for_route(chat_id=route.chat_id, thread_id=route.thread_id)
+                        self._persist_state_for_route(route)
+                except Exception:
+                    state.session_manager.set_session_id(old_session)
+                    state.session_manager.last_activity = old_activity
+                    state.idle_reset_pending = old_idle_reset_pending
+                    for record, previous in old_sessions:
+                        record.child_session_id = previous
+                    return {"ok": False, "error": "reset persistence failed; session retained"}
+                self._unbind_route_sessions(route)
+                sdk_env = dict(state.hook_state.sdk_env_overrides)
+                state.hook_state.reset()
+                state.hook_state.sdk_env_overrides = sdk_env
+                state.warning_sent = False
+                for key, binding in list(self._message_map.items()):
+                    if binding.route == route:
+                        self._message_map.pop(key, None)
+                        self._system_message_ids.discard(key)
+                        self._system_message_routes.pop(key, None)
+                for key, mapped in list(self._system_message_routes.items()):
+                    if mapped == route:
+                        self._system_message_ids.discard(key)
+                        self._system_message_routes.pop(key, None)
+                return {**result, "reset": True}
+
     def _control_tools(self, *, hook_state: HookState, session_id: str | None) -> dict[str, Any]:
         """The agent tool handlers, so external actions take the exact agent code paths."""
         from obs_agent.tools import create_obs_tools
@@ -8422,6 +8613,8 @@ class TelegramBot:
                 "allow_cold_wake": bool(args.get("allow_cold_wake")),
             })
             return tool_result_to_control(result)
+        if op == "idle_reset":
+            return await self._control_idle_reset(args)
         if op == "stop":
             return await self._control_stop_child(args)
         if op == "launch":

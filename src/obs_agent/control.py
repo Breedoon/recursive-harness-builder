@@ -54,7 +54,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 MAX_REQUEST_BYTES = 1024 * 1024
-OPS = ("ping", "message", "launch", "stop", "new_tree", "agent_tools", "agent_tool")
+OPS = ("ping", "message", "launch", "stop", "new_tree", "agent_tools", "agent_tool", "idle_reset")
 _CALLER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
@@ -84,6 +84,13 @@ def _audit(entry: dict[str, Any]) -> None:
             fh.write(json.dumps({"ts": _now(), **entry}, ensure_ascii=True) + "\n")
     except OSError:
         pass
+
+
+def _audit_durable(entry: dict[str, Any]) -> None:
+    with audit_path().open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ts": _now(), **entry}, ensure_ascii=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def _peer_uid(writer: asyncio.StreamWriter) -> int | None:
@@ -118,6 +125,7 @@ def validate_request(request: Any) -> str | None:
         "new_tree": ("title",),
         "agent_tools": ("team_name", "agent_name", "agent_token"),
         "agent_tool": ("team_name", "agent_name", "agent_token", "tool"),
+        "idle_reset": ("team_name", "agent_name", "chat_id", "thread_id"),
     }.get(op, ())
     # A stop's generation may be null: a launch whose parent confirmation never
     # reached Telegram has no launch message id (obs-54). It must still be given.
@@ -129,6 +137,13 @@ def validate_request(request: Any) -> str | None:
     ]
     if missing:
         return f"{op} needs {', '.join(missing)}"
+    if op == "idle_reset":
+        if type(args.get("chat_id")) is not int or type(args.get("thread_id")) is not int:
+            return "idle_reset needs integer chat_id and thread_id"
+        if type(args.get("apply", False)) is not bool:
+            return "idle_reset apply must be a boolean"
+        if args.get("apply") and any(not args.get(k) for k in ("expected_session", "expected_head", "expected_revision")):
+            return "idle_reset apply needs expected_session, expected_head and expected_revision"
     if op in ("launch", "new_tree") and not (
         str(args.get("prompt") or "").strip() or str(args.get("prompt_file") or "").strip()
     ):
@@ -201,23 +216,45 @@ class ControlServer:
         caller = caller.strip().lower()
         args = dict(request.get("args") or {})
         key = str(request.get("idempotency_key") or "").strip()
-        # Stop receipts are live cleanup observations, not cached acknowledgements.
-        if key and op != "stop" and key in self._results:
+        # Reset checks are live observations, never a cached acknowledgement.
+        if key and op not in ("stop", "idle_reset") and key in self._results:
             _audit({"op": op, "caller": caller, "idempotency_key": key, "outcome": "replayed"})
             return {**self._results[key], "replayed": True}
+        if op == "idle_reset":
+            reset_request_id = secrets.token_hex(16)
+            intent = {"op": op, "caller": caller, "request_id": reset_request_id, "outcome": "intent",
+                      "target": {k: args.get(k) for k in ("team_name", "agent_name", "chat_id", "thread_id", "expected_session", "expected_head", "expected_revision", "apply")}}
+            try:
+                _audit_durable(intent)
+            except OSError:
+                return {"ok": False, "error": "reset refused: audit unavailable"}
         if op == "ping":
             result: dict[str, Any] = {"ok": True, "pong": True, "pid": os.getpid()}
         else:
             if key and op in ("launch", "new_tree"):
                 args["_idempotency_key"] = key  # vault-6dmhk.1: persisted with the launch attempt
-            result = await self._dispatch(op, caller, args)
-        if key and op != "stop":
+            if op == "idle_reset":
+                try:
+                    result = await self._dispatch(op, caller, args)
+                except Exception:
+                    result = {"ok": False, "error": "reset failed; inspect route before retrying", "state_unknown": True}
+            else:
+                result = await self._dispatch(op, caller, args)
+        if key and op not in ("stop", "idle_reset"):
             self._results[key] = result
+        if op == "idle_reset":
+            try:
+                _audit_durable({"op": op, "caller": caller, "request_id": reset_request_id,
+                                "outcome": _audit_outcome(result), "reset": bool(result.get("reset")),
+                                "reason": str(result.get("error") or "")[:300]})
+            except OSError:
+                return {"ok": False, "error": "reset outcome audit failed; inspect route before retrying", "state_unknown": True}
+            return result
         _audit({
             "op": op, "caller": caller, "idempotency_key": key or None,
             "outcome": _audit_outcome(result),
             "target": {k: args.get(k) for k in ("team_name", "recipient", "parent_team", "parent_agent", "title",
-                                                 "agent_name", "tool")
+                                                 "agent_name", "tool", "chat_id", "thread_id", "expected_session", "expected_head", "expected_revision", "apply")
                        if args.get(k)},
             "detail": str(result.get("error") or result.get("text") or "")[:300],
         })
@@ -331,6 +368,15 @@ def _parser() -> argparse.ArgumentParser:
     st.add_argument("--expected-task-id", required=True)
     st.add_argument("--expected-launch-parent-message-id", required=True, type=int)
     st.add_argument("--observe-only", action="store_true", help="observe this generation's runtime/owned-tool cleanup without requesting a stop")
+    reset = sub.add_parser("idle-reset", parents=[common], help="inspect or reset one over-budget idle route")
+    reset.add_argument("--team", dest="team_name", required=True)
+    reset.add_argument("--agent", dest="agent_name", required=True)
+    reset.add_argument("--chat-id", type=int, required=True)
+    reset.add_argument("--thread-id", type=int, required=True)
+    reset.add_argument("--apply", action="store_true", help="apply after supplying the observed session and head")
+    reset.add_argument("--expected-session")
+    reset.add_argument("--expected-head")
+    reset.add_argument("--expected-revision")
     nt = sub.add_parser(
         "new-tree", parents=[common],
         help="new root tree: a new topic in an EXISTING group chat whose first turn is PROMPT",
@@ -354,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
     ns = parser.parse_args(argv)
     if not ns.caller:
         parser.error("--as NAME is required (before or after the op)")
-    op = "new_tree" if ns.op == "new-tree" else ns.op
+    op = {"new-tree": "new_tree", "idle-reset": "idle_reset"}.get(ns.op, ns.op)
     skip = {"caller", "idempotency_key", "json", "op"}
     args = {k: v for k, v in vars(ns).items() if k not in skip and v not in (None, "")}
     code, response = send_request(op, ns.caller, args, idempotency_key=ns.idempotency_key)
