@@ -131,6 +131,15 @@ def _env_seconds(name: str, default: float) -> float:
 #   - gives up only after LOCAL_UPSTREAM_SILENCE_SECONDS without an upstream
 #     byte, and then reports a retryable overloaded_error instead of hanging.
 # Response bytes only: the request sent upstream is unchanged (cache-neutral).
+#
+# The GPT route (CLIProxyAPI, "cli-proxy") gets the same keepalives (bead
+# obs-135, 2026-12-20). A GPT request with a 2-5 MB context can take 6-10 min
+# before CLIProxyAPI sends its first byte (it only answers once the first
+# upstream chunk arrives). The CLI cut each stream at 300 s of silence, fell back
+# to a non-streaming call with a 300 s total timeout, and retried that up to ten
+# times while every upstream reply finished after the CLI had gone: turns stalled
+# for 15-55 min and every retry paid the prefill again. The Spark liveness
+# verdict, the overflow translation and the usage rewrite stay local-only.
 LOCAL_KEEPALIVE_SECONDS = _env_seconds("OBS_LOCAL_KEEPALIVE_SECONDS", 15.0)
 LOCAL_HEADER_WAIT_SECONDS = _env_seconds("OBS_LOCAL_HEADER_WAIT_SECONDS", 20.0)
 LOCAL_UPSTREAM_SILENCE_SECONDS = _env_seconds("OBS_LOCAL_UPSTREAM_SILENCE_SECONDS", 1800.0)
@@ -3085,8 +3094,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def _forward_messages_upstream(self, url, body, headers, is_streaming,
                                    norm_action, log_model, route_label):
         rl = getattr(self, "_rl", None) or {}
-        if route_label == "local":
-            self._forward_local(url, body, headers, is_streaming, norm_action, log_model)
+        if route_label in ("local", "cli-proxy"):
+            self._forward_local(url, body, headers, is_streaming, norm_action, log_model,
+                                route=route_label)
             return
         timeout = httpx.Timeout(connect=30, read=600, write=30, pool=30)
         try:
@@ -3130,8 +3140,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-    def _forward_local(self, url, body, headers, is_streaming, norm_action, log_model):
-        """Forward a local-route request, keeping the client connection alive.
+    def _forward_local(self, url, body, headers, is_streaming, norm_action, log_model,
+                       route="local"):
+        """Forward a local- or GPT-route request, keeping the client connection alive.
 
         See LOCAL_KEEPALIVE_SECONDS for why. The upstream exchange runs in a
         worker thread that feeds a queue; this thread writes to the client and
@@ -3145,9 +3156,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         committed = False      # we have sent response headers to the client
         at_boundary = True     # streaming output so far ends at an SSE event boundary
         chunks: list[bytes] = []
-        fixer = LocalUsageFixer() if is_streaming else None
+        local = route == "local"
+        fixer = LocalUsageFixer() if is_streaming and local else None
         status = None
-        spark = log_model.lower().startswith("local-sparks-")
+        spark = local and log_model.lower().startswith("local-sparks-")
         next_night_check = 0.0
 
         def cutover(*, starting=False):
@@ -3242,7 +3254,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         try:
             deadline = time.monotonic() + LOCAL_HEADER_WAIT_SECONDS
-            doc = _local_liveness()
+            doc = _local_liveness() if local else None
             if _local_upstream_bad(doc):
                 stats["local_recovery_holds"] += 1
                 log(f"LOCAL: upstream {doc.get('state')} ({str(doc.get('reason'))[:200]}); "
@@ -3285,7 +3297,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         return
                     if not committed and time.monotonic() < deadline:
                         continue  # policy poll, not the response header deadline
-                    doc = _local_liveness()
+                    doc = _local_liveness() if local else None
                     if _local_upstream_bad(doc):
                         stats["local_wedge_aborts"] += 1
                         msg = (f"local upstream {doc.get('state')}: {doc.get('reason')} "
@@ -3312,7 +3324,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         log(f"LOCAL: upstream error status={status} "
                             f"{error_body[:300].decode('utf-8', errors='replace')}")
                         if not committed:
-                            if self._send_translated_overflow(status, error_body):
+                            if local and self._send_translated_overflow(status, error_body):
                                 return
                             self.send_response(status)
                             for k, v in resp_headers.multi_items():
@@ -3348,7 +3360,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     exc = ev[1]
                     if isinstance(exc, httpx.ReadTimeout):
                         stats["local_upstream_silence"] += 1
-                        msg = (f"local upstream sent nothing for "
+                        msg = (f"{route} upstream sent nothing for "
                                f"{LOCAL_UPSTREAM_SILENCE_SECONDS:.0f}s")
                         log(f"LOCAL: {msg}")
                         fail(msg)
@@ -3357,17 +3369,18 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         fail(f"proxy upstream error: {exc}", error_type="api_error", code=502)
                     return
 
-            if fixer is not None:
-                tail = fixer.flush()
-                if tail:
-                    chunks.append(tail)
-                    write(tail)
-                if fixer.rewrites:
-                    stats["local_usage_rewrites"] += fixer.rewrites
+            if is_streaming:
+                if fixer is not None:
+                    tail = fixer.flush()
+                    if tail:
+                        chunks.append(tail)
+                        write(tail)
+                    if fixer.rewrites:
+                        stats["local_usage_rewrites"] += fixer.rewrites
                 usage = parse_sse_usage(chunks)
                 if usage:
                     rl["usage"] = usage
-                    log_usage_entry(norm_action, usage, model=log_model, route="local",
+                    log_usage_entry(norm_action, usage, model=log_model, route=route,
                                     req_id=rl.get("req_id", ""),
                                     session_id=rl.get("session_id", ""),
                                     http_status=status)
@@ -3385,7 +3398,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     usage = json.loads(content).get("usage", {})
                     if usage:
                         rl["usage"] = usage
-                        log_usage_entry(norm_action, usage, model=log_model, route="local",
+                        log_usage_entry(norm_action, usage, model=log_model, route=route,
                                         req_id=rl.get("req_id", ""),
                                         session_id=rl.get("session_id", ""),
                                         http_status=status)

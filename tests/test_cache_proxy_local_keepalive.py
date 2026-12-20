@@ -322,12 +322,65 @@ def test_late_nonstream_upstream_error_after_early_commit_drops_connection(proxy
     assert cache_proxy.stats["local_nonstream_aborts"] == 1
 
 
-def test_hosted_route_is_untouched(proxy, monkeypatch):
+def test_anthropic_route_is_untouched(proxy, monkeypatch):
     def behave(h, stub):
         _sse_headers(h)
         h.wfile.write(MESSAGE_START); h.wfile.flush()
         time.sleep(0.8)
         h.wfile.write(REST); h.wfile.flush()
+    stub = Stub(behave)
+    monkeypatch.setattr(cache_proxy, "ANTHROPIC_UPSTREAM", stub.url)
+    body = dict(_body(True), model="claude-sonnet-4-6")
+    try:
+        resp = httpx.post(f"{proxy}/v1/messages", json=body, timeout=10)
+    finally:
+        stub.stop()
+    assert resp.content == MESSAGE_START + REST
+    assert cache_proxy.stats["local_keepalives"] == 0
+
+
+# --- GPT route (CLIProxyAPI) gets the same keepalives (bead obs-135, 2026-12-20) ---
+
+def test_gpt_route_slow_first_byte_gets_early_200_and_pings(proxy, monkeypatch):
+    def behave(h, stub):
+        time.sleep(1.2)
+        _sse_headers(h)
+        h.wfile.write(MESSAGE_START + REST); h.wfile.flush()
+    stub = Stub(behave)
+    monkeypatch.setattr(cache_proxy, "CLI_PROXY_UPSTREAM", stub.url)
+    body = dict(_body(True), model="gpt-5.5")
+    first_byte = None
+    t0 = time.monotonic()
+    try:
+        with httpx.stream("POST", f"{proxy}/v1/messages", json=body, timeout=10) as resp:
+            data = b""
+            for chunk in resp.iter_raw():
+                if first_byte is None:
+                    first_byte = time.monotonic() - t0
+                data += chunk
+    finally:
+        stub.stop()
+    assert resp.status_code == 200
+    assert first_byte < 0.9
+    assert data.replace(cache_proxy.SSE_PING, b"") == MESSAGE_START + REST
+    assert cache_proxy.stats["local_early_commits"] == 1
+    assert cache_proxy.stats["local_keepalives"] >= 2
+    # GPT usage is logged under its own route and is not rewritten.
+    assert cache_proxy.stats["local_usage_rewrites"] == 0
+    rows = [json.loads(l) for l in open(cache_proxy.USAGE_LOG)]
+    assert rows and rows[-1]["route"] == "cli-proxy"
+
+
+def test_gpt_route_fast_error_keeps_its_status(proxy, monkeypatch):
+    def behave(h, stub):
+        payload = json.dumps({"type": "error", "error": {"type": "rate_limit_error",
+                                                         "message": "slow down"}}).encode()
+        h.send_response(429)
+        h.send_header("content-type", "application/json")
+        h.send_header("retry-after", "7")
+        h.send_header("Content-Length", str(len(payload)))
+        h.end_headers()
+        h.wfile.write(payload)
     stub = Stub(behave)
     monkeypatch.setattr(cache_proxy, "CLI_PROXY_UPSTREAM", stub.url)
     body = dict(_body(True), model="gpt-5.5")
@@ -335,8 +388,61 @@ def test_hosted_route_is_untouched(proxy, monkeypatch):
         resp = httpx.post(f"{proxy}/v1/messages", json=body, timeout=10)
     finally:
         stub.stop()
+    assert resp.status_code == 429
+    assert resp.headers["retry-after"] == "7"
+    assert resp.json()["error"]["type"] == "rate_limit_error"
+
+
+def test_gpt_route_ignores_the_spark_liveness_verdict(proxy, monkeypatch, tmp_path):
+    path = tmp_path / "liveness.json"
+    path.write_text(json.dumps({"state": "wedged", "reason": "test", "since": time.time(),
+                                "updated": time.time()}))
+    monkeypatch.setattr(cache_proxy, "LOCAL_LIVENESS_FILE", str(path))
+
+    def behave(h, stub):
+        _sse_headers(h)
+        h.wfile.write(MESSAGE_START + REST); h.wfile.flush()
+    stub = Stub(behave)
+    monkeypatch.setattr(cache_proxy, "CLI_PROXY_UPSTREAM", stub.url)
+    body = dict(_body(True), model="gpt-5.5")
+    try:
+        resp = httpx.post(f"{proxy}/v1/messages", json=body, timeout=10)
+    finally:
+        stub.stop()
+    assert resp.status_code == 200
     assert resp.content == MESSAGE_START + REST
-    assert cache_proxy.stats["local_keepalives"] == 0
+    assert cache_proxy.stats["local_recovery_holds"] == 0
+
+
+@pytest.mark.parametrize("before_headers", [True, False])
+def test_gpt_route_client_disconnect_closes_upstream(proxy, monkeypatch, before_headers):
+    opened = threading.Event()
+
+    def behave(h, stub):
+        opened.set()
+        if not before_headers:
+            _sse_headers(h)
+            h.wfile.write(MESSAGE_START); h.wfile.flush()
+        stub.wait_for_close(h, 10)
+    stub = Stub(behave)
+    monkeypatch.setattr(cache_proxy, "CLI_PROXY_UPSTREAM", stub.url)
+    host, port = proxy.removeprefix("http://").split(":")
+    payload = json.dumps(dict(_body(True), model="gpt-5.5")).encode()
+    client = socket.create_connection((host, int(port)))
+    client.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\ncontent-type: application/json\r\n"
+                   + f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
+    assert opened.wait(5)
+    client.recv(65536)
+    time.sleep(0.5)
+    client.close()
+    gone = time.monotonic()
+    deadline = gone + 5
+    while stub.closed_at is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    stub.stop()
+    assert stub.closed_at is not None, "upstream GPT request was left running"
+    assert stub.closed_at - gone < 2.0
+    assert cache_proxy.stats["local_client_gone"] == 1
 
 
 # --- Upstream liveness verdict from the Spark watchdog (bead obs-8, 2026-10-18) ---
