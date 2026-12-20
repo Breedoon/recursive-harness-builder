@@ -39,6 +39,12 @@ def prepare_parity():
     for path in files:
         path.write_text('fixture')
         os.utime(path, (1700000000, 1700000000))
+    for size in (99, 100, 101):
+        for i in range(size):
+            path = root / f'n{i:03}.case{size}'
+            path.touch()
+            stamp = 1700000000 - i
+            os.utime(path, (stamp, stamp))
     (root / 'nested' / 'only.needle').write_text('fixture')
     (root / 'filelink.txt').symlink_to(root / 'n000.txt')
     (root / 'dirlink').symlink_to(root / 'nested', target_is_directory=True)
@@ -78,8 +84,9 @@ def blocks(data):
     history = data['messages']
     body = json.dumps(history)
     last = json.dumps(history[-1]['content'])
-    parity = re.search(r'PARITY_(ties|missing|filelink|dirlink|nested|lowfd)', body)
-    patterns = {'ties': '*.txt', 'missing': '*.missing', 'filelink': 'filelink.txt',
+    parity = re.search(r'PARITY_(ties|missing|filelink|dirlink|nested|lowfd|case99|case100|case101)', body)
+    patterns = {'case99': '*.case99', 'case100': '*.case100', 'case101': '*.case101',
+                'ties': '*.txt', 'missing': '*.missing', 'filelink': 'filelink.txt',
                 'dirlink': 'dirlink/**/*.needle', 'nested': 'nested/**/*.needle', 'lowfd': '*.needle'}
     if parity and 'tool_result' in last:
         results = [b for b in history[-1]['content'] if b.get('type') == 'tool_result']

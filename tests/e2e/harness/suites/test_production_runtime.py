@@ -90,7 +90,8 @@ async def test_glob_exact_parity(lane):
     root = await lane.turn(await lane.new_topic('Glob parity owner'), 'Local fixture ready')
     team, parent = root.end['team'], root.end['agent_name']
     state = lane.lane_dir / 'state'
-    for tag in ('ties', 'missing', 'filelink', 'dirlink', 'nested', 'lowfd'):
+    tags = ('ties', 'missing', 'filelink', 'dirlink', 'nested', 'lowfd', 'case99', 'case100', 'case101')
+    for tag in tags:
         await _wait_reaped(lane)
         mark = lane.events.mark()
         launch = await lane.control('--json', '--as', 'e2e138', 'launch', '--parent-team', team, '--parent', parent,
@@ -103,7 +104,7 @@ async def test_glob_exact_parity(lane):
         turn = await lane.wait('turn_end', agent=child, after=mark, timeout=120)
         assert turn.get('cli_path') == p.canary and not turn['failed']
     records = [json.loads(x) for x in (state/'obs138-parity.jsonl').read_text().splitlines()]
-    assert [r['tag'] for r in records] == ['ties', 'missing', 'filelink', 'dirlink', 'nested', 'lowfd']
+    assert tuple(r['tag'] for r in records) == tags
     assert all(not r['rg'] for r in records)
     def text(content):
         if isinstance(content, str):
@@ -117,9 +118,58 @@ async def test_glob_exact_parity(lane):
     assert lowfd['soft'] == lowfd['max_fd_before'] + 9 and lowfd['depth'] == 40
     deep = '/tmp/obs137/lowfd'
     expected_deep = sorted(deep + '/d'*i + '/value.needle' for i in range(41))
+    for size in (99, 100, 101):
+        expected = [base+f'n{i:03}.case{size}' for i in reversed(range(size))][:100]
+        if size > 100:
+            expected.append(expected_ties[-1])
+        assert result.pop(f'case{size}').splitlines() == expected
     assert result == {'ties': '\n'.join(expected_ties), 'missing': 'No files found',
                       'filelink': base+'filelink.txt', 'dirlink': 'No files found',
                       'nested': base+'nested/only.needle', 'lowfd': '\n'.join(expected_deep)}, result
+
+
+async def test_glob_live(lane):
+    from .test_child_routes import _worker_rows
+
+    assert lane.profile.name == 'production-terra'
+    p = _Probe(lane)
+    assert p.canary and not p.file.exists()
+    model = await lane.exec('/workspace/obs/.venv/bin/python', '-c',
+                            'from obs_agent.config import resolve_model; print(resolve_model("terra"))',
+                            env={'PYTHONPATH': lane.info['code_dir']+'/src'})
+    assert model['rc'] == 0 and model['stdout'].strip().startswith('gpt-')
+    p.write(percentage=100, models=[model['stdout'].strip()], routes=['gpt'])
+    expected = uuid.uuid4().hex + '.needle'
+    setup = await lane.exec('/usr/bin/python3', '-c',
+                            'from pathlib import Path; import sys,shutil; assert not shutil.which("rg"); '
+                            'p=Path("/tmp/obs138-live/sub"); p.mkdir(parents=True); '
+                            '(p/sys.argv[1]).touch(); (p/"decoy.txt").touch()', expected)
+    assert setup['rc'] == 0, setup
+    root = await lane.turn(await lane.new_topic('Live search owner'), 'Reply READY only, no tools.')
+    team, parent = root.end['team'], root.end['agent_name']
+    mark = lane.events.mark()
+    launch = await lane.control('--json', '--as', 'e2e138', 'launch', '--parent-team', team, '--parent', parent,
+                                '--name', 'Live search', '--fresh', '--model', 'terra', '--no-notify-parent',
+                                '--prompt', 'Isolated release test. Call only Glob, exactly once, with path '
+                                '/tmp/obs138-live and pattern **/*.needle. Return just the matching basename, '
+                                'including its extension. Do not register, use other tools or delegate.')
+    assert launch['rc'] == 0
+    response = json.loads(launch['stdout'])
+    assert response['ok']
+    child = next(s.split(':', 1)[1].strip() for s in response['text'].splitlines() if s.startswith('agent_name:'))
+    turn = await lane.wait('turn_end', agent=child, after=mark, timeout=180)
+    assert turn.get('cli_path') == p.canary and not turn['failed']
+    topic = int(_worker_rows(lane, team)[child][1])
+    replies = await lane.telegram.messages(topic, from_bot=True)
+    assert any(expected in (m.get('text') or '') for m in replies)
+    directory = lane.lane_dir / 'home/.claude/projects/-workspace-runtime-git-obs-vault-active'
+    events = [json.loads(row) for row in (directory / (turn['session_id']+'.jsonl')).read_text().splitlines()]
+    tools = [b for e in events for b in e.get('message', {}).get('content', [])
+             if isinstance(b, dict) and b.get('type') == 'tool_use']
+    assert [b['name'] for b in tools] == ['Glob']
+    assert tools[0]['input'] == {'path': '/tmp/obs138-live', 'pattern': '**/*.needle'}
+    (lane.lane_dir / 'state/obs138-live.json').write_text(json.dumps({
+        'path': p.canary, 'invoked': 'Glob', 'matched_unseen_filename_in_telegram': True}))
 
 
 async def test_production_resume(lane):
