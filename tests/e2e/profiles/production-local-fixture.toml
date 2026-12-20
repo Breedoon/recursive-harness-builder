@@ -1,0 +1,18 @@
+# The Spark route terminates on loopback inside the disposable lane, never on a GPU.
+name = "production-local-fixture"
+credential_class = "dev"
+route = "local"
+model = "glm"
+claude_credentials = "shared-lane-copy"
+bot_pool = "env:OBS_TEST_TELEGRAM_BOT_TOKENS"
+bot_pool_exclude = ["env:OBS_TEST_TELEGRAM_BOT_TOKEN"]
+userbot_id_ref = "env:OBS_TEST_TELEGRAM_ALLOWED_USERS#0"
+needs_cliproxy = false
+spend_cap_usd = 0.0
+
+[lane_env]
+OBS_AGENT_MODEL = "glm"
+OBS_DEFAULT_MODEL = "glm"
+OBS_CLAUDE_KILL_ON_IDLE = "1"
+OBS_SPARK_LLM_BASE_URL = "http://127.0.0.1:28931"
+OBS_SPARK_LLM_KEY_FILE = "/workspace/runtime/state/obs137-synthetic"

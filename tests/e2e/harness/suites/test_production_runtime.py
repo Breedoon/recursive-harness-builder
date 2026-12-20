@@ -10,7 +10,67 @@ from .test_cold_switch import _Probe, _wait_reaped
 pytestmark = [pytest.mark.suite("production-runtime"), pytest.mark.needs(all_lanes=True, credential=("dev", "sub"))]
 
 
+async def loopback(lane, mode):
+    import asyncio
+    from pathlib import Path
+    from ..inotify import Inotify
+
+    assert lane.profile.name == 'production-local-fixture'
+    state = lane.lane_dir / 'state'
+    (state / 'obs137-synthetic').write_text('isolated-test-only')
+    python = '/workspace/obs/.venv/bin/python'
+    resolved = await lane.exec(python, '-c', 'from obs_agent.config import resolve_model_context; print(resolve_model_context("glm").model)',
+                               env={'PYTHONPATH': lane.info['code_dir']+'/src'})
+    assert resolved['rc'] == 0
+    model = resolved['stdout'].strip()
+    assert model.startswith('local-sparks-glm-')
+    fixture = str(Path(lane.manifest['harness_root'])/'tests/e2e/harness/obs137_loopback.py')
+    watch = Inotify()
+    loop = asyncio.get_running_loop()
+    changed = asyncio.Event()
+    try:
+        watch.add_watch(str(state))
+        def ready():
+            watch.read()
+            changed.set()
+        loop.add_reader(watch.fileno(), ready)
+        await lane._ctl.call('POST','/exec',{'argv':['/usr/bin/env','-i','PATH=/usr/bin:/bin',python,fixture,model,mode],
+                                             'background':True},timeout=15)
+        async with asyncio.timeout(30):
+            while not (state/'obs137-ready').exists():
+                changed.clear()
+                await changed.wait()
+    finally:
+        loop.remove_reader(watch.fileno())
+        watch.close()
+    return model
+
+
+async def test_memory_workloads(lane):
+    model = await loopback(lane, 'measure')
+    p = _Probe(lane)
+    assert p.canary
+    p.write(percentage=100, models=[model], routes=['local'], new_sessions_only=False)
+    for tag in ('small', 'medium', 'large', 'pair', 'history'):
+        await _wait_reaped(lane)
+        topic = await lane.new_topic('Synthetic '+tag)
+        turn = await lane.turn(topic, 'SYNTH_'+tag)
+        assert turn.end.get('cli_path') == p.canary and not turn.end['failed']
+        assert 'PROBE_OK' in turn.text, (tag,turn.text[:120])
+    await _wait_reaped(lane)
+    replay = await lane.turn(topic,'SYNTH_replay')
+    assert replay.end['session_id'] == turn.end['session_id'] and replay.end.get('cli_path') == p.canary
+    assert not replay.end['failed'] and 'HISTORY_OK' in replay.text
+    state = lane.lane_dir / 'state'
+    samples = [json.loads(x) for x in (state/'obs137-memory.jsonl').read_text().splitlines()]
+    assert [s['label'] for s in samples] == ['small','medium','large','pair','history']
+    assert all(s['success'] and s['samples'] >= 2 for s in samples)
+    assert json.loads((state/'obs137-replay.json').read_text())['ok']
+
+
 async def test_production_resume(lane):
+    if lane.profile.name == 'production-local-fixture':
+        await loopback(lane, 'resume')
     p = _Probe(lane)
     assert p.canary and not p.file.exists()
     target = lane.run_dir / "tests" / lane.name / "production-resume.json"
