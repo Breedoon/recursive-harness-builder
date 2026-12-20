@@ -471,7 +471,79 @@ def _run_once(args) -> int:
     return result
 
 
+def _dispatch_offline(args) -> int:
+    """Run the standalone binary's external smoke, not an SDK or provider identity test."""
+    from . import docker
+
+    if (args.profile != "dispatch-offline" or args.lanes != 1 or args.repeat != 1 or args.keyword
+            or args.prod_send or args.keep_lanes or args.canary_cli or not args.cli_path
+            or not RUN_ID.fullmatch(args.run_id or "")):
+        raise HarnessError("One isolated dispatch lane and an explicit run id are required")
+    program = args.cli_path.resolve(strict=True)
+    tests = args.tests.resolve(strict=True)
+    if (not program.is_file() or not os.access(program, os.X_OK) or not tests.is_file()
+            or tests.name != "smoke.py" or tests.parent != program.parent
+            or not program.is_relative_to(E2E_ROOT / "obs-140")):
+        raise HarnessError("Stage only the matching executable and probe under e2e/obs-140")
+    run = E2E_ROOT / "runs" / args.run_id
+    run.mkdir(mode=0o700)
+    (run / "isolation").mkdir()
+    results = run / "evidence"
+    results.mkdir()
+    _, code = code_identity(args.code, run)
+    if code["dirty"] or docker.ps(args.run_id):
+        raise HarnessError("A clean harness commit and unused run id are required")
+    image = docker._run(["image", "inspect", "--format", "{{.Id}}", "obs-e2e:f7a2726b7f8c"]).stdout.strip()
+    manifest = {"run_id": args.run_id, "suite": args.suite, "code": code, "started_at": _now(),
+                "prod_send": False, "network": "none", "provider": "scripted", "image": image,
+                "cli": {"path": str(program), "sha256": _sha_file(program)}, "probe_sha256": _sha_file(tests)}
+    _atomic_json(run / "manifest.json", manifest)
+    env = run / "offline.env"
+    env.write_text("PATH=/usr/bin:/bin\nLANG=C.UTF-8\n", encoding="ascii")
+    name = f"obs-e2e-{args.run_id}-dispatch"
+    # INVARIANT(side-effects): neither a service home nor the run root is mounted here.
+    # Doc: vault:Projects/Personal Projects/OBS Platform/E2E Harness/Components/Container and Isolation
+    mounts = [docker.Mount(program, "/dispatch-slice", ro=True), docker.Mount(tests, "/smoke.py", ro=True),
+              docker.Mount(results, "/evidence")]
+    result = 2
+    try:
+        _start_container(docker, run, name, image, role="dispatch", run_id=args.run_id, env_file=env,
+                         mounts=mounts, network="none", add_host_gateway=False, workdir="/evidence",
+                         command=["/usr/bin/timeout", "--kill-after=5", "420", "/usr/bin/python3", "-I", "-B",
+                                  "/smoke.py", "--cli-path", "/dispatch-slice", "--sha256", manifest["cli"]["sha256"],
+                                  "--out", "/evidence"])
+        status = int(docker._run(["wait", name], timeout=450).stdout.strip())
+        (run / "offline.log").write_text(docker.logs(name), encoding="utf-8")
+        reports = list(results.glob("*/outcomes.jsonl"))
+        if len(reports) != 1:
+            raise HarnessError("Missing or ambiguous dispatch evidence")
+        rows = [json.loads(line) for line in reports[0].read_text().splitlines()]
+        expected = [(s, k) for s in (17, 29, 41) for k in (
+            "pure", "extract", "lineage", "enrollment", "catalogue", "wave", "failures", "crash", "cancel", "controls", "burst")]
+        passed = [(r["seed"], r["case"]) for r in rows if r["event"] == "case" and r["verdict"] == "pass"]
+        overlap = [(r["seed"], r["round"], r["active"]) for r in rows if r["event"] == "overlap"]
+        processes = [r for r in rows if r["event"] == "process"]
+        ok = (status == 0 and passed == expected and rows[-1].get("event") == "summary"
+              and rows[-1].get("verdict") == "pass" and rows[-1].get("burst_effects") == 450
+              and rows[0].get("harness") == manifest["probe_sha256"] and rows[0].get("sha256") == manifest["cli"]["sha256"]
+              and all(r["run_id"] == reports[0].parent.name and r["event"] != "failure" for r in rows)
+              and overlap == [(s, n, 50) for s in (17, 29, 41) for n in range(3)]
+              and len(processes) >= 900 and all(r["sha256"] == manifest["cli"]["sha256"] and r["ticks"] > 0 for r in processes))
+        result = 0 if ok else 1
+        _atomic_json(run / "summary.json", {"exit_code": result, "container_exit": status, "passed": len(passed),
+                                             "expected": len(expected), "processes": len(processes), "overlaps": overlap,
+                                             "probe": reports[0].parent.name, "provider": "scripted", "live": "unproved"})
+    finally:
+        docker.rm_run(args.run_id)
+        manifest.update(finished_at=_now(), launcher_exit_code=result)
+        _atomic_json(run / "manifest.json", manifest)
+        print(f"obs-e2e offline dispatch: {run}, exit {result}", flush=True)
+    return result
+
+
 def run(args) -> int:
+    if args.suite == "dispatch-offline":
+        return _dispatch_offline(args)
     if {"isolation", "all"}.intersection(part.strip() for part in args.suite.split(",")):
         from . import isolation
         isolation.install_write_audit()  # probe (vii)(d): every write this launcher makes, from now on

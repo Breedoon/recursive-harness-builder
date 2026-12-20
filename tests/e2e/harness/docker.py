@@ -216,6 +216,12 @@ def run_container(
         # The SSH base image has /entrypoint.sh; the harness starts only its command.
         "--entrypoint", "",
     ]
+    if role == "dispatch":
+        if network != "none" or add_host_gateway:
+            raise ValueError("The offline dispatch probe must have no network")
+        for flag, limit in (("--memory", "2g"), ("--memory-swap", "2g"), ("--cpus", "2"), ("--pids-limit", "768")):
+            args[args.index(flag) + 1] = limit
+        args.extend(["--read-only", "--cap-drop=ALL", "--pull=never"])
     if lane is not None:
         args.extend(["--label", f"obs-e2e.lane={lane}"])
     if add_host_gateway and not network.startswith("container:"):
