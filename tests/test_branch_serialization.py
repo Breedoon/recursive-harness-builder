@@ -679,6 +679,7 @@ class TestBackgroundDeliveryIsolation:
                 target.hook_state.pause_queue_delivery = True
             elif block == "transport":
                 bot._chat_pending_ops[target.route.chat_id] = 1
+                bot._route_pending_ops[target.route] = 1
             elif block == "lock":
                 await lock.acquire()
             await _drain_detached(bot)

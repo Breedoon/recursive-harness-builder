@@ -1625,6 +1625,7 @@ class TestBackgroundPoller:
         state.last_bot = fake_ptb_bot
         state.hook_state.message_queue.put_nowait("queued while chat still draining")
         bot._chat_pending_ops[state.route.chat_id] = 1
+        bot._route_pending_ops[state.route] = 1
         delivered = []
 
         async def consume_pending(**kwargs):
@@ -1637,6 +1638,7 @@ class TestBackgroundPoller:
             assert mock_run.await_count == 0
 
             bot._chat_pending_ops.pop(state.route.chat_id, None)
+            bot._route_pending_ops.pop(state.route, None)
             await asyncio.sleep(0.06)
             await bot.shutdown()
 
@@ -1665,12 +1667,14 @@ class TestBackgroundPoller:
             for attempt in range(8):
                 state.hook_state.message_queue.put_nowait(f"stress-queued-{attempt}")
                 bot._chat_pending_ops[chat_id] = 1
+                bot._route_pending_ops[state.route] = 1
 
                 blocked_count = mock_run.await_count
                 await asyncio.sleep(0.01 + (attempt % 3) * 0.005)
                 assert mock_run.await_count == blocked_count
 
                 bot._chat_pending_ops.pop(chat_id, None)
+                bot._route_pending_ops.pop(state.route, None)
                 deadline = asyncio.get_running_loop().time() + 0.25
                 while mock_run.await_count == blocked_count and asyncio.get_running_loop().time() < deadline:
                     await asyncio.sleep(0.005)

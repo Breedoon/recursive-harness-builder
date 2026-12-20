@@ -78,9 +78,22 @@ class TestParentRecheckWhileChatBusy:
         assert wake.call_args.kwargs["reply_route"] == parent_state.route
         await bot.shutdown()
 
+    async def test_other_topic_send_in_flight_does_not_hold_idle_wake(self, config):
+        """2026-12-20: a send pending on another topic of the shared chat must not hold the wake."""
+        bot, parent_state, child_state, record = _setup(config, base_thread=105)
+        other = TelegramRoute(chat_id=_CHAT_ID, thread_id=999)
+        bot._chat_pending_ops[_CHAT_ID] = 300
+        bot._route_pending_ops[other] = 300
+        with patch.object(bot, "_start_idle_team_worker_wake", new_callable=AsyncMock) as wake:
+            assert await _send(bot, sender="parent", sender_route=parent_state.route) == {"delivered": True}
+        wake.assert_awaited_once()
+        assert child_state.hook_state.message_queue.qsize() == 0
+        await bot.shutdown()
+
     async def test_busy_chat_queues_as_before_and_owes_the_parent(self, config):
         bot, parent_state, child_state, record = _setup(config, base_thread=110)
-        bot._chat_pending_ops[_CHAT_ID] = 1  # another topic's Telegram send is in flight
+        bot._chat_pending_ops[_CHAT_ID] = 1
+        bot._route_pending_ops[child_state.route] = 1  # the child's own Telegram send is in flight
         with patch.object(bot, "_start_idle_team_worker_wake", new_callable=AsyncMock) as wake:
             assert await _send(bot, sender="parent", sender_route=parent_state.route) == {"delivered": True}
         wake.assert_not_awaited()
@@ -177,6 +190,7 @@ class TestParentRecheckWhileChatBusy:
         bot, parent_state, child_state, record = _setup(config, base_thread=130)
         bot._route_inbox_targets[("t", "peer")] = TelegramRoute(chat_id=_CHAT_ID, thread_id=139)
         bot._chat_pending_ops[_CHAT_ID] = 1
+        bot._route_pending_ops[child_state.route] = 1
         await _send(bot, sender="peer", sender_route=TelegramRoute(chat_id=_CHAT_ID, thread_id=139))
         assert child_state.hook_state.message_queue.qsize() == 1
         assert not record.wake_requested

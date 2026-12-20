@@ -1220,6 +1220,10 @@ class TelegramBot:
         self._chat_next_send_at: dict[int, float] = {}
         self._chat_send_interval: dict[int, float] = {}
         self._chat_pending_ops: dict[int, int] = {}
+        # Per-topic count of the same ops. Wake/queue gates use this, not the
+        # chat-wide count: one busy topic must not hold every idle agent in a
+        # shared chat (2026-12-20 wake breakage, vault-2069.25.3).
+        self._route_pending_ops: dict[TelegramRoute, int] = {}
         self._typing_tasks: dict[int, asyncio.Task] = {}
         self._sender_bots: list[Bot] = []
         self._sender_rr_by_chat: dict[int, int] = {}
@@ -1314,7 +1318,12 @@ class TelegramBot:
             pass
         self._transport_worker_task = None
 
-    def _increment_pending_chat_ops(self, chat_id: int) -> None:
+    def _route_has_pending_ops(self, route: TelegramRoute) -> bool:
+        return self._route_pending_ops.get(route, 0) > 0
+
+    def _increment_pending_chat_ops(self, chat_id: int, route: TelegramRoute | None = None) -> None:
+        if route is not None:
+            self._route_pending_ops[route] = self._route_pending_ops.get(route, 0) + 1
         self._chat_pending_ops[chat_id] = self._chat_pending_ops.get(chat_id, 0) + 1
         if not self._typing_actions_enabled:
             return
@@ -1322,7 +1331,13 @@ class TelegramBot:
         if task is None or task.done():
             self._typing_tasks[chat_id] = asyncio.create_task(self._typing_loop(chat_id))
 
-    def _decrement_pending_chat_ops(self, chat_id: int) -> None:
+    def _decrement_pending_chat_ops(self, chat_id: int, route: TelegramRoute | None = None) -> None:
+        if route is not None:
+            left = self._route_pending_ops.get(route, 0) - 1
+            if left <= 0:
+                self._route_pending_ops.pop(route, None)
+            else:
+                self._route_pending_ops[route] = left
         remaining = self._chat_pending_ops.get(chat_id, 0) - 1
         if remaining <= 0:
             self._chat_pending_ops.pop(chat_id, None)
@@ -1623,7 +1638,7 @@ class TelegramBot:
         while True:
             await self._ensure_transport_worker()
             future = asyncio.get_running_loop().create_future()
-            self._increment_pending_chat_ops(route.chat_id)
+            self._increment_pending_chat_ops(route.chat_id, route)
             await self._transport_queue.put(
                 _TransportEnvelope(
                     priority=priority,
@@ -1673,7 +1688,7 @@ class TelegramBot:
     ) -> None:
         await self._ensure_transport_worker()
         future = asyncio.get_running_loop().create_future()
-        self._increment_pending_chat_ops(route.chat_id)
+        self._increment_pending_chat_ops(route.chat_id, route)
         await self._transport_queue.put(
             _TransportEnvelope(
                 priority=priority,
@@ -1701,7 +1716,7 @@ class TelegramBot:
     ):
         await self._ensure_transport_worker()
         future = asyncio.get_running_loop().create_future()
-        self._increment_pending_chat_ops(route.chat_id)
+        self._increment_pending_chat_ops(route.chat_id, route)
         await self._transport_queue.put(
             _TransportEnvelope(
                 priority=priority,
@@ -1771,7 +1786,7 @@ class TelegramBot:
                         op.future.set_exception(exc)
                 finally:
                     chat_id = op.route.chat_id
-                    self._decrement_pending_chat_ops(chat_id)
+                    self._decrement_pending_chat_ops(chat_id, op.route)
                     self._transport_queue.task_done()
             except asyncio.CancelledError:
                 break
@@ -14150,7 +14165,7 @@ class TelegramBot:
                 child_state.busy
                 or child_state.hook_state.pause_queue_delivery
                 or self._get_route_lock(child_state.route).locked()
-                or self._chat_pending_ops.get(child_state.route.chat_id, 0) > 0
+                or self._route_has_pending_ops(child_state.route)
             ):
                 continue
             pending = self._parent_owed_wake_tasks
@@ -14204,7 +14219,7 @@ class TelegramBot:
             if state.hook_state.stop_latched_at is not None:
                 # A stopped task's queue waits for explicit new input (obs-2).
                 continue
-            if self._chat_pending_ops.get(state.route.chat_id, 0) > 0:
+            if self._route_has_pending_ops(state.route):
                 # Keep model-visible queue delivery behind Telegram transport drain.
                 # Otherwise the model can process queued updates before users have
                 # seen prior assistant messages still pending delivery.
@@ -14276,7 +14291,7 @@ class TelegramBot:
                 or state.busy
                 or state.hook_state.pause_queue_delivery
                 or state.hook_state.stop_latched_at is not None
-                or self._chat_pending_ops.get(state.route.chat_id, 0) > 0
+                or self._route_has_pending_ops(state.route)
             ):
                 return
             queued = _drain_queue(state.hook_state.message_queue)
@@ -15929,7 +15944,7 @@ class TelegramBot:
                 if (
                     state.busy
                     or state.hook_state.pause_queue_delivery
-                    or self._chat_pending_ops.get(state.route.chat_id, 0) > 0
+                    or self._route_has_pending_ops(state.route)
                 ):
                     self._queue_running_team_worker_notice(
                         state=state,
@@ -15972,7 +15987,7 @@ class TelegramBot:
     ) -> bool:
         if state.busy or state.hook_state.pause_queue_delivery:
             return False
-        if self._chat_pending_ops.get(state.route.chat_id, 0) > 0:
+        if self._route_has_pending_ops(state.route):
             return False
         lock = self._get_route_lock(state.route)
         if lock.locked():
@@ -16385,7 +16400,7 @@ class TelegramBot:
             child_state.busy
             or child_state.hook_state.pause_queue_delivery
             or self._get_route_lock(child_state.route).locked()
-            or self._chat_pending_ops.get(child_state.route.chat_id, 0) > 0
+            or self._route_has_pending_ops(child_state.route)
         ):
             notice = self._queue_running_team_worker_notice(
                 state=child_state,
@@ -17415,7 +17430,7 @@ class TelegramBot:
             child_state.busy
             or child_state.hook_state.pause_queue_delivery
             or self._get_route_lock(child_state.route).locked()
-            or self._chat_pending_ops.get(child_state.route.chat_id, 0) > 0
+            or self._route_has_pending_ops(child_state.route)
         ):
             if record.wake_source_route is not None and not (
                 child_state.busy and child_state.hook_state.stop_requested_at is not None
