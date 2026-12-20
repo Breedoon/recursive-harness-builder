@@ -8419,7 +8419,8 @@ class TelegramBot:
         """Reset exactly one quiet, over-budget route without cancelling its task handles."""
         from obs_agent.config import resolve_model_context
         from obs_agent.context_jsonl import find_session_jsonl
-        from obs_agent.jsonl_replay import _default_replay_target, select_replay_entries
+        from obs_agent.jsonl_health import _is_real_assistant, _parse_entry
+        from obs_agent.jsonl_replay import _default_replay_target, has_terminal_completion, select_replay_entries
 
         team, agent = str(args["team_name"]).strip(), str(args["agent_name"]).strip()
         route = TelegramRoute(chat_id=args["chat_id"], thread_id=args["thread_id"])
@@ -8488,14 +8489,50 @@ class TelegramBot:
                 effective = {entry.get("uuid"): entry for entry, _ in entries if entry.get("uuid")}
                 if _default_replay_target(effective) != head:
                     return {"ok": False, "error": "persisted head differs from resume target"}
-                selected = select_replay_entries(entries, target_uuid=head)
+                recovered_error = False
+                try:
+                    selected = select_replay_entries(entries, target_uuid=head)
+                except ValueError as exc:
+                    if str(exc) != "Selected replay contains a synthetic API-error row":
+                        raise
+                    # The strict selector has already checked ancestry, branch ambiguity,
+                    # and tool-round completeness before reporting synthetic rows.
+                    selected = select_replay_entries(entries, target_uuid=head, require_complete=False)
+                    recovered_error = True
                 head_entry = effective[head]
-                if head_entry.get("type") != "assistant" or head_entry.get("sessionId") != session:
-                    raise ValueError("head is not a same-session assistant")
+                parsed_head = _parse_entry(0, json.dumps(head_entry))
+                if (head_entry.get("sessionId") != session or parsed_head is None
+                    or not _is_real_assistant(parsed_head)):
+                    raise ValueError("head is not a same-session real assistant")
                 assistants = [entry for entry, _ in selected if entry.get("type") == "assistant"]
                 message = head_entry.get("message")
                 if not isinstance(message, dict) or not message.get("id") or not assistants or assistants[-1].get("message", {}).get("id") != message["id"]:
                     raise ValueError("ambiguous latest message")
+                if message.get("error") or message.get("stop_reason") == "refusal":
+                    raise ValueError("latest answer is an error or refusal")
+                if recovered_error:
+                    ancestry = set()
+                    cursor = head
+                    while cursor:
+                        if cursor in ancestry or cursor not in effective:
+                            raise ValueError("invalid head ancestry")
+                        ancestry.add(cursor)
+                        cursor = effective[cursor].get("parentUuid")
+                    for entry, _ in selected:
+                        msg = entry.get("message", {})
+                        if entry.get("isApiErrorMessage") or msg.get("model") == "<synthetic>":
+                            if (entry.get("uuid") == head or entry.get("uuid") not in ancestry
+                                or entry.get("type") != "assistant" or msg.get("role") != "assistant"
+                                or any(isinstance(block, dict) and block.get("type") == "tool_use"
+                                       for block in msg.get("content", []) or [])):
+                                raise ValueError("synthetic row is not a recovered ancestor")
+                    group = [entry for entry in assistants if entry.get("message", {}).get("id") == message["id"]]
+                    if any(entry.get("isApiErrorMessage") or entry.get("message", {}).get("model") == "<synthetic>"
+                           for entry in group):
+                        raise ValueError("synthetic latest message group")
+                    if (message.get("stop_reason") not in ("end_turn", "stop_sequence", "max_tokens")
+                        and not has_terminal_completion(group)):
+                        raise ValueError("latest real answer is not confirmed complete")
                 usage = message.get("usage")
                 if not isinstance(usage, dict):
                     raise ValueError("missing latest usage")
