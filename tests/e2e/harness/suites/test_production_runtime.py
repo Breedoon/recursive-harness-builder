@@ -51,17 +51,31 @@ async def test_memory_workloads(lane):
     p = _Probe(lane)
     assert p.canary
     p.write(percentage=100, models=[model], routes=['local'], new_sessions_only=False)
+    # The root is reasoning-only. Launch actual workers for the file tools.
+    root = await lane.turn(await lane.new_topic('Probe owner'), 'Local fixture ready')
+    team, parent = root.end['team'], root.end['agent_name']
+    state = lane.lane_dir / 'state'
     for tag in ('small', 'medium', 'large', 'pair', 'history'):
         await _wait_reaped(lane)
-        topic = await lane.new_topic('Synthetic '+tag)
-        turn = await lane.turn(topic, 'SYNTH_'+tag)
-        assert turn.end.get('cli_path') == p.canary and not turn.end['failed']
-        assert 'PROBE_OK' in turn.text, (tag,turn.text[:120])
+        mark = lane.events.mark()
+        launch = await lane.control('--json', '--as', 'e2e137', 'launch', '--parent-team', team, '--parent', parent,
+                                    '--name', 'Fixture '+tag, '--fresh', '--model', 'glm', '--no-notify-parent',
+                                    '--prompt', 'SYNTH_'+tag)
+        assert launch['rc'] == 0, launch
+        response = json.loads(launch['stdout'])
+        assert response['ok'], response
+        child = next(s.split(':',1)[1].strip() for s in response['text'].splitlines() if s.startswith('agent_name:'))
+        turn = await lane.wait('turn_end',agent=child,after=mark,timeout=120)
+        assert turn.get('cli_path') == p.canary and not turn['failed']
+        result = json.loads((state/'obs137-memory.jsonl').read_text().splitlines()[-1])
+        assert result['label'] == tag and result['success'], result
     await _wait_reaped(lane)
-    replay = await lane.turn(topic,'SYNTH_replay')
-    assert replay.end['session_id'] == turn.end['session_id'] and replay.end.get('cli_path') == p.canary
-    assert not replay.end['failed'] and 'HISTORY_OK' in replay.text
-    state = lane.lane_dir / 'state'
+    mark = lane.events.mark()
+    sent = await lane.control('--json','--as','e2e137','message','--team',team,'--to',child,'--text','SYNTH_replay')
+    assert sent['rc'] == 0 and json.loads(sent['stdout'])['ok']
+    replay = await lane.wait('turn_end',agent=child,after=mark,timeout=120)
+    assert replay['session_id'] == turn['session_id'] and replay.get('cli_path') == p.canary
+    assert not replay['failed']
     samples = [json.loads(x) for x in (state/'obs137-memory.jsonl').read_text().splitlines()]
     assert [s['label'] for s in samples] == ['small','medium','large','pair','history']
     assert all(s['success'] and s['samples'] >= 2 for s in samples)
