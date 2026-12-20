@@ -72,8 +72,13 @@ removed from the queue. A successful hook receipt did not prove message delivery
   once, the team-worker wake routes that run's completion to the parent.
   Otherwise the message is delivered as any queued input is: injected into the
   child's running turn at its next tool boundary, or run as the child's next
-  queued turn when its route, its lock or the chat is busy
-  (`_chat_pending_ops` counts the whole chat). `_owe_parent_callback` then
+  queued turn when its route or its lock is busy or its own topic still has a
+  Telegram send pending (`_route_has_pending_ops`, counted per topic in
+  `_route_pending_ops`). Before `00696e2` (vault-2069.25.3, 2026-12-20) this
+  and the other wake and queue-delivery gates read `_chat_pending_ops`, which
+  counts the whole chat, so one busy chat held every idle agent in it; that
+  count now only drives the typing indicator, the transport worker's stop and
+  the slow-send log. `_owe_parent_callback` then
   records the notice as owed to that parent (`_owed_route_callbacks`, per
   child route), unless the running turn already owes the parent its
   completion. When a turn on that route ends, `_run_and_send` calls
