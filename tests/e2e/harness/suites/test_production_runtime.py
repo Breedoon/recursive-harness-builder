@@ -82,6 +82,42 @@ async def test_memory_workloads(lane):
     assert json.loads((state/'obs137-replay.json').read_text())['ok']
 
 
+async def test_glob_exact_parity(lane):
+    model = await loopback(lane, 'parity')
+    p = _Probe(lane)
+    assert p.canary
+    p.write(percentage=100, models=[model], routes=['local'], new_sessions_only=False)
+    root = await lane.turn(await lane.new_topic('Glob parity owner'), 'Local fixture ready')
+    team, parent = root.end['team'], root.end['agent_name']
+    state = lane.lane_dir / 'state'
+    for tag in ('ties', 'missing', 'filelink', 'dirlink', 'nested'):
+        await _wait_reaped(lane)
+        mark = lane.events.mark()
+        launch = await lane.control('--json', '--as', 'e2e138', 'launch', '--parent-team', team, '--parent', parent,
+                                    '--name', 'Parity '+tag, '--fresh', '--model', 'glm', '--no-notify-parent',
+                                    '--prompt', 'PARITY_'+tag)
+        assert launch['rc'] == 0, launch
+        response = json.loads(launch['stdout'])
+        assert response['ok'], response
+        child = next(s.split(':',1)[1].strip() for s in response['text'].splitlines() if s.startswith('agent_name:'))
+        turn = await lane.wait('turn_end', agent=child, after=mark, timeout=120)
+        assert turn.get('cli_path') == p.canary and not turn['failed']
+    records = [json.loads(x) for x in (state/'obs138-parity.jsonl').read_text().splitlines()]
+    assert [r['tag'] for r in records] == ['ties', 'missing', 'filelink', 'dirlink', 'nested']
+    assert all(not r['rg'] for r in records)
+    def text(content):
+        if isinstance(content, str):
+            return content
+        return ''.join(x['text'] for x in content if x.get('type') == 'text')
+    result = {r['tag']: text(r['content']) for r in records}
+    base = '/tmp/obs137/parity/'
+    expected_ties = [base+'.hidden.txt', base+'filelink.txt'] + [base+f'n{i:03}.txt' for i in range(98)]
+    expected_ties.append('(Results are truncated. Consider using a more specific path or pattern.)')
+    assert result == {'ties': '\n'.join(expected_ties), 'missing': 'No files found',
+                      'filelink': base+'filelink.txt', 'dirlink': 'No files found',
+                      'nested': base+'nested/only.needle'}, result
+
+
 async def test_production_resume(lane):
     if lane.profile.name == 'production-local-fixture':
         await loopback(lane, 'resume')

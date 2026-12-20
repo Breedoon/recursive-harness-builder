@@ -32,6 +32,18 @@ def prepare():
         (WORK / f'part{i}.txt').write_text((f'row{i} abcdefghijklmnopqrstuvwxyz\n') * 1536)
 
 
+def prepare_parity():
+    root = WORK / 'parity'
+    (root / 'nested').mkdir(parents=True)
+    files = [root / '.hidden.txt'] + [root / f'n{i:03}.txt' for i in range(120)]
+    for path in files:
+        path.write_text('fixture')
+        os.utime(path, (1700000000, 1700000000))
+    (root / 'nested' / 'only.needle').write_text('fixture')
+    (root / 'filelink.txt').symlink_to(root / 'n000.txt')
+    (root / 'dirlink').symlink_to(root / 'nested', target_is_directory=True)
+
+
 def memory():
     pids = []
     for proc in Path('/proc').glob('[0-9]*'):
@@ -57,6 +69,19 @@ def blocks(data):
     history = data['messages']
     body = json.dumps(history)
     last = json.dumps(history[-1]['content'])
+    parity = re.search(r'PARITY_(ties|missing|filelink|dirlink|nested)', body)
+    patterns = {'ties': '*.txt', 'missing': '*.missing', 'filelink': 'filelink.txt',
+                'dirlink': 'dirlink/**/*.needle', 'nested': 'nested/**/*.needle'}
+    if parity and 'tool_result' in last:
+        results = [b for b in history[-1]['content'] if b.get('type') == 'tool_result']
+        assert len(results) == 1 and not results[0].get('is_error')
+        record = {'tag': parity[1], 'content': results[0]['content'], 'rg': bool(shutil.which('rg'))}
+        with (STATE/'obs138-parity.jsonl').open('a') as out:
+            out.write(json.dumps(record)+'\n')
+        return [{'type': 'text', 'text': 'PARITY_OK'}]
+    if parity and 'PARITY_' in last:
+        return [{'type': 'tool_use', 'name': 'Glob', 'id': 'toolu_'+uuid.uuid4().hex,
+                 'input': {'path': str(WORK/'parity'), 'pattern': patterns[parity[1]]}}]
     label = re.search(r'SYNTH_(small|medium|large|pair|history|replay)', body)
     if label and 'tool_result' in last and label[1] in active:
         name = label[1]
@@ -151,6 +176,8 @@ if __name__ == '__main__':
     assert (STATE/'obs137-synthetic').read_text() == 'isolated-test-only'
     if sys.argv[2] == 'measure':
         prepare()
+    elif sys.argv[2] == 'parity':
+        prepare_parity()
     server = ThreadingHTTPServer(('127.0.0.1',28931),Handler)
     (STATE/'obs137-ready').touch()
     server.serve_forever()
