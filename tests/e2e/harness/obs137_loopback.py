@@ -42,6 +42,15 @@ def prepare_parity():
     (root / 'nested' / 'only.needle').write_text('fixture')
     (root / 'filelink.txt').symlink_to(root / 'n000.txt')
     (root / 'dirlink').symlink_to(root / 'nested', target_is_directory=True)
+    deep = WORK / 'lowfd'
+    directories = [deep]
+    for _ in range(40):
+        directories.append(directories[-1] / 'd')
+    directories[-1].mkdir(parents=True)
+    for directory in directories:
+        f = directory / 'value.needle'
+        f.write_text('fixture')
+        os.utime(f, (1700000000, 1700000000))
 
 
 def memory():
@@ -69,9 +78,9 @@ def blocks(data):
     history = data['messages']
     body = json.dumps(history)
     last = json.dumps(history[-1]['content'])
-    parity = re.search(r'PARITY_(ties|missing|filelink|dirlink|nested)', body)
+    parity = re.search(r'PARITY_(ties|missing|filelink|dirlink|nested|lowfd)', body)
     patterns = {'ties': '*.txt', 'missing': '*.missing', 'filelink': 'filelink.txt',
-                'dirlink': 'dirlink/**/*.needle', 'nested': 'nested/**/*.needle'}
+                'dirlink': 'dirlink/**/*.needle', 'nested': 'nested/**/*.needle', 'lowfd': '*.needle'}
     if parity and 'tool_result' in last:
         results = [b for b in history[-1]['content'] if b.get('type') == 'tool_result']
         assert len(results) == 1 and not results[0].get('is_error')
@@ -80,8 +89,22 @@ def blocks(data):
             out.write(json.dumps(record)+'\n')
         return [{'type': 'text', 'text': 'PARITY_OK'}]
     if parity and 'PARITY_' in last:
+        target = WORK/'parity'
+        if parity[1] == 'lowfd':
+            import resource
+            target = WORK/'lowfd'
+            initial, = memory()
+            pid = initial['pid']
+            fds = [int(p.name) for p in (Path('/proc')/str(pid)/'fd').iterdir()]
+            soft, hard = resource.prlimit(pid, resource.RLIMIT_NOFILE)
+            limit = max(fds) + 9
+            assert limit < soft and limit <= hard
+            resource.prlimit(pid, resource.RLIMIT_NOFILE, (limit, hard))
+            measured, _ = resource.prlimit(pid, resource.RLIMIT_NOFILE)
+            assert measured == limit
+            (STATE/'obs138-lowfd.json').write_text(json.dumps({'pid': pid, 'start': initial['start'], 'max_fd_before': max(fds), 'soft': measured, 'depth': 40}))
         return [{'type': 'tool_use', 'name': 'Glob', 'id': 'toolu_'+uuid.uuid4().hex,
-                 'input': {'path': str(WORK/'parity'), 'pattern': patterns[parity[1]]}}]
+                 'input': {'path': str(target), 'pattern': patterns[parity[1]]}}]
     label = re.search(r'SYNTH_(small|medium|large|pair|history|replay)', body)
     if label and 'tool_result' in last and label[1] in active:
         name = label[1]
