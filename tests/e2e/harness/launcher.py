@@ -259,6 +259,17 @@ def _run_once(args) -> int:
             if not canary_cli.is_file() or not os.access(canary_cli, os.X_OK):
                 raise HarnessError("--canary-cli must be an executable file")
             manifest["canary_cli_sha256"] = _sha_file(canary_cli)
+        dispatch = getattr(args, "dispatch_path", None)
+        if dispatch or args.suite == "dispatch-live":
+            if (not dispatch or args.suite != "dispatch-live" or args.profile != "production-terra"
+                    or args.lanes != 1 or args.prod_send or args.keep_lanes or not cli_path or canary_cli
+                    or args.repeat != 1 or args.keyword or identity["dirty"]):
+                raise HarnessError("One clean dispatch-live lane and separate SDK and dispatch executables required")
+            dispatch = dispatch.resolve(strict=True)
+            if (dispatch.name != "dispatch-slice" or not dispatch.is_file() or not os.access(dispatch, os.X_OK)
+                    or dispatch.parent.parent != E2E_ROOT / "obs-140" or dispatch.samefile(cli_path)):
+                raise HarnessError("Stage the standalone target separately under e2e/obs-140/<revision>")
+            manifest["dispatch"] = {"path": str(dispatch), "sha256": _sha_file(dispatch)}
         secret_env = read_env_file()
         userbot_id = _userbot_id(secret_env)
         manifest["userbot_id"] = userbot_id
@@ -375,6 +386,8 @@ def _run_once(args) -> int:
                       docker.Mount(lane_dir / "logs", "/workspace/runtime/logs"),
                       docker.Mount(lane_dir / "home", "/home/agent"),
                       docker.Mount(lane_dir / "vault", "/workspace/runtime/git/obs-vault-active")]
+            if dispatch:
+                mounts.append(docker.Mount(dispatch, str(dispatch), ro=True))
             _start_container(docker, run_dir, row["container"], image, role="lane", run_id=run_id, lane=row["lane"],
                                  env_file=private / f"{row['lane']}.env", mounts=mounts, workdir=str(HARNESS_ROOT),
                                  command=[PYTHON, "-m", "tests.e2e.harness.lanectl", "serve", "--lane-dir", str(lane_dir)])
@@ -476,7 +489,7 @@ def _dispatch_offline(args) -> int:
     from . import docker
 
     if (args.profile != "dispatch-offline" or args.lanes != 1 or args.repeat != 1 or args.keyword
-            or args.prod_send or args.keep_lanes or args.canary_cli or not args.cli_path
+            or args.prod_send or args.keep_lanes or args.canary_cli or args.dispatch_path or not args.cli_path
             or not RUN_ID.fullmatch(args.run_id or "")):
         raise HarnessError("One isolated dispatch lane and an explicit run id are required")
     program = args.cli_path.resolve(strict=True)
@@ -518,12 +531,15 @@ def _dispatch_offline(args) -> int:
         if len(reports) != 1:
             raise HarnessError("Missing or ambiguous dispatch evidence")
         rows = [json.loads(line) for line in reports[0].read_text().splitlines()]
-        expected = [(s, k) for s in (17, 29, 41) for k in (
-            "pure", "extract", "lineage", "enrollment", "catalogue", "wave", "failures", "crash", "cancel", "controls", "burst")]
+        cases = ["pure", "extract", "lineage", "enrollment", "catalogue", "wave", "failures", "crash",
+                 "cancel", "controls", "burst", "host_projection", "relay", "relay_once", "relay_faults",
+                 "relay_restart", "descriptor"]
+        expected = [(s, k) for s in (17, 29, 41) for k in cases]
         passed = [(r["seed"], r["case"]) for r in rows if r["event"] == "case" and r["verdict"] == "pass"]
         overlap = [(r["seed"], r["round"], r["active"]) for r in rows if r["event"] == "overlap"]
         processes = [r for r in rows if r["event"] == "process"]
         ok = (status == 0 and passed == expected and rows[-1].get("event") == "summary"
+              and rows[0]["expected"] == cases and rows[-1]["cases"] == len(expected)
               and rows[-1].get("verdict") == "pass" and rows[-1].get("burst_effects") == 450
               and rows[0].get("harness") == manifest["probe_sha256"] and rows[0].get("sha256") == manifest["cli"]["sha256"]
               and all(r["run_id"] == reports[0].parent.name and r["event"] != "failure" for r in rows)
