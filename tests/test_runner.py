@@ -1412,3 +1412,46 @@ def test_queued_line_defangs_a_quoted_queue_marker():
     assert line.startswith("[Queued message from user]: Latest content preview:")
     assert line.count("[Queued message from user]:") == 1
     assert _queued_line("hello") == "[Queued message from user]: hello"
+
+
+async def test_text_events_carry_message_role_and_a_sequence_that_spans_streams():
+    from unittest.mock import MagicMock
+
+    from claude_agent_sdk import AssistantMessage, TextBlock, UserMessage
+
+    from obs_agent.runner import ConversationRunner, TextEvent
+
+    runner = object.__new__(ConversationRunner)
+    runner._msg_seq = 0
+    runner._last_assistant_uuid = None
+    runner._last_assistant_usage = None
+    runner._last_result_message = None
+    runner._session_mgr = MagicMock()
+    runner._hook_state = MagicMock()
+    runner._hook_state.compaction_intercepted = False
+    runner._hook_state.soft_queue_boundary = False
+    runner._hook_state.status_queue.empty.return_value = True
+    runner._config = MagicMock()
+
+    def client_with(*messages):
+        client = MagicMock()
+
+        async def receive_response():
+            for message in messages:
+                yield message
+
+        client.receive_response = receive_response
+        return client
+
+    seen = []
+    for batch in (
+        [UserMessage(content=[TextBlock(text="skill text")]), AssistantMessage(content=[TextBlock(text="first")], model="m")],
+        [AssistantMessage(content=[TextBlock(text="second")], model="m")],
+    ):
+        runner._client = client_with(*batch)
+        async for event in runner._stream_response():
+            if isinstance(event, TextEvent):
+                seen.append((event.text, event.role, event.msg_seq))
+    assert [(t, r) for t, r, _ in seen] == [("skill text", "user"), ("first", "assistant"), ("second", "assistant")]
+    seqs = [q for _, _, q in seen]
+    assert seqs == sorted(set(seqs)) and len(seqs) == 3  # strictly increasing across both streams

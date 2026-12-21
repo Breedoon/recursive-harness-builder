@@ -448,7 +448,7 @@ class TestTelegramMessageFlow:
         record.result_text = "&" * 20000  # escaping must not multiply the notice
         xml = bot._build_fork_task_notification_xml(record)
         result = xml.split("<result>")[1].split("</result>")[0]
-        assert len(result) <= 8100 and "truncated:" in result
+        assert len(result.strip()) <= 8000 and "truncated:" in result
         record.result_text = "short answer"
         xml = bot._build_fork_task_notification_xml(record)
         assert "short answer" in xml and "truncated" not in xml
@@ -498,7 +498,7 @@ class TestTelegramMessageFlow:
             TextEvent(text="working on it", role="assistant", msg_seq=2),
             TurnEndEvent(jsonl_uuid="u1", message_role="assistant", has_text=True),
             TextEvent(text="This session is being continued from a previous conversation: SUMMARY", role="user", msg_seq=3),
-            TextEvent(text="final part one", role="assistant", msg_seq=4),
+            TextEvent(text="    final part one", role="assistant", msg_seq=4),
             TextEvent(text="final part two", role="assistant", msg_seq=4),
             TurnEndEvent(jsonl_uuid="u2", message_role="assistant", has_text=True),
             TextEvent(text="Request failed placeholder", role=None, msg_seq=5),
@@ -530,7 +530,7 @@ class TestTelegramMessageFlow:
             ctx.bot.send_message = AsyncMock(side_effect=send_side_effect)
             await bot.handle_message(_make_update("test"), ctx)
 
-        assert seen["owed"] == "final part one\nfinal part two"
+        assert seen["owed"] == "    final part one\nfinal part two"
 
     async def test_assistant_messages_are_mapped_to_jsonl_uuid(self, config):
         bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)

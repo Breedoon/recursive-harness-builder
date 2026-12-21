@@ -12927,9 +12927,9 @@ class TelegramBot:
                     if isinstance(event, TextEvent) and event.text:
                         captured_text_parts.append(event.text)
                         if event.role == "assistant" and event.text.strip():
-                            answer_blocks.append((event.msg_seq, event.text.strip()))
+                            answer_blocks.append((event.msg_seq, event.text))
                         elif event.role != "user" and event.text.strip():
-                            other_text_parts.append(event.text.strip())
+                            other_text_parts.append(event.text)
                     turn_items.append(event)
                     continue
 
@@ -13417,7 +13417,7 @@ class TelegramBot:
         answer_text = ""
         if answer_blocks:
             last_seq = answer_blocks[-1][0]
-            answer_text = "\n".join(text for seq, text in answer_blocks if seq == last_seq)
+            answer_text = "\n".join(text for seq, text in answer_blocks if seq == last_seq).strip("\n")
         else:
             answer_text = "\n".join(other_text_parts)
         limit_now = time.time()
