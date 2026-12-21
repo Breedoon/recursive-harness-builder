@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -90,3 +91,17 @@ def priority(key: str | None) -> str:
 def spark_route_role(key: str | None) -> str | None:
     link = _lease_link(key)
     return next((role for role in _SPARK_ROLES if link == f"/memfd:obs-spark-{role}-{key} (deleted)"), None)
+
+
+def set_manual(key: str, enabled: bool) -> bool:
+    """Scheduling hint only. Never satisfies priority() or a route-role check."""
+    manual = hashlib.sha256(("manual:" + key).encode()).hexdigest()[:32]
+    _set_lease(manual, f"obs-manual-{manual}" if enabled else None)
+    return manual in _LEASES
+
+
+def manual_priority(key: str | None) -> bool:
+    if not isinstance(key, str) or not _KEY.fullmatch(key):
+        return False
+    manual = hashlib.sha256(("manual:" + key).encode()).hexdigest()[:32]
+    return _lease_link(manual) == f"/memfd:obs-manual-{manual} (deleted)"
