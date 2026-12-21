@@ -146,6 +146,31 @@ def _visible_mentions(text: str, *, is_html: bool) -> tuple[set[str], set[int]]:
     names = {name.casefold() for name in re.findall(r"(?<![\w@])@([A-Za-z0-9_]{5,32})\b", visible)}
     return names, user_ids
 
+_MENTION_CANDIDATE = re.compile(r"(?<![\w@])@([A-Za-z0-9_]{5,32})\b")
+_TEXT_MENTION_LINK = re.compile(r'<a\s+href="tg://user\?id=(\d+)"\s*>(.*?)</a>', re.IGNORECASE | re.DOTALL)
+
+
+def _redact_mentions(text: str, *, names: set[str], digests: set[str], user_ids: set[int], is_html: bool) -> str:
+    """obs-143: keep a person's handle readable but stop it notifying them.
+
+    A fullwidth at sign keeps the length unchanged (the text is already packed
+    to Telegram's limit) and is not parsed as a mention. Only text outside HTML
+    tags changes, so links and attributes survive. Names are matched by value
+    or by the stored digest, so no handle is ever written in code or config.
+    """
+    def name(match):
+        word = match[1].casefold()
+        if word in names or hashlib.sha256(word.encode()).hexdigest() in digests:
+            return "\uff20" + match[1]
+        return match[0]
+
+    if not is_html:
+        return _MENTION_CANDIDATE.sub(name, text)
+    text = _TEXT_MENTION_LINK.sub(lambda m: m[2] if int(m[1]) in user_ids else m[0], text)
+    parts = re.split(r"(<[^>]*>)", text)
+    return "".join(p if p.startswith("<") else _MENTION_CANDIDATE.sub(name, p) for p in parts)
+
+
 _TRANSPORT_BASE_CHAT_INTERVAL_SECONDS = 0.35
 _TRANSPORT_MAX_CHAT_INTERVAL_SECONDS = 5.0
 _TYPING_ACTION_INTERVAL_SECONDS = 4.0
@@ -1443,6 +1468,12 @@ class TelegramBot:
             delay = self._chat_next_send_at.get(chat_id, 0.0) - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
+            # A topic create posts a service message into the chat, so it
+            # also spends this bot's per-chat slot. Book the next one rather
+            # than racing the outbox for it, which can starve a launch.
+            start = self._outbox.book(bot_id, chat_id, time.time())
+            if start > time.time():
+                await asyncio.sleep(start - time.time())
         while True:
             now = time.time()
             delay = self._outbox.available(bot_id, 0 if lifecycle else chat_id) - now
@@ -1492,6 +1523,7 @@ class TelegramBot:
         while True:
             topic_missing_exc: Exception | None = None
             unavailable: Exception | None = None
+            anchorless = False
             candidates = self._outbox.topic_bots(op.route, pool, time.time())
             if len(candidates) != len(pool):
                 unavailable = TelegramError("sender excluded after wrong-topic delivery")
@@ -1508,6 +1540,12 @@ class TelegramBot:
                     # A quarantined or flooded peer cannot corroborate deletion.
                     unavailable = TelegramError("sender unavailable for confirmation")
                     continue
+                # A forum-topic send always requires a reply inside the topic,
+                # so a stale sender fails closed rather than posting to General.
+                anchor = self._outbox.anchor(op.route, self._outbox.sender_id(candidate), op.reply_to_message_id)
+                if anchor is None and op.route.thread_id is not None:
+                    anchorless = True
+                    continue
                 await self._wait_for_chat_send_slot(op.route.chat_id, sender=candidate)
                 try:
                     sent = await candidate.send_message(
@@ -1516,10 +1554,11 @@ class TelegramBot:
                         parse_mode=op.parse_mode,
                         disable_web_page_preview=True,
                         disable_notification=op.disable_notification,
-                        reply_to_message_id=op.reply_to_message_id,
                         message_thread_id=op.route.thread_id,
+                        **self._outbox.reply_kwargs(op.route, anchor),
                     )
                     await self._outbox.check_destination(op.route, candidate, sent)
+                    self._outbox.anchored(op.route)
                     self._note_chat_send_success(op.route.chat_id)
                     _event_tap.emit_route("telegram_send", self, op.route, message_id=getattr(sent, "message_id", None), reply_to_message_id=op.reply_to_message_id, text=op.text, text_head=160)
                     return sent
@@ -1547,15 +1586,19 @@ class TelegramBot:
                     # Payload/HTML errors are handled by the caller.
                     if "can't parse entities" in msg_lower or "too long" in msg_lower:
                         raise
-                    if (
-                        op.reply_to_message_id is not None
-                        and (
-                            "message to be replied not found" in msg_lower
-                            or "reply message not found" in msg_lower
-                        )
-                    ):
+                    replied = (
+                        "message to be replied not found" in msg_lower
+                        or "reply message not found" in msg_lower
+                    )
+                    if replied and anchor is not None and anchor != op.reply_to_message_id:
+                        # The topic root or an own receipt: try another
+                        # anchor or sender. Never a topic-deletion vote.
+                        self._outbox.anchor_missing(op.route, self._outbox.sender_id(candidate), anchor)
+                        last_error = exc
+                        break
+                    if op.reply_to_message_id is not None and replied:
                         logger.info(
-                            "Telegram reply target missing route=%s reply_to=%s; retrying without reply",
+                            "Telegram reply target missing route=%s reply_to=%s; retrying with the topic anchor",
                             op.route,
                             op.reply_to_message_id,
                         )
@@ -1603,6 +1646,15 @@ class TelegramBot:
                     last_error = exc
                     break
             else:
+                if anchorless:
+                    # No remaining sender can address any message in the
+                    # topic: neither a send nor a deletion vote, even beside
+                    # another sender's vote.
+                    attempt += 1
+                    if max_attempts is not None and attempt >= max_attempts and last_error is not None:
+                        raise last_error
+                    await asyncio.sleep(self._outbox.anchor_round(op.route))
+                    continue
                 if topic_missing_exc is not None and unavailable is not None:
                     # A partial round is a transport failure, never a missing
                     # vote. Retry the whole pool with bounded backoff.
@@ -12819,6 +12871,15 @@ class TelegramBot:
         force_pending = force_first_notification
         in_assistant = False
         answer_started = False
+        # obs-143: only a final answer's own text may mention Daniel or Pati.
+        # Statuses, tool calls, prompts, notices and interim text are sent with
+        # their handles defused. What Telegram shows changes, not the history.
+        people = set(self._config.direct_human_user_ids)
+        names = {self._known_usernames[u] for u in people if self._known_usernames.get(u)}
+        digests = {self._verified_names[u] for u in people if self._verified_names.get(u)}
+
+        def defuse(part):
+            return _redact_mentions(part, names=names, digests=digests, user_ids=people, is_html=True)
 
         async def send_chunk(text, parse_mode, reply):
             nonlocal force_pending, in_assistant, answer_started
@@ -12836,7 +12897,7 @@ class TelegramBot:
                     elif segment == end:
                         next_origin = False
                     else:
-                        clean_parts.append(segment)
+                        clean_parts.append(segment if next_origin and notify_tag else defuse(segment))
                         eligible_parts.append(segment if next_origin else " ")
                 text = "".join(clean_parts)
                 eligible = "\n".join(eligible_parts)
@@ -12846,6 +12907,8 @@ class TelegramBot:
                 ):
                     in_assistant = next_origin
                     return skipped_chunk
+            elif not notify_tag:
+                text = defuse(text)
             starts_answer = not answer_started and bool(eligible.strip())
             tagged = bool(notify_tag and await notify_tag(eligible, is_html=parse_mode == ParseMode.HTML))
             force_this_chunk = force_pending and bool(eligible.strip())
@@ -12950,7 +13013,7 @@ class TelegramBot:
                 sent_messages.extend(await self._send_html(
                     route=state.route, bot=bot, html_text=item_html,
                     disable_notification=True, priority=_PRIORITY_ASSISTANT,
-                    notify_tag=chunk_mentions if assistant_item else None,
+                    notify_tag=chunk_mentions if assistant_item and notify_tag else None,
                     tag_sent=(lambda _starts: tag_sent(False)) if assistant_item and tag_sent else None,
                     force_first_notification=force_pending and assistant_item, binding=binding,
                 ))
@@ -12963,7 +13026,7 @@ class TelegramBot:
                 html_text=marked_html,
                 disable_notification=True,
                 priority=_PRIORITY_ASSISTANT,
-                notify_tag=chunk_mentions,
+                notify_tag=chunk_mentions if notify_tag else None,
                 tag_sent=tag_sent,
                 force_first_notification=force_first_notification,
                 origin_markers=markers, binding=binding,
