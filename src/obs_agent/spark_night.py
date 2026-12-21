@@ -17,6 +17,10 @@ WARSAW = ZoneInfo("Europe/Warsaw")
 RESERVED = "Sparks are reserved for the nightly PI run until it finishes or 08:00 Warsaw. Use a hosted model if the task permits, or resume after the reservation."
 
 
+def is_reservation_error(text: str | None) -> bool:
+    return bool(text and RESERVED[:40].casefold() in text.casefold())
+
+
 def disarm(*, enable: Path = ENABLE) -> None:
     """The enable marker is the only mutable control; in-flight work is untouched."""
     enable.unlink(missing_ok=True)

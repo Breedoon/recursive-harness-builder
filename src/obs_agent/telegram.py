@@ -771,6 +771,7 @@ class _RunOutcome:
     error: str | None = None
     notification_preview: str = ""
     completion_notifies: bool = False
+    human_input_delivered: bool = False
 
 
 @dataclass
@@ -1150,6 +1151,7 @@ class TelegramBot:
         self._schedule_ids_by_route: dict[TelegramRoute, set[str]] = {}
         self._schedule_execution_tasks: dict[str, asyncio.Task] = {}
         self._schedule_running_by_route: set[TelegramRoute] = set()
+        self._schedule_spark_holds_notified: set[str] = set()
         self._active_schedule_execution_by_route: dict[TelegramRoute, str] = {}
         self._schedule_stop_events: asyncio.Queue[tuple[TelegramRoute, dict[str, Any]]] = asyncio.Queue()
         self._schedule_stop_suppress_until: dict[TelegramRoute, float] = {}
@@ -5544,6 +5546,7 @@ class TelegramBot:
         self._persist_topic_schedule(record)
 
     def _delete_topic_schedule(self, schedule_id: str) -> None:
+        self._schedule_spark_holds_notified.discard(schedule_id)
         record = self._topic_schedules_by_id.pop(schedule_id, None)
         if record is not None:
             schedule_ids = self._schedule_ids_by_route.get(record.route)
@@ -6057,6 +6060,23 @@ class TelegramBot:
                 exc_info=True,
             )
 
+    def _defer_schedule_for_spark(self, record: _TopicScheduleRecord, now: float) -> None:
+        from obs_agent.spark_night import is_reservation_error
+
+        if record.last_error and (
+            record.last_error.startswith(_SCHEDULE_IN_PROGRESS_PREFIX)
+            or is_reservation_error(record.last_error)
+        ):
+            record.last_error = None
+        if record.trigger_kind in {"interval", "cron"} and self._owns_topic_schedule_record(record):
+            retry_at = now + 300
+            record.next_run_at = min(retry_at, record.until_ts) if record.until_ts is not None else retry_at
+            self._register_topic_schedule(record)
+        logger.info(
+            "[schedule_spark_hold] schedule_id=%s route=%s next_run_at=%s",
+            record.schedule_id, record.route, self._schedule_iso_timestamp(record.next_run_at),
+        )
+
     async def _execute_topic_schedule(
         self,
         *,
@@ -6067,6 +6087,7 @@ class TelegramBot:
             return False
         now = time.time()
         if self._schedule_is_exhausted(record, now):
+            self._schedule_spark_holds_notified.discard(record.schedule_id)
             record.enabled = False
             record.next_run_at = None
             self._register_topic_schedule(record)
@@ -6106,6 +6127,32 @@ class TelegramBot:
                 record.next_run_at = None
                 self._register_topic_schedule(record)
             return False
+        from obs_agent.spark import is_spark_model
+        from obs_agent.spark_night import phase as spark_night_phase
+
+        if (
+            is_spark_model(resolve_model(self._state_model_name(state)))
+            and self._spark_night_role(state) is None
+            and spark_night_phase() != "off"
+        ):
+            self._defer_schedule_for_spark(record, now)
+            bot = self._bot_for_state(state)
+            if bot is not None and record.schedule_id not in self._schedule_spark_holds_notified:
+                action = (
+                    "deferred; will recheck within five minutes"
+                    if record.trigger_kind in {"interval", "cron"} else "this stop-triggered fire was skipped"
+                )
+                try:
+                    await self._send_system_message(
+                        route=record.route, bot=bot,
+                        text=f"schedule {action}: {self._schedule_display_name(record)}: Spark reservation",
+                        disable_notification=True,
+                    )
+                    self._schedule_spark_holds_notified.add(record.schedule_id)
+                except Exception:
+                    logger.debug("Failed sending schedule hold status", exc_info=True)
+            return False
+        self._schedule_spark_holds_notified.discard(record.schedule_id)
         bot = self._bot_for_state(state)
         if bot is None:
             if is_reply_wake_schedule(record):
@@ -6270,6 +6317,42 @@ class TelegramBot:
             self._schedule_running_by_route.discard(record.route)
             self._active_schedule_execution_by_route.pop(record.route, None)
 
+        from obs_agent.spark_night import is_reservation_error
+
+        if (
+            run_failed
+            and is_spark_model(resolve_model(self._state_model_name(state)))
+            and self._spark_night_role(state) is None
+            and (outcome is None or not outcome.human_input_delivered)
+            and is_reservation_error(failure_text)
+        ):
+            # This fire has started and may have made external changes. Count it
+            # as skipped rather than replaying it after the reservation.
+            record.run_count += 1
+            record.retry_attempt_count = 0
+            record.last_error = None
+            if self._owns_topic_schedule_record(record):
+                if self._schedule_is_exhausted(record, now_after):
+                    record.enabled = False
+                    record.next_run_at = None
+                elif record.trigger_kind in {"interval", "cron"}:
+                    try:
+                        record.next_run_at = self._next_timed_run_at(record, base_ts=now_after)
+                    except ValueError as exc:
+                        record.enabled = False
+                        record.last_error = f"schedule config error: {exc}"
+                        record.next_run_at = None
+                self._register_topic_schedule(record)
+            try:
+                await self._send_system_message(
+                    route=record.route, bot=bot,
+                    text=f"schedule skipped: {self._schedule_display_name(record)}: "
+                    "Spark reservation interrupted an already-started fire; it will not be replayed",
+                    disable_notification=True,
+                )
+            except Exception:
+                logger.debug("Failed sending schedule skip status", exc_info=True)
+            return False
         limit = (
             _credit_limit.parse_credit_limit(failure_text, now_after) if run_failed else None
         )
@@ -12844,8 +12927,17 @@ class TelegramBot:
                         alerted_tags.clear()
                         pending_tags.clear()
                         if visible_error_text:
-                            # Keep the error in its own notifying message, rather than
-                            # alerting on unrelated text that happened to precede it.
+                            # Keep an ordinary error in its own notifying message. An
+                            # expected scheduled reservation is deferred by the scheduler.
+                            from obs_agent.spark import is_spark_model
+                            from obs_agent.spark_night import is_reservation_error
+                            reserved_schedule = (
+                                triggered_schedule_id is not None
+                                and not human_input_delivered
+                                and is_spark_model(resolve_model(self._state_model_name(state)))
+                                and self._spark_night_role(state) is None
+                                and is_reservation_error(visible_error_text)
+                            )
                             already_captured = bool(turn_items and isinstance(turn_items[-1], TextEvent) and turn_items[-1].text.strip() == visible_error_text)
                             if already_captured:
                                 turn_items.pop()
@@ -12854,14 +12946,15 @@ class TelegramBot:
                                 deferred_bindings=deferred_bindings,
                                 notify_tag=_notify_tag, tag_sent=_tag_sent,
                             )
-                            await self._flush_turn(
-                                state=state, bot=bot, turn_items=[TextEvent(text=visible_error_text)],
-                                deferred_bindings=deferred_bindings,
-                                notify_tag=_notify_tag, tag_sent=_tag_sent,
-                                force_first_notification=True,
-                            )
-                            if not already_captured:
-                                captured_text_parts.append(visible_error_text)
+                            if not reserved_schedule:
+                                await self._flush_turn(
+                                    state=state, bot=bot, turn_items=[TextEvent(text=visible_error_text)],
+                                    deferred_bindings=deferred_bindings,
+                                    notify_tag=_notify_tag, tag_sent=_tag_sent,
+                                    force_first_notification=True,
+                                )
+                                if not already_captured:
+                                    captured_text_parts.append(visible_error_text)
                         else:
                             await self._flush_turn(
                                 state=state, bot=bot, turn_items=turn_items,
@@ -13128,8 +13221,17 @@ class TelegramBot:
             error_text = error_detail
             caught_exc = exc
 
-            if quiet_error:
-                logger.warning("[run_and_send] repeat failure, error message suppressed route=%s", state.route)
+            from obs_agent.spark import is_spark_model
+            from obs_agent.spark_night import is_reservation_error
+            reserved_schedule = (
+                triggered_schedule_id is not None
+                and not human_input_delivered
+                and is_spark_model(resolve_model(self._state_model_name(state)))
+                and self._spark_night_role(state) is None
+                and is_reservation_error(error_detail)
+            )
+            if quiet_error or reserved_schedule:
+                logger.warning("[run_and_send] expected or repeat error suppressed route=%s", state.route)
             else:
                 try:
                     await self._send_system_message(
@@ -13350,6 +13452,7 @@ class TelegramBot:
             error=error_text,
             notification_preview=notification_preview,
             completion_notifies=await _completion_should_notify() if suppress_completion_summary else completion_notifies,
+            human_input_delivered=human_input_delivered,
         )
 
     # ------------------------------------------------------------------
