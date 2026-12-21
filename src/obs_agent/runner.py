@@ -101,6 +101,7 @@ class TextEvent:
     """
     text: str
     role: str | None = None
+    msg_seq: int = 0  # which SDK message of this stream the block came from
 
 
 @dataclass
@@ -420,8 +421,10 @@ class ConversationRunner:
 
         Updates ``self._last_message`` for each message received.
         """
+        msg_seq = 0
         async for message in self._client.receive_response():
             self._last_message = message
+            msg_seq += 1
             raw_uuid = getattr(message, "_raw_uuid", None)
             message_role = _message_role(message)
             has_text = False
@@ -482,7 +485,7 @@ class ConversationRunner:
                             continue
                         has_text = True
                         text_parts.append(block.text)
-                        yield TextEvent(text=block.text, role=message_role)
+                        yield TextEvent(text=block.text, role=message_role, msg_seq=msg_seq)
 
             system_status = _system_message_to_status_event(message)
             if system_status is not None:

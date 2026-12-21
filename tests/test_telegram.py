@@ -445,6 +445,9 @@ class TestTelegramMessageFlow:
         xml = bot._build_fork_task_notification_xml(record)
         assert "x" * 8000 in xml and "x" * 8001 not in xml
         assert "truncated: 12000 more characters" in xml
+        record.result_text = "&" * 20000  # escaping must not multiply the notice
+        xml = bot._build_fork_task_notification_xml(record)
+        assert len(xml) < 20000 and "truncated:" in xml
         record.result_text = "short answer"
         xml = bot._build_fork_task_notification_xml(record)
         assert "short answer" in xml and "truncated" not in xml
@@ -452,12 +455,14 @@ class TestTelegramMessageFlow:
     async def test_run_result_for_parent_is_the_last_assistant_answer_without_user_blocks(self, config):
         bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
         events = [
-            TextEvent(text="Base directory for this skill: SKILL TEXT", role="user"),
-            TextEvent(text="working on it", role="assistant"),
+            TextEvent(text="Base directory for this skill: SKILL TEXT", role="user", msg_seq=1),
+            TextEvent(text="working on it", role="assistant", msg_seq=2),
             TurnEndEvent(jsonl_uuid="u1", message_role="assistant", has_text=True),
-            TextEvent(text="This session is being continued from a previous conversation: SUMMARY", role="user"),
-            TextEvent(text="final answer", role="assistant"),
+            TextEvent(text="This session is being continued from a previous conversation: SUMMARY", role="user", msg_seq=3),
+            TextEvent(text="final part one", role="assistant", msg_seq=4),
+            TextEvent(text="final part two", role="assistant", msg_seq=4),
             TurnEndEvent(jsonl_uuid="u2", message_role="assistant", has_text=True),
+            TextEvent(text="Request failed placeholder", role=None, msg_seq=5),
             DoneEvent(),
         ]
         seen = {}
@@ -486,7 +491,7 @@ class TestTelegramMessageFlow:
             ctx.bot.send_message = AsyncMock(side_effect=send_side_effect)
             await bot.handle_message(_make_update("test"), ctx)
 
-        assert seen["owed"] == "final answer"
+        assert seen["owed"] == "final part one\nfinal part two"
 
     async def test_assistant_messages_are_mapped_to_jsonl_uuid(self, config):
         bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)

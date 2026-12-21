@@ -301,13 +301,13 @@ _NOTICE_RESULT_MAX_CHARS = 8000
 
 
 def _cap_notice_result(text: str) -> str:
-    if len(text) <= _NOTICE_RESULT_MAX_CHARS:
+    """At most about 8k characters once XML-escaped (the notice escapes it), with a visible marker."""
+    if len(text) <= _NOTICE_RESULT_MAX_CHARS and len(html.escape(text)) <= _NOTICE_RESULT_MAX_CHARS * 2:
         return text
-    return (
-        text[:_NOTICE_RESULT_MAX_CHARS].rstrip()
-        + f"\n[… truncated: {len(text) - _NOTICE_RESULT_MAX_CHARS} more characters; "
-        "the full transcript path follows]"
-    )
+    cut = text[:_NOTICE_RESULT_MAX_CHARS]
+    while len(html.escape(cut)) > _NOTICE_RESULT_MAX_CHARS * 2:
+        cut = cut[: int(len(cut) * 0.8)]
+    return f"{cut}\n[… truncated: {len(text) - len(cut)} more characters; see the full transcript]"
 
 
 _QUEUED_TEAMMATE_NOTICE_MARK = "New teammate messages arrived"
@@ -12655,6 +12655,7 @@ class TelegramBot:
         latest_turn_uuid: str | None = None
         interrupt_discarded_count: int | None = None
         captured_text_parts: list[str] = []
+        answer_blocks: list[tuple[int, str]] = []
         last_answer_text = ""
         notification_preview = ""
         completion_notifies = direct_human
@@ -12921,8 +12922,10 @@ class TelegramBot:
                                     trigger_status_ids.append(queued_marker_id)
                             except Exception:
                                 logger.debug("Failed to send queued-delivery marker", exc_info=True)
-                    if isinstance(event, TextEvent) and event.text and event.role != "user":
+                    if isinstance(event, TextEvent) and event.text:
                         captured_text_parts.append(event.text)
+                        if event.role == "assistant" and event.text.strip():
+                            answer_blocks.append((event.msg_seq, event.text.strip()))
                     turn_items.append(event)
                     continue
 
@@ -13405,7 +13408,16 @@ class TelegramBot:
             state.inbox_wake_content = None
 
         assistant_text = "\n".join(part for part in captured_text_parts if part).strip()
-        answer_text = next((part.strip() for part in reversed(captured_text_parts) if part and part.strip()), "")
+        # The last assistant message's own text blocks: what a parent's task notice carries.
+        # User-role blocks (skill texts, compaction summaries) and error placeholders are not answers.
+        answer_text = ""
+        if answer_blocks:
+            tail = []
+            for seq, text in reversed(answer_blocks):
+                if tail and seq != answer_blocks[-1][0]:
+                    break
+                tail.append(text)
+            answer_text = "\n".join(reversed(tail))
         limit_now = time.time()
         hold_until = self._note_route_credit_limit(
             route=state.route,
@@ -13418,7 +13430,7 @@ class TelegramBot:
         try:
             called_back = self._fire_owed_route_callbacks(
                 state,
-                assistant_text=answer_text,
+                assistant_text=answer_text or assistant_text,
                 failed=failed,
                 error_text=error_text,
                 fork_turn_task_id=fork_turn_task_id,
@@ -13428,7 +13440,7 @@ class TelegramBot:
         try:
             self._fire_interim_launcher_callback(
                 state,
-                assistant_text=answer_text,
+                assistant_text=answer_text or assistant_text,
                 failed=failed,
                 error_text=error_text,
                 fork_turn_task_id=fork_turn_task_id,
