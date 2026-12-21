@@ -93,8 +93,14 @@ _SILENT_RESPONSE_PROMPT = (
 
 @dataclass
 class TextEvent:
-    """A chunk of assistant text output."""
+    """A chunk of text from one SDK message; ``role`` is that message's role.
+
+    User-role blocks (skill texts, compaction summaries, delivered messages)
+    are shown like any other text but are not an agent's answer, so a parent's
+    task notice leaves them out (telegram ``captured_text_parts``).
+    """
     text: str
+    role: str | None = None
 
 
 @dataclass
@@ -476,7 +482,7 @@ class ConversationRunner:
                             continue
                         has_text = True
                         text_parts.append(block.text)
-                        yield TextEvent(text=block.text)
+                        yield TextEvent(text=block.text, role=message_role)
 
             system_status = _system_message_to_status_event(message)
             if system_status is not None:

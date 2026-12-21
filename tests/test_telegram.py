@@ -427,6 +427,67 @@ class TestTelegramMessageFlow:
             parent_callback_link=None,
         ) == "agent task went idle"
 
+    def test_task_notice_result_is_capped_with_a_visible_marker(self, config):
+        bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
+        record = _ForkTaskRecord(
+            task_id="task-cap",
+            parent_route=TelegramRoute(chat_id=1),
+            parent_session_id_at_launch="sid-parent",
+            parent_source_uuid="uuid-parent",
+            child_route=TelegramRoute(chat_id=1, thread_id=2),
+            child_session_id="sid-child",
+            prompt="run",
+            description="worker",
+            status="completed",
+            is_fork=False,
+            result_text="x" * 20000,
+        )
+        xml = bot._build_fork_task_notification_xml(record)
+        assert "x" * 8000 in xml and "x" * 8001 not in xml
+        assert "truncated: 12000 more characters" in xml
+        record.result_text = "short answer"
+        xml = bot._build_fork_task_notification_xml(record)
+        assert "short answer" in xml and "truncated" not in xml
+
+    async def test_run_result_for_parent_is_the_last_assistant_answer_without_user_blocks(self, config):
+        bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
+        events = [
+            TextEvent(text="Base directory for this skill: SKILL TEXT", role="user"),
+            TextEvent(text="working on it", role="assistant"),
+            TurnEndEvent(jsonl_uuid="u1", message_role="assistant", has_text=True),
+            TextEvent(text="This session is being continued from a previous conversation: SUMMARY", role="user"),
+            TextEvent(text="final answer", role="assistant"),
+            TurnEndEvent(jsonl_uuid="u2", message_role="assistant", has_text=True),
+            DoneEvent(),
+        ]
+        seen = {}
+
+        def spy(state, *, assistant_text, **kwargs):
+            seen["owed"] = assistant_text
+            return set()
+
+        async def send_side_effect(**kwargs):
+            message = MagicMock()
+            message.message_id = 201
+            return message
+
+        with patch("obs_agent.telegram.ConversationRunner") as mock_runner:
+            instance = mock_runner.return_value
+
+            async def mock_run(msg):
+                _state(bot).session_manager.set_session_id("sid-1")
+                for event in events:
+                    yield event
+
+            instance.run = mock_run
+            instance.remaining_pending = []
+            bot._fire_owed_route_callbacks = spy
+            ctx = _make_context()
+            ctx.bot.send_message = AsyncMock(side_effect=send_side_effect)
+            await bot.handle_message(_make_update("test"), ctx)
+
+        assert seen["owed"] == "final answer"
+
     async def test_assistant_messages_are_mapped_to_jsonl_uuid(self, config):
         bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
         events = [

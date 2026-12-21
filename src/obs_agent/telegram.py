@@ -295,6 +295,21 @@ def _drain_queue(queue: asyncio.Queue) -> list[QueuedMessage]:
     return messages
 
 
+# A task notice carries the child's last answer, never its whole run: one notice once
+# held a whole skill text and another a compaction summary (2026-12-21, trunk compaction).
+_NOTICE_RESULT_MAX_CHARS = 8000
+
+
+def _cap_notice_result(text: str) -> str:
+    if len(text) <= _NOTICE_RESULT_MAX_CHARS:
+        return text
+    return (
+        text[:_NOTICE_RESULT_MAX_CHARS].rstrip()
+        + f"\n[… truncated: {len(text) - _NOTICE_RESULT_MAX_CHARS} more characters; "
+        "the full transcript path follows]"
+    )
+
+
 _QUEUED_TEAMMATE_NOTICE_MARK = "New teammate messages arrived"
 _QUEUED_SENDER_RE = re.compile(r"^Latest sender: (.+)\.$", re.MULTILINE)
 _QUEUED_SUMMARY_RE = re.compile(r"^Latest summary: (.+)\.$", re.MULTILINE)
@@ -772,6 +787,8 @@ class _RunOutcome:
     notification_preview: str = ""
     completion_notifies: bool = False
     human_input_delivered: bool = False
+    # The run's last assistant text block: what a parent's task notice carries.
+    answer_text: str = ""
 
 
 @dataclass
@@ -8133,7 +8150,7 @@ class TelegramBot:
         result_text, r38_gated = self._r38_outbound(
             source=record.child_route,
             recipient=record.parent_route,
-            text=record.result_text or record.error or "",
+            text=_cap_notice_result(record.result_text or record.error or ""),
             surface="completion",
             sender=record.agent_name or record.task_id,
             recipient_label=f"parent {record.parent_route.chat_id}:{record.parent_route.thread_id}",
@@ -12904,7 +12921,7 @@ class TelegramBot:
                                     trigger_status_ids.append(queued_marker_id)
                             except Exception:
                                 logger.debug("Failed to send queued-delivery marker", exc_info=True)
-                    if isinstance(event, TextEvent) and event.text:
+                    if isinstance(event, TextEvent) and event.text and event.role != "user":
                         captured_text_parts.append(event.text)
                     turn_items.append(event)
                     continue
@@ -13388,6 +13405,7 @@ class TelegramBot:
             state.inbox_wake_content = None
 
         assistant_text = "\n".join(part for part in captured_text_parts if part).strip()
+        answer_text = next((part.strip() for part in reversed(captured_text_parts) if part and part.strip()), "")
         limit_now = time.time()
         hold_until = self._note_route_credit_limit(
             route=state.route,
@@ -13400,7 +13418,7 @@ class TelegramBot:
         try:
             called_back = self._fire_owed_route_callbacks(
                 state,
-                assistant_text=assistant_text,
+                assistant_text=answer_text,
                 failed=failed,
                 error_text=error_text,
                 fork_turn_task_id=fork_turn_task_id,
@@ -13410,7 +13428,7 @@ class TelegramBot:
         try:
             self._fire_interim_launcher_callback(
                 state,
-                assistant_text=assistant_text,
+                assistant_text=answer_text,
                 failed=failed,
                 error_text=error_text,
                 fork_turn_task_id=fork_turn_task_id,
@@ -13448,6 +13466,7 @@ class TelegramBot:
             notification_preview = last_answer_text.splitlines()[0][:300]
         return _RunOutcome(
             assistant_text=assistant_text,
+            answer_text=answer_text,
             failed=failed,
             error=error_text,
             notification_preview=notification_preview,
@@ -17365,7 +17384,7 @@ class TelegramBot:
                         outcome = await outcome_coro
                 finally:
                     _FORK_TURN_TASK_ID.reset(fork_turn_token)
-            record.result_text = outcome.assistant_text or None
+            record.result_text = (outcome.answer_text or outcome.assistant_text) or None
             if record.terminal_request:
                 record.status = record.terminal_request
             elif outcome.failed:
