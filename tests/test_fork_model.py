@@ -25,14 +25,14 @@ def _jsonl(path: Path, model: str):
 
 
 def test_jsonl_model_skips_synthetic(tmp_path):
-    assert fm.jsonl_model(_jsonl(tmp_path / "a.jsonl", "claude-opus-5-5")) == "claude-opus-5-5"
+    assert fm.jsonl_model(_jsonl(tmp_path / "a.jsonl", "claude-opus-5-6")) == "claude-opus-5-6"
     assert fm.jsonl_model(tmp_path / "missing.jsonl") is None
 
 
 def test_choose_rules():
-    src = fm.SourceModel("claude-opus-5-5", "high", "route")
-    assert fm.choose(None, src, source_label="s") == ("claude-opus-5-5", True)
-    assert fm.choose("source", src, source_label="s") == ("claude-opus-5-5", True)
+    src = fm.SourceModel("claude-opus-5-6", "high", "route")
+    assert fm.choose(None, src, source_label="s") == ("claude-opus-5-6", True)
+    assert fm.choose("source", src, source_label="s") == ("claude-opus-5-6", True)
     assert fm.choose("claude-sonnet-5", src, source_label="s") == ("claude-sonnet-5", False)
     terra = fm.SourceModel("gpt-6.1-terra", "medium", "route")
     assert fm.choose("gpt-6.1-sol", terra, source_label="s") == ("gpt-6.1-sol", False)
@@ -55,11 +55,11 @@ def test_source_model_from_live_route_then_jsonl(config, tmp_path):
     bot, launcher = _bot(config)
     owner = _state(bot, thread_id=20)
     owner.session_manager.set_session_id("sid-opus")
-    owner.session_manager.model_override = "claude-opus-5-5[1m]"
+    owner.session_manager.model_override = "claude-opus-5-6[1m]"
     owner.session_manager.effort_override = "high"
     bot._route_by_session_id["sid-opus"] = owner.route
     got = bot._fork_source_model(state=launcher, source_session_id="sid-opus", source_jsonl_path=None, explicit=True)
-    assert (got.model, got.effort, got.origin) == ("claude-opus-5-5[1m]", "high", "route")
+    assert (got.model, got.effort, got.origin) == ("claude-opus-5-6[1m]", "high", "route")
     sol = _jsonl(tmp_path / "sol.jsonl", "gpt-6.1-sol")
     got = bot._fork_source_model(state=launcher, source_session_id="sid-sol", source_jsonl_path=sol, explicit=True)
     assert (got.model, got.origin) == ("gpt-6.1-sol", "jsonl")
@@ -88,18 +88,18 @@ async def _launch(bot, launcher, src_path, **extra):
 
 async def test_glm_launcher_fork_of_opus_and_sol_runs_on_source_model(config, tmp_path):
     bot, launcher = _bot(config)
-    kw = await _launch(bot, launcher, _jsonl(tmp_path / "opus.jsonl", "claude-opus-5-5"))
-    assert kw["model"] == "claude-opus-5-5" and kw["effort"] == "auto" and kw["launcher_lineage"] is True
+    kw = await _launch(bot, launcher, _jsonl(tmp_path / "opus.jsonl", "claude-opus-5-6"))
+    assert kw["model"] == "claude-opus-5-6" and kw["effort"] == "auto" and kw["launcher_lineage"] is True
     kw = await _launch(bot, launcher, _jsonl(tmp_path / "sol.jsonl", "gpt-6.1-sol"))
     assert kw["model"] == "gpt-6.1-sol" and kw["launcher_lineage"] is True
-    kw = await _launch(bot, launcher, _jsonl(tmp_path / "o2.jsonl", "claude-opus-5-5"), model="claude-sonnet-5", effort="low")
+    kw = await _launch(bot, launcher, _jsonl(tmp_path / "o2.jsonl", "claude-opus-5-6"), model="claude-sonnet-5", effort="low")
     assert kw["model"] == "claude-sonnet-5" and kw["effort"] == "low"
 
 
 async def test_cross_family_fork_fails_loudly(config, tmp_path):
     bot, launcher = _bot(config)
     with patch("obs_agent.telegram.resolve_session_source",
-               return_value=MagicMock(source_session_id="sid-src", source_jsonl_path=_jsonl(tmp_path / "o.jsonl", "claude-opus-5-5"))), \
+               return_value=MagicMock(source_session_id="sid-src", source_jsonl_path=_jsonl(tmp_path / "o.jsonl", "claude-opus-5-6"))), \
          patch.object(bot, "_await_persisted_session_uuid", AsyncMock(return_value="u1")), \
          patch.object(bot, "_await_jsonl_stability", AsyncMock(return_value="u1")):
         with pytest.raises(fm.ForkModelError, match="cannot fork session sid-src"):
@@ -114,7 +114,7 @@ from obs_agent.cache_readiness import model_family  # noqa: E402
 from obs_agent.config import MODEL_RESOLUTION, resolve_model  # noqa: E402
 
 _SOURCES = {
-    "claude": fm.SourceModel("claude-opus-5-5[1m]", "high", "route"),
+    "claude": fm.SourceModel("claude-opus-5-6[1m]", "high", "route"),
     "gpt": fm.SourceModel("gpt-6.1-terra", "medium", "route"),
     "local": fm.SourceModel("local-sparks-glm-5.3-flash-uncensored", None, "jsonl"),
     "gemini": fm.SourceModel("gemini-4-hydrogen", None, "jsonl"),
@@ -149,11 +149,11 @@ def test_every_alias_is_classified_after_resolution(alias, source_family):
 
 def test_alias_of_source_model_counts_as_same_and_keeps_source_suffix():
     src = _SOURCES["claude"]
-    assert fm.choose("opus", src, source_label="s") == ("claude-opus-5-5[1m]", True)
-    assert fm.choose("claude", src, source_label="s") == ("claude-opus-5-5[1m]", True)
-    assert fm.choose("opus[1m]", src, source_label="s") == ("claude-opus-5-5[1m]", True)
-    assert fm.choose("opus[200k]", src, source_label="s") == ("claude-opus-5-5[200k]", False)
-    assert fm.choose("sonnet", src, source_label="s") == ("claude-sonnet-5-5", False)
+    assert fm.choose("opus", src, source_label="s") == ("claude-opus-5-6[1m]", True)
+    assert fm.choose("claude", src, source_label="s") == ("claude-opus-5-6[1m]", True)
+    assert fm.choose("opus[1m]", src, source_label="s") == ("claude-opus-5-6[1m]", True)
+    assert fm.choose("opus[200k]", src, source_label="s") == ("claude-opus-5-6[200k]", False)
+    assert fm.choose("sonnet", src, source_label="s") == ("claude-sonnet-5-6", False)
     assert fm.choose("terra", _SOURCES["gpt"], source_label="s") == ("gpt-6.1-terra", True)
     assert fm.choose("glm", _SOURCES["local"], source_label="s") == ("local-sparks-glm-5.3-flash-uncensored", True)
     assert fm.choose("ds", _SOURCES["local"], source_label="s") == ("local-sparks-deepseek-v4.1-flash-1017", False)
@@ -161,15 +161,15 @@ def test_alias_of_source_model_counts_as_same_and_keeps_source_suffix():
 
 def test_review_repro_sol_from_opus_is_refused():
     with pytest.raises(fm.ForkModelError, match=r"model sol \(gpt-6.2-sol\) \(family gpt\)"):
-        fm.choose("sol", fm.SourceModel("claude-opus-5-5[1m]", "high", "route"), source_label="s")
+        fm.choose("sol", fm.SourceModel("claude-opus-5-6[1m]", "high", "route"), source_label="s")
 
 
 async def test_alias_fork_on_own_head_inherits_effort(config, tmp_path):
     bot, launcher = _bot(config)
-    kw = await _launch(bot, launcher, _jsonl(tmp_path / "opus.jsonl", "claude-opus-5-5"), model="opus")
-    assert kw["model"] == "claude-opus-5-5" and kw["effort"] == "auto"
+    kw = await _launch(bot, launcher, _jsonl(tmp_path / "opus.jsonl", "claude-opus-5-6"), model="opus")
+    assert kw["model"] == "claude-opus-5-6" and kw["effort"] == "auto"
     with pytest.raises(fm.ForkModelError, match="family claude.*family gpt"):
-        await _launch(bot, launcher, _jsonl(tmp_path / "o2.jsonl", "claude-opus-5-5"), model="sol")
+        await _launch(bot, launcher, _jsonl(tmp_path / "o2.jsonl", "claude-opus-5-6"), model="sol")
 
 
 def test_unclassifiable_model_fails_closed():
