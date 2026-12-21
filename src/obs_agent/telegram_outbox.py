@@ -12,6 +12,7 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
+from telegram import ReplyParameters
 from telegram.error import BadRequest, Forbidden, RetryAfter
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,10 @@ class Outbox:
         self.inflight = Counter()
         self.confirmations = {}
         self.priority_calls = {}  # route -> (generation, head-start deadline)
+        # Reply anchors a sender could not address in a forum topic. Memory
+        # only: a restart simply tries the topic root again.
+        self.dead_anchors = {}  # route -> {sender: {message ids}}
+        self.anchor_rounds = Counter()  # route -> consecutive rounds without any anchor
         self.next_report = 0
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS telegram_outbox (
@@ -107,6 +112,9 @@ class Outbox:
         # Chat zero, as in the send budget, is the cross-chat counter.
         self.foreground_streak = self.chat_streak.pop(0, 0)
         self.slots = {(r[0], r[1]): r[2] for r in self.db.execute('SELECT * FROM telegram_send_slot')}
+        # Pacing deadlines alone, without quarantines (memory; after a restart
+        # a topic create can at worst follow a message without the gap).
+        self.paced = {}
         # A successful deletion doesn't make this sender safe for the next row.
         self.db.execute('DELETE FROM telegram_topic_quarantine WHERE until<=?', (now,))
         for sender, chat, topic, until in self.db.execute('SELECT * FROM telegram_topic_quarantine'):
@@ -230,8 +238,59 @@ class Outbox:
                         'WHERE chat=? AND topic=? AND sent IS NULL AND failed IS NULL',
                         (route.chat_id, route.thread_id or 0))
 
+    def anchor(self, route, sender, reply=None):
+        """The message a forum-topic send must reply to, or None.
+
+        A send that names only message_thread_id can land in General when
+        the sender still holds a deleted topic. A required reply to a message
+        inside the topic fails closed instead. Use the requested reply, else
+        the topic root, else this sender's own latest receipt there (one
+        only: every probe spends this bot's per-chat pacing slot). A
+        missing anchor is never a topic-deletion vote: only 'thread not found'
+        is, and it still needs the full rounds and rechecks.
+        """
+        if reply or route.thread_id is None:
+            return reply
+        dead = self.dead_anchors.get(route, {}).get(sender, ())
+        if route.thread_id not in dead:
+            return route.thread_id
+        for (mid,) in self.db.execute(
+                'SELECT sent FROM telegram_outbox WHERE chat=? AND topic=? AND receipt_sender=? AND sent>? '
+                'ORDER BY seq DESC LIMIT 1', (route.chat_id, route.thread_id, sender, route.thread_id)):
+            if mid not in dead:
+                return mid
+        return None
+
+    @staticmethod
+    def reply_kwargs(route, anchor):
+        if anchor is None:
+            return {}
+        if route.thread_id is None:
+            return dict(reply_to_message_id=anchor)
+        return dict(reply_parameters=ReplyParameters(message_id=anchor, allow_sending_without_reply=False))
+
+    def anchor_missing(self, route, sender, anchor):
+        self.dead_anchors.setdefault(route, {}).setdefault(sender, set()).add(anchor)
+        logger.warning('outbox reply anchor missing route=%s sender=%d anchor=%s', route, sender, anchor)
+
+    def anchor_round(self, route):
+        # No sender has an anchor. Forget them, then try the root again after
+        # a backoff: Telegram reports a deleted thread itself within about a
+        # minute, and a live topic is never published unanchored.
+        self.dead_anchors.pop(route, None)
+        n = self.anchor_rounds[route]
+        self.anchor_rounds[route] += 1
+        delay = min(15, 3 * 2 ** n) if n < 10 else 60
+        logger.warning('outbox no reply anchor route=%s round=%d retry_in=%d', route, n + 1, delay)
+        return delay
+
+    def anchored(self, route):
+        self.anchor_rounds.pop(route, None)
+
     def retire(self, route):
         self.busy_author.pop(route, None)
+        self.dead_anchors.pop(route, None)
+        self.anchor_rounds.pop(route, None)
         self.finish(route)
         self.db.execute("UPDATE telegram_outbox SET failed='route retired' WHERE chat=? AND topic=? "
                         'AND sent IS NULL AND failed IS NULL', (route.chat_id, route.thread_id or 0))
@@ -252,9 +311,26 @@ class Outbox:
         return max(self.slots.get((sender, 0), 0), self.slots.get((sender, chat), 0))
 
     def reserve(self, sender, chat, now):
+        until = now + max(self.interval, 3.01 if chat < 0 else 1.01)
         with self.store.transaction():
             self._slot(sender, 0, now + 0.035)
-            self._slot(sender, chat, now + max(self.interval, 3.01 if chat < 0 else 1.01))
+            self._slot(sender, chat, until)
+        self.paced[sender, chat] = max(until, self.paced.get((sender, chat), 0))
+
+    def book(self, sender, chat, now):
+        """Claim this bot's next per-chat pacing slot for a call that cannot
+        race the scheduler for it (a topic create posts a service message).
+
+        Pacing only: a message quarantine of this bot in the chat (after a
+        permission refusal) does not apply to topic lifecycle calls. Returns
+        the start time; the caller still charges the bot-wide slot then."""
+        start = max(now, self.paced.get((sender, chat), 0))
+        until = start + max(self.interval, 3.01 if chat < 0 else 1.01)
+        with self.store.transaction():
+            self._slot(sender, chat, until)
+        self.paced[sender, chat] = until
+        self.wake.set()
+        return start
 
     def flood(self, sender, seconds):
         if hasattr(seconds, 'total_seconds'):
@@ -484,6 +560,16 @@ class Outbox:
                 continue
             tried = row["tried"].split(",")
             candidates = [b for b in bots if str(self.sender_id(b)) not in tried]
+            if candidates and route in self.dead_anchors:
+                reply = self.resolve(route, row['reply'])
+                candidates = [b for b in candidates if self.anchor(route, self.sender_id(b), reply) is not None]
+                if not candidates:
+                    # Some senders lack an anchor: never a deletion round,
+                    # even when the others already voted.
+                    due = now + self.anchor_round(route)
+                    self.db.execute("UPDATE telegram_outbox SET tried='',due=? WHERE seq=?", (due, row['seq']))
+                    earliest = min(earliest or due, due)
+                    continue
             if not candidates:
                 if len(bots) != len(pool):
                     # A bot which posted outside the topic didn't report it
@@ -601,6 +687,7 @@ class Outbox:
     async def _deliver(self, route, row, bot, sender, *, has_peer=False):
         seq = row['seq']
         charged = False
+        anchor = None
         try:
             reply = self.resolve(route, row['reply'])
             message_id, author = self.receipts.get(seq, (row['confirmed'], row['receipt_sender']))
@@ -609,6 +696,9 @@ class Outbox:
                 # creation. Recheck and charge immediately before actual I/O.
                 now = time.time()
                 if self.available(sender, route.chat_id) > now:
+                    return
+                anchor = self.anchor(route, sender, reply)
+                if anchor is None and route.thread_id is not None:
                     return
                 chat = route.chat_id
                 streak = min(8, self.chat_streak[chat]+1) if row["urgent"] else 0
@@ -649,11 +739,12 @@ class Outbox:
                 sent = await bot.send_message(chat_id=route.chat_id, message_thread_id=route.thread_id,
                                               text=row['body'], parse_mode=row['mode'],
                                               disable_web_page_preview=True, disable_notification=bool(row['silent']),
-                                              reply_to_message_id=reply)
+                                              **self.reply_kwargs(route, anchor))
                 message_id = sent.message_id
                 if not isinstance(message_id, int) or message_id <= 0:
                     raise ValueError('unconfirmed Telegram message')
                 await self.check_destination(route, bot, sent)
+                self.anchored(route)
                 author = sender
                 self.receipts[seq] = message_id, author
             if row['confirmed'] is None:
@@ -685,7 +776,12 @@ class Outbox:
             return
         except (BadRequest, Forbidden) as exc:
             reason = str(exc).lower()
-            if row['reply'] and ('message to be replied not found' in reason or 'reply message not found' in reason):
+            replied = 'message to be replied not found' in reason or 'reply message not found' in reason
+            if replied and anchor is not None and anchor != reply:
+                # The topic root or an own receipt is gone. Try another anchor
+                # or sender; this is not evidence that the topic is.
+                self.anchor_missing(route, sender, anchor)
+            elif row['reply'] and replied:
                 # A non-author's rejection does not invalidate the anchor if
                 # its author became available while the request was in flight.
                 origin = self._reply_author(row)
