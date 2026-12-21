@@ -13,9 +13,12 @@ class QueuedMessage:
     telegram_message_id: int | None = None
     reply_to_message_id: int | None = None
     direct_human: bool = False
+    callback_id: str | None = None
     # vault-b22t.5: (team, agent, fingerprint) of the teammate message a notice
     # announces; carried across restarts so it is not announced twice.
     inbox_key: tuple[str, str, str] | None = None
+    # Display metadata only. Never concatenate this into the model prompt.
+    teammate: tuple[str, str, str] | None = None
 
     @property
     def is_human(self) -> bool:
@@ -39,7 +42,9 @@ def first_routing_group(items: list[QueuedMessage]) -> tuple[list[QueuedMessage]
     for index, item in enumerate(items[1:], 1):
         if item.reply_to_message_id != target:
             return items[:index], items[index:]
-    return items, []
+    # Callers release ownership by deleting this prefix in place. Keep
+    # the submitted items alive for the delivery receipt and callbacks.
+    return list(items), []
 
 
 def queued_texts(items: list[QueuedMessage | str]) -> list[str]:

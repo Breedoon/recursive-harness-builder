@@ -1600,7 +1600,7 @@ def create_obs_tools(
         recipient = str(args.get("recipient", "")).strip()
         raw_content = str(args.get("content", ""))
         content = raw_content.strip()
-        summary = str(args.get("summary", "")).strip() or None
+        summary = str(args.get("summary") or "").strip() or None
         sender = str(args.get("sender", "")).strip() or (
             bootstrap.agent_name if bootstrap is not None and bootstrap.agent_name else "obs-worker"
         )
@@ -1611,6 +1611,14 @@ def create_obs_tools(
             if bootstrap is not None and bootstrap.root_team_key
             else ""
         ) or None
+        # A caller may use an alias for replies. Preserve that label and
+        # record the actual sender separately for delayed display.
+        env = hook_state.sdk_env_overrides if hook_state is not None else {}
+        sender_team = sender_team or env.get("CLAUDE_CODE_TEAM_NAME", "").strip() or None
+        sender_agent = (
+            (bootstrap.agent_name if bootstrap is not None else None)
+            or env.get("CLAUDE_CODE_AGENT_NAME", "").strip() or None
+        )
         # Backend-only optional reply flags stay accepted for internal callers,
         # but they are intentionally omitted from the MCP schema so agents cannot set them.
         # Use _coerce_bool_arg to handle string "false" correctly (bool("false") is True).
@@ -1792,6 +1800,9 @@ def create_obs_tools(
             message: dict[str, Any] = {
                 "from": sender,
                 **({"from_team": sender_team} if sender_team else {}),
+                # Keep the caller's reply alias in "from". Polling can still
+                # attribute a notice to the agent that actually sent it.
+                **({"from_agent": sender_agent} if sender_agent and sender_agent != sender else {}),
                 "text": content,
                 "summary": summary or "",
                 "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -1853,6 +1864,9 @@ def create_obs_tools(
                     "sender": sender,
                     "content": content,
                     "summary": summary,
+                    "_inbox_timestamp": message["timestamp"],
+                    "_prior_unread": reversed(entries),
+                    "_sender_agent": sender_agent,
                     "_direct_send": True,
                 }
                 if sender_team:

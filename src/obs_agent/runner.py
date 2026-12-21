@@ -109,12 +109,17 @@ class TurnEndEvent:
 
 
 @dataclass
+class ResponseEndEvent:
+    """One submitted prompt has finished, before any queued continuation."""
+
+
+@dataclass
 class DoneEvent:
     """Signals the end of the response stream."""
     pass
 
 
-RunnerEvent = TextEvent | StatusEvent | TurnEndEvent | DoneEvent
+RunnerEvent = TextEvent | StatusEvent | TurnEndEvent | ResponseEndEvent | DoneEvent
 
 
 class SilentResponseError(RuntimeError):
@@ -354,9 +359,14 @@ class ConversationRunner:
         pending_messages: list[QueuedMessage | str] | None = None,
         direct_human: bool = False,
         spark_night_role: str | None = None,
+        record_submission=None,
+        reconcile_submission=None,
     ) -> None:
         self._direct_human = direct_human
         self._spark_night_role = spark_night_role
+        self._record_submission = record_submission
+        self._reconcile_submission = reconcile_submission
+        self._native_submission = None
         self._session_mgr = session_manager
         self._hook_state = hook_state
         self._config = config
@@ -504,6 +514,21 @@ class ConversationRunner:
                 error_text=error_text,
             )
 
+    async def _submit_recovery(self, fallback: str) -> None:
+        """The old client has disconnected. Only retry a proven missing native row."""
+        attempt = self._native_submission
+        if attempt and self._reconcile_submission:
+            sid, row, keys, prompt, items = attempt
+            if sid and sid == self._session_mgr.session_id:
+                absent = self._reconcile_submission(keys, sid)
+                if all((key, row) in absent for key in keys):
+                    # One SDK user envelope, possibly containing several callbacks.
+                    # Its first write has no complete row. Give this retry a new
+                    # receipt UUID, preserving all queue metadata and input order.
+                    await self._submit(prompt, items)
+                    return
+        await self._submit(fallback)
+
     async def _stream_or_reconnect(
         self, retry_prompt: str,
     ) -> AsyncIterator[RunnerEvent]:
@@ -516,9 +541,15 @@ class ConversationRunner:
         session_id yet), falls back to a fresh session via disconnect +
         get_client.  If the retry also fails the exception propagates.
         """
+        saw_answer = False
         try:
             async for event in self._stream_response():
+                if isinstance(event, TextEvent) and event.text.strip():
+                    saw_answer = True
                 yield event
+            if self._native_submission and not saw_answer and self._last_result_message is None:
+                # The SDK can also end iteration at EOF without a ProcessError.
+                raise ConnectionError("Native response ended before the result")
         except Exception as exc:
             if self._hook_state.compaction_intercepted:
                 # The interrupted about-to-compact turn ended abnormally. Do not
@@ -552,17 +583,20 @@ class ConversationRunner:
                 except Exception:
                     logger.error("Fresh session also failed", exc_info=True)
                     raise exc from None
-            await self._submit(f"(System: {retry_prompt})")
+            if (self._hook_state.stop_requested_at is not None
+                    or (self._native_submission and not self._queue_delivery_enabled())):
+                return
+            await self._submit_recovery(f"(System: {retry_prompt})")
             self._sync_session_id_from_client()
             async for event in self._stream_response():
                 yield event
 
-    async def _query_or_reconnect(self, prompt: str) -> bool:
+    async def _query_or_reconnect(self, prompt: str, items: list[QueuedMessage]) -> bool:
         """Hand off queued input, rechecking pause after reconnect awaits."""
         if not self._queue_delivery_enabled():
             return False
         try:
-            await self._submit(prompt)
+            await self._submit(prompt, items)
             self._sync_session_id_from_client()
         except Exception as exc:
             if not _is_recoverable(exc):
@@ -587,7 +621,7 @@ class ConversationRunner:
                     raise exc from None
             if not self._queue_delivery_enabled():
                 return False
-            await self._submit(prompt)
+            await self._submit(prompt, items)
             self._sync_session_id_from_client()
         return True
 
@@ -607,7 +641,12 @@ class ConversationRunner:
             retry_query = original_prompt
         self._client = await self._session_mgr.get_client()
         self._sync_session_id_from_client()
-        await self._submit(retry_query)
+        if self._hook_state.stop_requested_at is not None:
+            return "stopped"
+        if recovered is None:
+            await self._submit_recovery(retry_query)
+        else:
+            await self._submit(retry_query)
         self._sync_session_id_from_client()
         return "forked" if recovered is not None else "reconnected"
 
@@ -766,6 +805,8 @@ class ConversationRunner:
                 stage,
             )
             recovery_mode = await self._retry_after_silent_response(original_prompt)
+            if recovery_mode == "stopped":
+                return
             logger.warning(
                 "Retrying %s after silent response via %s recovery",
                 stage,
@@ -837,9 +878,27 @@ class ConversationRunner:
         self._session_mgr.touch()
         yield DoneEvent()
 
-    async def _submit(self, prompt: str) -> None:
+    async def _submit(self, prompt: str, items=()) -> None:
         """Send one ordinary query; a new query starts a new tool wave."""
         self._hook_state.soft_queue_boundary = False
+        self._native_submission = None
+        keys = tuple(item.callback_id for item in items if item.callback_id)
+        if keys and self._record_submission:
+            from claude_agent_sdk import ClaudeSDKClient
+            if isinstance(self._client, ClaudeSDKClient):
+                import uuid
+                self._sync_session_id_from_client()
+                row_id = str(uuid.uuid4())
+                sid = self._session_mgr.session_id
+                self._record_submission(keys, sid, row_id)
+                self._native_submission = (sid, row_id, keys, prompt, tuple(items))
+
+                async def envelope():
+                    yield {"type": "user", "message": {"role": "user", "content": prompt},
+                           "parent_tool_use_id": None, "session_id": "default", "uuid": row_id}
+
+                await self._client.query(envelope())
+                return
         await self._client.query(prompt)
 
     def _queue_delivery_enabled(self) -> bool:
@@ -847,7 +906,7 @@ class ConversationRunner:
 
     async def _run_turn(self, user_message: str) -> AsyncIterator[RunnerEvent]:
         # 1. Keep ownership until the canonical initial query is accepted.
-        pending = list(self._pending_messages) if self._queue_delivery_enabled() else []
+        pending, _ = first_routing_group(self._pending_messages) if self._queue_delivery_enabled() else ([], [])
         had_pending = bool(pending)
         pending_count = len(pending)
         actual_message = user_message
@@ -888,7 +947,7 @@ class ConversationRunner:
         actual_message = self._session_mgr.prepare_user_message(actual_message)
 
         try:
-            await self._submit(actual_message)
+            await self._submit(actual_message, pending)
             self._sync_session_id_from_client()
         except Exception as exc:
             if not _is_recoverable(exc):
@@ -899,7 +958,7 @@ class ConversationRunner:
             self._sync_session_id_from_client()
             if had_pending and not self._queue_delivery_enabled():
                 return
-            await self._submit(actual_message)
+            await self._submit(actual_message, pending)
             self._sync_session_id_from_client()
 
         if had_pending:
@@ -909,6 +968,8 @@ class ConversationRunner:
                 summary="queued message delivered",
                 count=pending_count,
                 messages=queued_texts(pending),
+                callback_ids=tuple(m.callback_id for m in pending if m.callback_id),
+                teammates=tuple(m.teammate for m in pending if m.teammate is not None),
                 direct_human=any(message.direct_human for message in pending),
             )
 
@@ -919,6 +980,7 @@ class ConversationRunner:
             stage="initial response",
         ):
             yield event
+        yield ResponseEndEvent()
 
         if self._last_message is not None:
             log_result(self._last_message, label="conversation")
@@ -941,20 +1003,13 @@ class ConversationRunner:
                     # or reset); nothing to continue with.
                     state.soft_queue_boundary = False
                 break
-            if soft:
-                # Hand over the plain messages at the head; a reply to a
-                # specific message waits for the turn's end (hooks.soft_input_waiting).
-                group, remainder = first_routing_group(batch)
-                if group[0].reply_to_message_id is not None:
-                    # Only after a drain-and-refill race; the adapter routes it.
-                    state.soft_queue_boundary = False
-                    self._pending_messages.extend(batch)
-                    break
-            else:
-                group, remainder = batch, []
-                if batch[-1].reply_to_message_id is not None:
-                    self._pending_messages.extend(batch)
-                    break
+            # A reply starts a separate routing group, even when followed
+            # by ordinary input. Only the adapter may choose its fork point.
+            group, remainder = first_routing_group(batch)
+            if group[0].reply_to_message_id is not None:
+                state.soft_queue_boundary = False
+                self._pending_messages.extend(batch)
+                break
             self._pending_messages.extend(group)
             for item in remainder:
                 state.message_queue.put_nowait(item)
@@ -974,7 +1029,7 @@ class ConversationRunner:
             )
 
             self._session_mgr.set_turn_foreground(all(message.direct_human for message in group))
-            if not await self._query_or_reconnect(continuation_prompt):
+            if not await self._query_or_reconnect(continuation_prompt, group):
                 break
             del self._pending_messages[:len(group)]
             yield StatusEvent(
@@ -982,6 +1037,8 @@ class ConversationRunner:
                 summary="queued message delivered",
                 count=len(group),
                 messages=queued_texts(group),
+                callback_ids=tuple(m.callback_id for m in group if m.callback_id),
+                teammates=tuple(m.teammate for m in group if m.teammate is not None),
                 direct_human=any(message.direct_human for message in group),
             )
 
@@ -991,6 +1048,7 @@ class ConversationRunner:
                 stage="queued continuation",
             ):
                 yield event
+            yield ResponseEndEvent()
             self._refresh_last_result_data()
 
         # 5. Background fork wait loop
@@ -1032,8 +1090,11 @@ class ConversationRunner:
             bg_remaining = _drain_queue(self._hook_state.message_queue)
             if not bg_remaining:
                 continue
+            bg_remaining, remainder = first_routing_group(bg_remaining)
             self._pending_messages.extend(bg_remaining)
-            if bg_remaining[-1].reply_to_message_id is not None:
+            for item in remainder:
+                self._hook_state.message_queue.put_nowait(item)
+            if bg_remaining[0].reply_to_message_id is not None:
                 break
 
             human = any(m.is_human for m in bg_remaining)
@@ -1048,7 +1109,7 @@ class ConversationRunner:
 
             self._session_mgr.set_turn_foreground(
                 (soft or human) and all(message.direct_human for message in bg_remaining))
-            if not await self._query_or_reconnect(bg_prompt):
+            if not await self._query_or_reconnect(bg_prompt, bg_remaining):
                 break
             del self._pending_messages[:len(bg_remaining)]
             yield StatusEvent(
@@ -1056,6 +1117,8 @@ class ConversationRunner:
                 summary="background fork result delivered",
                 count=len(bg_remaining),
                 messages=queued_texts(bg_remaining),
+                callback_ids=tuple(m.callback_id for m in bg_remaining if m.callback_id),
+                teammates=tuple(m.teammate for m in bg_remaining if m.teammate is not None),
                 direct_human=any(message.direct_human for message in bg_remaining),
             )
 
@@ -1065,4 +1128,5 @@ class ConversationRunner:
                 stage="background result continuation",
             ):
                 yield event
+            yield ResponseEndEvent()
             self._refresh_last_result_data()
