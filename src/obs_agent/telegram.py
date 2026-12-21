@@ -12926,7 +12926,7 @@ class TelegramBot:
                                 logger.debug("Failed to send queued-delivery marker", exc_info=True)
                     if isinstance(event, TextEvent) and event.text:
                         captured_text_parts.append(event.text)
-                        if event.role == "assistant" and event.text.strip():
+                        if event.role == "assistant":
                             answer_blocks.append((event.msg_seq, event.text))
                         elif event.role != "user" and event.text.strip():
                             other_text_parts.append(event.text)
@@ -13415,8 +13415,9 @@ class TelegramBot:
         # The last assistant message's own text blocks: what a parent's task notice carries.
         # User-role blocks (skill texts, compaction summaries) and error placeholders are not answers.
         answer_text = ""
-        if answer_blocks:
-            last_seq = answer_blocks[-1][0]
+        if any(text.strip() for _, text in answer_blocks):
+            # The last assistant message that has text; its whitespace-only blocks stay in place.
+            last_seq = next(seq for seq, text in reversed(answer_blocks) if text.strip())
             answer_text = "\n".join(text for seq, text in answer_blocks if seq == last_seq).strip("\n")
         else:
             answer_text = "\n".join(other_text_parts)

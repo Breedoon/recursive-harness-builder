@@ -499,8 +499,10 @@ class TestTelegramMessageFlow:
             TurnEndEvent(jsonl_uuid="u1", message_role="assistant", has_text=True),
             TextEvent(text="This session is being continued from a previous conversation: SUMMARY", role="user", msg_seq=3),
             TextEvent(text="    final part one", role="assistant", msg_seq=4),
+            TextEvent(text="   ", role="assistant", msg_seq=4),
             TextEvent(text="final part two", role="assistant", msg_seq=4),
             TurnEndEvent(jsonl_uuid="u2", message_role="assistant", has_text=True),
+            TextEvent(text="  ", role="assistant", msg_seq=6),
             TextEvent(text="Request failed placeholder", role=None, msg_seq=5),
             DoneEvent(),
         ]
@@ -530,7 +532,7 @@ class TestTelegramMessageFlow:
             ctx.bot.send_message = AsyncMock(side_effect=send_side_effect)
             await bot.handle_message(_make_update("test"), ctx)
 
-        assert seen["owed"] == "    final part one\nfinal part two"
+        assert seen["owed"] == "    final part one\n   \nfinal part two"
 
     async def test_assistant_messages_are_mapped_to_jsonl_uuid(self, config):
         bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
