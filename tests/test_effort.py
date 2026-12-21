@@ -75,7 +75,7 @@ def test_config_env_supports_per_model_defaults(monkeypatch):
     monkeypatch.setenv("OBS_MODEL_EFFORT_LEVELS", '{"terra":"max","sonnet[200k]":"low"}')
     config = OBSConfig.from_env()
     assert config.effort_level == "high"
-    assert config.model_effort_levels == {"gpt-6.1-terra": "max", "claude-sonnet-5-5": "low"}
+    assert config.model_effort_levels == {"gpt-6.1-terra": "max", "claude-sonnet-5-6": "low"}
     manager = SessionManager(config=config)
     assert manager.effective_effort == "high"
     manager.effort_override = "auto"
