@@ -1481,7 +1481,7 @@ class TelegramBot:
         async with self._outbox.confirmation(op.route):
             return await self._send_confirmed(op)
 
-    async def _send_confirmed(self, op: _TransportSendOp):
+    async def _send_confirmed(self, op: _TransportSendOp, *, recheck: bool = False):
         pool = self._sender_candidates(fallback_bot=op.fallback_bot, chat_id=op.route.chat_id)
         if not pool:
             raise RuntimeError("No Telegram sender bot available")
@@ -1497,6 +1497,11 @@ class TelegramBot:
                 unavailable = TelegramError("sender excluded after wrong-topic delivery")
             candidates.sort(key=lambda bot: self._outbox.available(self._outbox.sender_id(bot), op.route.chat_id))
             for sender_number, candidate in enumerate(candidates, start=1):
+                if topic_missing_exc is not None and not recheck:
+                    # Wait once per logical send, before reserving any peer
+                    # slot. Other topics keep both bots during this interval.
+                    await asyncio.sleep(Outbox.MISSING_PEER_GRACE)
+                    recheck = True
                 if topic_missing_exc is not None and self._outbox.available(
                     self._outbox.sender_id(candidate), op.route.chat_id,
                 ) > time.time() + 3.1:
@@ -1759,7 +1764,7 @@ class TelegramBot:
                     return await self._send_confirmed(_TransportSendOp(
                         route, text, disable_notification, parse_mode, reply_to_message_id,
                         fallback_bot, max_attempts,
-                    ))
+                    ), recheck=check > 0)
                 except _TopicDeletedError:
                     if check < len(confirm_delays):
                         delay = float(confirm_delays[check])

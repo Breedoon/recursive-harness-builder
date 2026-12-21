@@ -29,6 +29,10 @@ class WrongTopic(BadRequest):
 
 
 class Outbox:
+    # A peer can still post to General just after another bot sees a topic
+    # disappear. Use the longer deletion recheck interval before handing off.
+    MISSING_PEER_GRACE = 10.0
+
     def __init__(self, store, route_type, acknowledge, topic_lost, senders, interval):
         self.store = store
         self.db = store._require_conn()
@@ -535,7 +539,8 @@ class Outbox:
                 self.priority_calls[route] = row["urgent"], now + 0.35
             self.busy_author.pop(route, None)
             self.dispatching.add(sender)
-            self.active[route] = asyncio.create_task(self._deliver(route, row, bot, sender))
+            self.active[route] = asyncio.create_task(
+                self._deliver(route, row, bot, sender, has_peer=len(bots) > 1))
             # The task wakes us immediately on reservation, before network
             # I/O. Re-rank then, even when two senders are ready together.
             break
@@ -593,7 +598,7 @@ class Outbox:
         logger.warning('outbox retry seq=%d attempt=%d delay=%.2f error=%s',
                        row['seq'], row['attempts'] + 1, delay, type(error).__name__)
 
-    async def _deliver(self, route, row, bot, sender):
+    async def _deliver(self, route, row, bot, sender, *, has_peer=False):
         seq = row['seq']
         charged = False
         try:
@@ -701,7 +706,12 @@ class Outbox:
                 self.quarantine(bot, route.chat_id)
                 self._retry(row, exc, 0)
             elif any(t in reason for t in ('message thread not found', 'topic_deleted', 'topic_closed')):
-                self.db.execute("UPDATE telegram_outbox SET tried=tried||?||',' WHERE seq=?", (str(sender), seq))
+                # Persist the first dissent and its deadline together: a
+                # process cut must not release the text to a stale peer.
+                defer = has_peer and not row['tried'] and not row['missing']
+                due = time.time() + self.MISSING_PEER_GRACE if defer else 0
+                self.db.execute("UPDATE telegram_outbox SET tried=tried||?||',',due=? WHERE seq=?",
+                                (str(sender), due, seq))
             else:
                 self.db.execute('UPDATE telegram_outbox SET failed=? WHERE seq=?', (type(exc).__name__, seq))
                 logger.error('outbox rejected seq=%d route=%s error=%s', seq, route, type(exc).__name__)
