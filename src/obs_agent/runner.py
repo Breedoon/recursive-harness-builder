@@ -376,6 +376,7 @@ class ConversationRunner:
         self._last_result_message = None  # latest ResultMessage-like payload
         self._last_assistant_usage: dict | None = None  # latest assistant step usage
         self._last_assistant_uuid: str | None = None
+        self._msg_seq = 0  # monotonic across every stream of this runner (TextEvent.msg_seq)
 
     def _refresh_last_result_data(self) -> None:
         """Refresh hook_state.last_result_data from the latest SDK result-like message."""
@@ -421,10 +422,10 @@ class ConversationRunner:
 
         Updates ``self._last_message`` for each message received.
         """
-        msg_seq = 0
         async for message in self._client.receive_response():
             self._last_message = message
-            msg_seq += 1
+            self._msg_seq += 1
+            msg_seq = self._msg_seq
             raw_uuid = getattr(message, "_raw_uuid", None)
             message_role = _message_role(message)
             has_text = False

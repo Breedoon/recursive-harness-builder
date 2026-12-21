@@ -301,12 +301,13 @@ _NOTICE_RESULT_MAX_CHARS = 8000
 
 
 def _cap_notice_result(text: str) -> str:
-    """At most about 8k characters once XML-escaped (the notice escapes it), with a visible marker."""
-    if len(text) <= _NOTICE_RESULT_MAX_CHARS and len(html.escape(text)) <= _NOTICE_RESULT_MAX_CHARS * 2:
+    """At most 8000 characters once XML-escaped (the notice escapes it), marker included."""
+    if len(html.escape(text)) <= _NOTICE_RESULT_MAX_CHARS:
         return text
-    cut = text[:_NOTICE_RESULT_MAX_CHARS]
-    while len(html.escape(cut)) > _NOTICE_RESULT_MAX_CHARS * 2:
-        cut = cut[: int(len(cut) * 0.8)]
+    budget = _NOTICE_RESULT_MAX_CHARS - 100  # room for the marker
+    cut = text[:budget]
+    while len(html.escape(cut)) > budget:
+        cut = cut[: int(len(cut) * 0.9)]
     return f"{cut}\n[… truncated: {len(text) - len(cut)} more characters; see the full transcript]"
 
 
@@ -12656,6 +12657,7 @@ class TelegramBot:
         interrupt_discarded_count: int | None = None
         captured_text_parts: list[str] = []
         answer_blocks: list[tuple[int, str]] = []
+        other_text_parts: list[str] = []  # error placeholders and role-less text, never user-role
         last_answer_text = ""
         notification_preview = ""
         completion_notifies = direct_human
@@ -12926,6 +12928,8 @@ class TelegramBot:
                         captured_text_parts.append(event.text)
                         if event.role == "assistant" and event.text.strip():
                             answer_blocks.append((event.msg_seq, event.text.strip()))
+                        elif event.role != "user" and event.text.strip():
+                            other_text_parts.append(event.text.strip())
                     turn_items.append(event)
                     continue
 
@@ -13412,12 +13416,10 @@ class TelegramBot:
         # User-role blocks (skill texts, compaction summaries) and error placeholders are not answers.
         answer_text = ""
         if answer_blocks:
-            tail = []
-            for seq, text in reversed(answer_blocks):
-                if tail and seq != answer_blocks[-1][0]:
-                    break
-                tail.append(text)
-            answer_text = "\n".join(reversed(tail))
+            last_seq = answer_blocks[-1][0]
+            answer_text = "\n".join(text for seq, text in answer_blocks if seq == last_seq)
+        else:
+            answer_text = "\n".join(other_text_parts)
         limit_now = time.time()
         hold_until = self._note_route_credit_limit(
             route=state.route,
@@ -13430,7 +13432,7 @@ class TelegramBot:
         try:
             called_back = self._fire_owed_route_callbacks(
                 state,
-                assistant_text=answer_text or assistant_text,
+                assistant_text=answer_text,
                 failed=failed,
                 error_text=error_text,
                 fork_turn_task_id=fork_turn_task_id,
@@ -13440,7 +13442,7 @@ class TelegramBot:
         try:
             self._fire_interim_launcher_callback(
                 state,
-                assistant_text=answer_text or assistant_text,
+                assistant_text=answer_text,
                 failed=failed,
                 error_text=error_text,
                 fork_turn_task_id=fork_turn_task_id,
@@ -17396,7 +17398,7 @@ class TelegramBot:
                         outcome = await outcome_coro
                 finally:
                     _FORK_TURN_TASK_ID.reset(fork_turn_token)
-            record.result_text = (outcome.answer_text or outcome.assistant_text) or None
+            record.result_text = outcome.answer_text or None
             if record.terminal_request:
                 record.status = record.terminal_request
             elif outcome.failed:

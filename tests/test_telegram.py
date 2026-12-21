@@ -443,14 +443,53 @@ class TestTelegramMessageFlow:
             result_text="x" * 20000,
         )
         xml = bot._build_fork_task_notification_xml(record)
-        assert "x" * 8000 in xml and "x" * 8001 not in xml
-        assert "truncated: 12000 more characters" in xml
+        assert "x" * 7000 in xml and "x" * 8001 not in xml
+        assert "more characters; see the full transcript" in xml
         record.result_text = "&" * 20000  # escaping must not multiply the notice
         xml = bot._build_fork_task_notification_xml(record)
-        assert len(xml) < 20000 and "truncated:" in xml
+        result = xml.split("<result>")[1].split("</result>")[0]
+        assert len(result) <= 8100 and "truncated:" in result
         record.result_text = "short answer"
         xml = bot._build_fork_task_notification_xml(record)
         assert "short answer" in xml and "truncated" not in xml
+
+    async def test_run_result_for_parent_without_assistant_text_keeps_errors_but_not_user_blocks(self, config):
+        bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
+        events = [
+            TextEvent(text="Base directory for this skill: SKILL TEXT", role="user", msg_seq=1),
+            TextEvent(text="Request failed placeholder", role=None, msg_seq=2),
+            DoneEvent(),
+        ]
+        seen = await self._owed_text_for(bot, events)
+        assert seen == "Request failed placeholder"
+
+    async def _owed_text_for(self, bot, events):
+        seen = {}
+
+        def spy(state, *, assistant_text, **kwargs):
+            seen["owed"] = assistant_text
+            return set()
+
+        async def send_side_effect(**kwargs):
+            message = MagicMock()
+            message.message_id = 201
+            return message
+
+        with patch("obs_agent.telegram.ConversationRunner") as mock_runner:
+            instance = mock_runner.return_value
+
+            async def mock_run(msg):
+                _state(bot).session_manager.set_session_id("sid-1")
+                for event in events:
+                    yield event
+
+            instance.run = mock_run
+            instance.remaining_pending = []
+            bot._fire_owed_route_callbacks = spy
+            ctx = _make_context()
+            ctx.bot.send_message = AsyncMock(side_effect=send_side_effect)
+            await bot.handle_message(_make_update("test"), ctx)
+        return seen["owed"]
 
     async def test_run_result_for_parent_is_the_last_assistant_answer_without_user_blocks(self, config):
         bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
@@ -6565,7 +6604,7 @@ class TestForkTaskRuntime:
         bot._fork_tasks_by_id["task-123"] = record
         bot._fork_task_by_child_route[child_route] = "task-123"
 
-        run_mock = AsyncMock(return_value=_RunOutcome(assistant_text="SECRET-42"))
+        run_mock = AsyncMock(return_value=_RunOutcome(assistant_text="SECRET-42", answer_text="SECRET-42"))
         with patch.object(
             bot,
             "_run_and_send",
