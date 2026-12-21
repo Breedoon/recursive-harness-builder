@@ -230,9 +230,9 @@ class TestSessionSettings:
 
     @pytest.mark.parametrize("alias", ["claude", "opus", "claude-opus"])
     def test_current_opus_alias_preserves_effort_and_context(self, alias):
-        assert config_module.resolve_model(alias) == "claude-opus-5-5"
-        assert config_module.MODEL_EFFORT_LEVELS["claude-opus-5-5"] == "high"
-        assert config_module.resolve_model(alias + "[200k]") == "claude-opus-5-5[200k]"
+        assert config_module.resolve_model(alias) == "claude-opus-5-6"
+        assert config_module.MODEL_EFFORT_LEVELS["claude-opus-5-6"] == "high"
+        assert config_module.resolve_model(alias + "[200k]") == "claude-opus-5-6[200k]"
 
     def test_default_cache_window(self):
         """Default cache window is effectively non-expiring for now."""

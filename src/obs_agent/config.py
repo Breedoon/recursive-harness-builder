@@ -49,11 +49,11 @@ DEFAULT_QWEN_MODEL = SPARK_QWEN_MODEL
 # Live check: scripts/cache_regression.py resume_new_proc utility_route (docs/cache-proxy-safety.md).
 MODEL_RESOLUTION: dict[str, str] = {
     # Anthropic tiers
-    "claude": "claude-opus-5-5",
-    "opus": "claude-opus-5-5",
-    "claude-opus": "claude-opus-5-5",
-    "sonnet": "claude-sonnet-5-5",
-    "claude-sonnet": "claude-sonnet-5-5",
+    "claude": "claude-opus-5-6",
+    "opus": "claude-opus-5-6",
+    "claude-opus": "claude-opus-5-6",
+    "sonnet": "claude-sonnet-5-6",
+    "claude-sonnet": "claude-sonnet-5-6",
     "fable": "claude-fable-5-2",
     "claude-fable": "claude-fable-5-2",
     "mythos": "claude-mythos-5-2",
@@ -152,8 +152,10 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
 # retain provider defaults (auto); explicit efforts are validated by the provider.
 # Keep these beside MODEL_CONTEXT_WINDOWS when adding/changing model aliases.
 MODEL_EFFORT_LEVELS: dict[str, str] = {
+    "claude-opus-5-6": "high",
     "claude-opus-5-5": "high",
     "claude-opus-5": "high",
+    "claude-sonnet-5-6": "high",
     "claude-sonnet-5-5": "high",
     "claude-sonnet-5": "high",
     "claude-fable-5": "high",

@@ -110,8 +110,8 @@ Use `OBS_DEFAULT_MODEL` for normal defaults and `OBS_AGENT_MODEL` only when you 
 
 Supported shorthands in current code include:
 
-- `claude` and `opus` → `claude-opus-5-5`
-- `sonnet` → `claude-sonnet-5-5` (1M context, 128K output); `fable` → `claude-fable-5-2` (1M context, 128K output; `claude-fable-5-1` stays addressable by its full name); `haiku` → `claude-haiku-5-5`
+- `claude` and `opus` → `claude-opus-5-6`
+- `sonnet` → `claude-sonnet-5-6` (1M context, 128K output); `fable` → `claude-fable-5-2` (1M context, 128K output; `claude-fable-5-1` stays addressable by its full name); `haiku` → `claude-haiku-5-5`
 - `gpt`/`terra`/`openai`/`chatgpt` → `gpt-6.1-terra` (ordinary-work default); `sol`/`gpt-sol`/`gpt-pro` → `gpt-6.2-sol`; `astra` → `gpt-6.3-astra` (2026-12-12); `luna` → `gpt-6-luna`. Older model IDs, including `gpt-6.1-sol`, `gpt-6-astra` and `gpt-5.6-terra`, remain available by full name.
 - `gpt-mini`
 - Local Qwen: `qwen`/`qwen-fn`/`qwen-flash-next`/`qwen3.8-flash-next` → the DGX Sparks Qwen3.8 Flash Next (`local-sparks-qwen3.8-flash-next-abliterated`); `qwen-27b`/`qwen3.8-27b`/`local-qwen` → the 3090 Qwen (`local-qwen3.8-27b`). Plain `qwen` is a single switch, `DEFAULT_QWEN_MODEL` in `config.py`.
@@ -447,7 +447,7 @@ maximum context budget, so OBS uses that route ceiling. Other current GPT models
 retain their 900k defaults, while Qwen uses 262k. At the Claude Code boundary, a
 model without an explicit suffix is sent with the resolved model-specific
 context suffix, for example `terra` becomes `gpt-6.1-terra[872k]`, `sol` becomes
-`gpt-6.2-sol[872k]`, and `claude` becomes `claude-opus-5-5[1m]`. Local Qwen keeps
+`gpt-6.2-sol[872k]`, and `claude` becomes `claude-opus-5-6[1m]`. Local Qwen keeps
 its canonical unsuffixed provider model ID while receiving the 262k context limit
 through the SDK environment.
 `OBS_AUTO_COMPACT_WINDOW_TOKENS` optionally caps the Claude Code auto-compact

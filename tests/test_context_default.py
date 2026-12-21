@@ -73,9 +73,9 @@ def test_fresh_session_gets_500k_and_keeps_the_1m_selector(env):
     config, state, _projects = env
     manager, options = _build(config, "opus")
     assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "500000"
-    assert manager.hook_state.effective_model == "claude-opus-5-5[500k]"
+    assert manager.hook_state.effective_model == "claude-opus-5-6[500k]"
     # Cache safety: the CLI selector is the same as under the old 1M default.
-    assert options.model == "claude-opus-5-5[1m]"
+    assert options.model == "claude-opus-5-6[1m]"
     # The first plan of any session records the cutover.
     assert (state / context_default.CUTOVER_FILENAME).exists()
 
@@ -86,8 +86,8 @@ def test_session_born_before_cutover_keeps_the_model_window(env):
     _transcript(projects, "old-session", 1_900_000_000.0)
     manager, options = _build(config, "opus", "old-session")
     assert options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "1000000"
-    assert manager.hook_state.effective_model == "claude-opus-5-5[1m]"
-    assert options.model == "claude-opus-5-5[1m]"
+    assert manager.hook_state.effective_model == "claude-opus-5-6[1m]"
+    assert options.model == "claude-opus-5-6[1m]"
     old_pct = float(options.env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"])
 
     _transcript(projects, "new-session", 2_100_000_000.0)
@@ -133,12 +133,12 @@ def test_missing_state_dir_never_blocks_a_launch(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("child,parent,expected", [
-    ("claude-sonnet-5-5", "claude-opus-5-5[1m]", "claude-sonnet-5-5[1m]"),
-    ("claude-sonnet-5-5", "claude-opus-5-5", "claude-sonnet-5-5"),
-    ("claude-sonnet-5-5[300k]", "claude-opus-5-5[1m]", "claude-sonnet-5-5[300k]"),
-    ("claude-haiku-4-5", "claude-opus-5-5[1m]", "claude-haiku-4-5"),  # 200K window: nothing to carry
+    ("claude-sonnet-5-6", "claude-opus-5-6[1m]", "claude-sonnet-5-6[1m]"),
+    ("claude-sonnet-5-6", "claude-opus-5-6", "claude-sonnet-5-6"),
+    ("claude-sonnet-5-6[300k]", "claude-opus-5-6[1m]", "claude-sonnet-5-6[300k]"),
+    ("claude-haiku-4-5", "claude-opus-5-6[1m]", "claude-haiku-4-5"),  # 200K window: nothing to carry
     ("gpt-6.1-terra", "gpt-6.2-sol[1m]", "gpt-6.1-terra[872k]"),
-    ("claude-sonnet-5-5", None, "claude-sonnet-5-5"),
+    ("claude-sonnet-5-6", None, "claude-sonnet-5-6"),
 ])
 def test_fork_keeps_a_larger_explicit_parent_budget(child, parent, expected):
     from obs_agent.telegram import _fork_keeps_parent_budget
