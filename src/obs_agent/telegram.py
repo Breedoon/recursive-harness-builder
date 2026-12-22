@@ -13120,7 +13120,7 @@ class TelegramBot:
                     compact.append(item)
             if counts:
                 compact.append(StatusEvent(type='tool_use', summary=', '.join(
-                    f'{name} × {count}' for name, count in counts.items())))
+                    name if count == 1 else f'{name} × {count}' for name, count in counts.items())))
                 turn_items = compact
                 html_text = self._render_turn_html(turn_items)
         binding = (state.session_id, jsonl_uuid, 'assistant') if state.session_id and jsonl_uuid else None

@@ -18,7 +18,9 @@ from dataclasses import asdict, dataclass, field
 
 from obs_agent.config import _DEFAULT_VAULT
 
-_SUMMARY_LIMIT = 200
+# A tool summary may fill one Telegram message; the adapter shares the room
+# between calls when a turn holds several (Daniel 2026-12-22 18:08Z).
+_SUMMARY_LIMIT = 4000
 
 
 @dataclass(frozen=True)
