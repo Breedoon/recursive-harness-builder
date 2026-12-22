@@ -93,6 +93,7 @@ from obs_agent import credit_limit as _credit_limit
 from obs_agent import fork_model as _fork_model
 from obs_agent import fleet_health as _fleet_health
 from obs_agent import r38_gate as _r38
+from obs_agent import r38_title as _r38_title
 from obs_agent.telegram_ingest import TelegramInboundNormalizer
 from obs_agent.telegram_state_store import TelegramStateStore
 from obs_agent.telegram_userbot import TelegramUserbotProvisioner
@@ -18004,16 +18005,28 @@ class TelegramBot:
             or args.get("name")
             or ""
         ).strip() or None
+        worker_id: str | None = None
         if self._r38_mode(route) is not None:
             # obs-76.3: names a recording-marked launcher chooses reach hosted agents through
             # lineage, search_team and task output; its children get neutral ones.
-            description = f"R38 worker {uuid.uuid4().hex[:6]}"
+            launcher_name = description
+            worker_id = uuid.uuid4().hex[:6]
+            description = f"R38 worker {worker_id}"
             agent_name = None
         prompt = str(args["prompt"])
         # timeout_ms and max_turns disabled — all agents run without limits.
         timeout_ms = None
         max_turns = None
         lineage_name, topic_name = self._next_topic_alias_and_title(state, description)
+        if worker_id is not None:
+            # Daniel sees a role from a fixed list in Telegram; the identity above stays neutral.
+            projection = self._state_inbox_projection(state)
+            topic_name = _r38_title.readable_title(
+                launcher_name=launcher_name,
+                team_name=projection[0] if projection else team_name,
+                worker_id=worker_id,
+                today=datetime.now(timezone.utc).date(),
+            )
         source_link = (
             self._build_message_link(source_route, source_message_id)
             if is_fork and source_message_id is not None
