@@ -40,6 +40,7 @@ from obs_agent.prompt import (
     ENTRY_FILE_SENTINEL,
     build_entry_file_context_message,
 )
+from obs_agent.skill_edit_permission import make_can_use_tool
 from obs_agent.tools import create_obs_tools
 
 if TYPE_CHECKING:
@@ -847,6 +848,9 @@ class SessionManager:
             mcp_servers={"obs-agent": tool_server},
             cwd=str(self.config.vault_path),
             permission_mode="bypassPermissions",
+            # Bypass mode still asks about protected paths such as .claude/;
+            # allow skill edits, deny the rest (skill_edit_permission).
+            can_use_tool=make_can_use_tool(self.config.vault_path),
             setting_sources=["project"],
             # Project settings can also contain env overrides. Supply the budget
             # controls at the CLI-settings boundary without replacing unrelated
