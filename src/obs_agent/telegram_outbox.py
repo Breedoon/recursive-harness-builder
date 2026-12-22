@@ -419,6 +419,9 @@ class Outbox:
             return
         sender = self.sender_id(bot)
         self.off_topic[route, sender] = time.time() + 60
+        # A misroute is evidence the topic may be gone: earn LIVE_AFTER again
+        # before any further unanchored send (review oldroot, F10).
+        self.anchorless_since.pop(route, None)
         logger.error('outbox wrong topic route=%s sender=%d id=%s actual=%s',
                      route, sender, sent.message_id, sent.message_thread_id)
         # Retract only this just-returned message, from the sending bot in
