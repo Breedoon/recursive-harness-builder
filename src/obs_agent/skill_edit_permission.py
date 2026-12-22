@@ -26,6 +26,12 @@ _PATH_KEYS = {
     "MultiEdit": "file_path",
     "NotebookEdit": "notebook_path",
 }
+# Names the CLI protects anywhere; they stay protected inside skills too.
+_PROTECTED_DIRS = {".git", ".claude", ".vscode", ".idea"}
+_PROTECTED_FILES = {
+    ".gitconfig", ".gitmodules", ".bashrc", ".bash_profile", ".zshrc", ".zprofile", ".profile",
+    ".ripgreprc", ".mcp.json", ".claude.json", "settings.json", "settings.local.json",
+}
 
 
 def _skills_root(vault_path: str | os.PathLike[str]) -> Path:
@@ -38,14 +44,24 @@ def is_skill_edit(tool_name: str, tool_input: dict[str, Any], vault_path: str | 
     if key is None:
         return False
     raw = tool_input.get(key)
-    if not isinstance(raw, str) or not raw:
+    if not isinstance(raw, str) or not raw or raw != raw.strip():
         return False
-    path = Path(os.path.expanduser(raw))
-    if not path.is_absolute():
-        path = Path(vault_path) / path
-    resolved = Path(os.path.realpath(path))
+    expanded = os.path.expanduser(raw)
+    # Relative paths resolve against the CLI's current directory, which may
+    # not be the vault after a cd, so only absolute paths are judged.
+    if not os.path.isabs(expanded):
+        return False
     root = _skills_root(vault_path)
-    return resolved != root and resolved.is_relative_to(root)
+    # The CLI folds ".." before following symlinks for Write/Edit, and not for
+    # NotebookEdit; both readings must land inside the skills tree.
+    for candidate in (expanded, os.path.normpath(expanded)):
+        resolved = Path(os.path.realpath(candidate))
+        if resolved == root or not resolved.is_relative_to(root):
+            return False
+        parts = resolved.relative_to(root).parts
+        if any(p.lower() in _PROTECTED_DIRS for p in parts[:-1]) or parts[-1].lower() in _PROTECTED_FILES:
+            return False
+    return True
 
 
 def make_can_use_tool(vault_path: str | os.PathLike[str]):

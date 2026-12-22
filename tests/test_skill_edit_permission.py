@@ -19,7 +19,25 @@ def test_allows_edit_tools_under_skills(tmp_path):
                       ("NotebookEdit", "notebook_path")):
         assert is_skill_edit(tool, {key: str(vault / ".claude/skills/demo/SKILL.md")}, vault)
     assert is_skill_edit("Write", {"file_path": str(vault / ".claude/skills/new/scripts/x.py")}, vault)
-    assert is_skill_edit("Write", {"file_path": ".claude/skills/demo/SKILL.md"}, vault)
+    assert is_skill_edit("Write", {"file_path": str(vault / ".claude/skills/demo/./scripts/../x.py")}, vault)
+
+
+def test_relative_whitespace_and_nested_protected_names_are_denied(tmp_path):
+    vault = _vault(tmp_path)
+    # Relative paths resolve against the CLI's cwd, which may not be the vault.
+    assert not is_skill_edit("Write", {"file_path": ".claude/skills/demo/SKILL.md"}, vault)
+    assert not is_skill_edit("Write", {"file_path": " " + str(vault / ".claude/skills/demo/SKILL.md")}, vault)
+    for nested in ("demo/.git/config", "demo/.claude/settings.json", "demo/settings.json", "demo/.mcp.json"):
+        assert not is_skill_edit("Write", {"file_path": str(vault / ".claude/skills" / nested)}, vault)
+
+
+def test_symlink_then_dotdot_cannot_reach_settings(tmp_path):
+    # The CLI folds L/.. lexically and writes <vault>/.claude/settings.json.
+    vault = _vault(tmp_path)
+    (vault / ".claude/skills/a/b").mkdir(parents=True)
+    os.symlink(vault / ".claude/skills/a/b", vault / ".claude/L")
+    assert not is_skill_edit("Write", {"file_path": str(vault / ".claude/L/../settings.json")}, vault)
+    assert not is_skill_edit("Write", {"file_path": str(vault / ".claude/L/../x.md")}, vault)
 
 
 def test_denies_protected_paths_and_other_tools(tmp_path):
