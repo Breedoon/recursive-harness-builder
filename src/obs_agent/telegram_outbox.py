@@ -446,6 +446,9 @@ class Outbox:
         # before any further unanchored send (review oldroot, F10), and try
         # its root again even if it was remembered as unreachable.
         self.anchorless_since.pop(route, None)
+        # Nor may other bots rely on an earlier proof that it is alive
+        # (review noquote: several peers could each post to General).
+        self.alive.pop(route, None)
         if route in self.root_unreachable:
             self._root_reachable(route, True)
         logger.error('outbox wrong topic route=%s sender=%d id=%s actual=%s',
