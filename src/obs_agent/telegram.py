@@ -4992,7 +4992,7 @@ class TelegramBot:
             topic_icon_custom_emoji_id=self._topic_metadata_for_route(route).icon_custom_emoji_id,
         )
         hook_state.fork_task_launcher = self._make_fork_task_launcher(route)
-        hook_state.recording_marked = lambda: self._r38_mode(route) is not None
+        hook_state.launch_names_private = lambda: self._r38_mode(route) is not None or self._r38_route_is_local(route)
         state.session_manager.client_slot_acquirer = self._make_cli_slot_acquirer(state)
         hook_state.fork_task_outputter = self._make_fork_task_outputter(route)
         hook_state.fork_task_stopper = self._make_fork_task_stopper(route)
@@ -9321,7 +9321,7 @@ class TelegramBot:
             hook_state.pending_obs_bootstrap_xml = parent_hooks.pending_obs_bootstrap_xml
             hook_state.sdk_env_overrides = dict(parent_hooks.sdk_env_overrides)
             hook_state.fork_task_launcher = self._make_fork_task_launcher(parent.route)
-            hook_state.recording_marked = parent_hooks.recording_marked
+            hook_state.launch_names_private = parent_hooks.launch_names_private
             prompt = str(args.get("prompt") or "")
             payload: dict[str, Any] = {
                 "display_name": str(args["display_name"]),
