@@ -681,6 +681,10 @@ class Outbox:
         # ops-641.3: exhaust senders, then re-check after 3s and 10s before
         # treating an apparently missing topic as permanently gone.
         check = row['missing']
+        # Each recheck round asks every sender afresh: one abstains only if
+        # it is refused again, so a single bot's false 'thread not found'
+        # cannot retire a live topic (review c3e8a2c, B3).
+        self.dead_anchors.pop(route, None)
         if check < 2:
             self.db.execute("UPDATE telegram_outbox SET tried='', missing=missing+1, due=? WHERE seq=?",
                             (time.time() + (3, 10)[check], row['seq']))

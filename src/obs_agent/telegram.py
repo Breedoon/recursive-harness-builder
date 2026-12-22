@@ -1832,6 +1832,8 @@ class TelegramBot:
                             len(confirm_delays),
                         )
                         await asyncio.sleep(delay)
+                        # Ask every sender afresh in the recheck (review B3).
+                        self._outbox.dead_anchors.pop(route, None)
                         continue
                     self._outbox.retire(route)
                     break
