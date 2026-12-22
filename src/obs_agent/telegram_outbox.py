@@ -36,6 +36,7 @@ class Outbox:
     DEAD_ANCHOR_TTL = 600.0  # a refused anchor is retried after this, even on a live topic
     ALIVE_PROOF = 30.0  # how recent another bot's anchored send must be to allow UNANCHORED
     UNANCHORED = 0  # anchor() result: send without a reply, by the rule in anchor()
+    LIVE_AFTER = 120.0  # all refused this long, never 'thread not found': treat as live
 
     def __init__(self, store, route_type, acknowledge, topic_lost, senders, interval):
         self.store = store
@@ -67,6 +68,8 @@ class Outbox:
         self.anchor_rounds = Counter()  # route -> consecutive rounds without any anchor
         self.alive = {}  # route -> (time, sender) of the last send with a required reply
         self.missing_seen = {}  # route -> last 'thread not found' from any sender
+        self.anchorless_since = {}  # route -> first round in which no sender had an anchor
+        self.inbound = None  # route -> latest person's message id there (set by the adapter)
         self.next_report = 0
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS telegram_outbox (
@@ -266,6 +269,12 @@ class Outbox:
                 'ORDER BY seq DESC LIMIT 1', (route.chat_id, route.thread_id, sender, route.thread_id)):
             if mid not in dead:
                 return mid
+        # Long-lived topics can have a root no bot may reply to (seen live on
+        # 22 December, Proc work and an agent topic). A person's latest message
+        # in the topic is addressable and still fails closed if it is deleted.
+        human = self.inbound(route) if self.inbound else None
+        if human and human not in dead:
+            return human
         # A bot may be unable to reply to another bot's messages, including
         # the root of a topic the primary bot created. While a different bot
         # has just proven the topic alive with a required reply, and nobody
@@ -278,6 +287,13 @@ class Outbox:
         refused = self.dead_anchors[route][sender][route.thread_id]
         if (prover != sender and now - at < self.ALIVE_PROOF
                 and at > max(refused, self.missing_seen.get(route, 0))):
+            return self.UNANCHORED
+        # Every bot has been refused every anchor for LIVE_AFTER seconds and
+        # none was ever told the thread is missing: a deleted topic says so
+        # within about a minute, so this one is alive with an unreachable
+        # root. Post unanchored; check_destination still retracts a misroute.
+        since = self.anchorless_since.get(route)
+        if since and now - since >= self.LIVE_AFTER and self.missing_seen.get(route, 0) < since:
             return self.UNANCHORED
         return None
 
@@ -295,11 +311,13 @@ class Outbox:
 
     def thread_missing(self, route):
         self.missing_seen[route] = time.time()
+        self.anchorless_since.pop(route, None)
 
     def anchor_round(self, route):
         # No sender has an anchor. Forget them, then try the root again after
         # a backoff: Telegram reports a deleted thread itself within about a
-        # minute, and a live topic is never published unanchored.
+        # minute; after LIVE_AFTER without that, anchor() allows UNANCHORED.
+        self.anchorless_since.setdefault(route, time.time())
         self.dead_anchors.pop(route, None)
         n = self.anchor_rounds[route]
         self.anchor_rounds[route] += 1
@@ -309,6 +327,10 @@ class Outbox:
 
     def anchored(self, route, sender, anchor):
         self.anchor_rounds.pop(route, None)
+        if anchor:
+            # Only a send with a required reply ends the all-refused state;
+            # an unanchored one leaves it, so later rows need not wait again.
+            self.anchorless_since.pop(route, None)
         if anchor and route.thread_id is not None:
             self.alive[route] = time.time(), sender
 
@@ -318,6 +340,7 @@ class Outbox:
         self.anchor_rounds.pop(route, None)
         self.alive.pop(route, None)
         self.missing_seen.pop(route, None)
+        self.anchorless_since.pop(route, None)
         self.finish(route)
         self.db.execute("UPDATE telegram_outbox SET failed='route retired' WHERE chat=? AND topic=? "
                         'AND sent IS NULL AND failed IS NULL', (route.chat_id, route.thread_id or 0))
