@@ -249,21 +249,6 @@ class SessionManager:
         """Update last_activity to current time."""
         self.last_activity = time.time()
 
-    def promote_local_turn(self) -> bool:
-        from obs_agent.config import resolve_model_context
-        from obs_agent.spark import is_spark_model
-        from obs_agent.turn_priority import set_manual
-        if not is_spark_model(resolve_model_context(self.effective_model).model):
-            return False
-        self._manual_priority = set_manual(self._turn_priority_key, True)
-        return self._manual_priority
-
-    def clear_local_promotion(self) -> None:
-        if getattr(self, "_manual_priority", False):
-            from obs_agent.turn_priority import set_manual
-            set_manual(self._turn_priority_key, False)
-            self._manual_priority = False
-
     def set_turn_foreground(self, foreground: bool) -> None:
         self.turn_direct_human = bool(foreground)
         from obs_agent.config import resolve_model_context

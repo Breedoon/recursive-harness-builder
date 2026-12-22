@@ -75,7 +75,6 @@ import os
 import queue
 import re
 import socket
-import select
 import sys
 import threading
 import time
@@ -163,14 +162,6 @@ LOCAL_LIVENESS_FILE = os.environ.get("OBS_LOCAL_LIVENESS_FILE", "").strip()
 LOCAL_LIVENESS_MAX_AGE = _env_seconds("OBS_LOCAL_LIVENESS_MAX_AGE", 120.0)
 LOCAL_RECOVERY_WAIT_SECONDS = _env_seconds("OBS_LOCAL_RECOVERY_WAIT_SECONDS", 2400.0)
 LOCAL_LIVENESS_POLL_SECONDS = 5.0
-# Size the pre-submit window to the deployed Spark engine's parallelism.
-try:
-    SPARK_BACKGROUND_SLOTS = int(os.environ.get("OBS_SPARK_BACKGROUND_SLOTS") or "8")
-    if SPARK_BACKGROUND_SLOTS <= 0:
-        raise ValueError
-except ValueError:
-    SPARK_BACKGROUND_SLOTS = 8
-SPARK_ADMISSION_WAIT_SECONDS = _env_seconds("OBS_SPARK_ADMISSION_WAIT_SECONDS", LOCAL_UPSTREAM_SILENCE_SECONDS)
 _LOCAL_BAD_STATES = ("wedged", "down", "restarting", "failed")
 
 
@@ -2651,44 +2642,6 @@ class _LocalUpstreamCall:
             self._shutdown_socket()
 
 
-class _SparkAdmission:
-    """Keep surplus background calls local until a configured Spark slot frees.
-
-    Direct human and reserved traffic retains the engine's existing yield protocol.
-    A manual lease orders ordinary waiters only. It grants no routing exception.
-    """
-    def __init__(self):
-        self.condition = threading.Condition()
-        self.pending = {}
-        self.active = 0
-
-    def enter(self, ticket, key):
-        from obs_agent.turn_priority import manual_priority
-        with self.condition:
-            self.pending.setdefault(ticket, (time.monotonic(), key))
-            if self.active < SPARK_BACKGROUND_SLOTS:
-                now = time.monotonic()
-                def order(t):
-                    since, client = self.pending[t]
-                    return (0 if now - since >= 600 else 1 if manual_priority(client) else 2, since)
-                if min(self.pending, key=order) is ticket:
-                    del self.pending[ticket]
-                    self.active += 1
-                    self.condition.notify_all()
-                    return True
-            self.condition.wait(timeout=0.25)
-            return False
-
-    def leave(self, ticket):
-        with self.condition:
-            if self.pending.pop(ticket, None) is None:
-                self.active -= 1
-            self.condition.notify_all()
-
-
-_SPARK_ADMISSION = _SparkAdmission()
-
-
 class ProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
 
@@ -2745,8 +2698,6 @@ class ProxyHandler(BaseHTTPRequestHandler):
         payload = {"status": "ok", "pid": os.getpid(),
                    "loaded_at": _LOADED_AT,
                    "source_sha256": _LOADED_SOURCE_SHA256}
-        with _SPARK_ADMISSION.condition:
-            payload["spark_admission"] = dict(active=_SPARK_ADMISSION.active, waiting=len(_SPARK_ADMISSION.pending))
         if LOCAL_LIVENESS_FILE:
             payload["spark_pi_night"] = self._spark_night_phase()
             doc = _local_liveness()
@@ -3071,27 +3022,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
             try:
                 if not self._rl["req_id"]:
                     self._rl["req_id"] = rlog.new_request_id("")
-                if not spark_turn:
-                    rlog.submit_bodies(self._rl["req_id"], raw_body, post_bytes, body)
+                rlog.submit_bodies(self._rl["req_id"], raw_body, post_bytes, body)
             except Exception:
                 pass
 
         try:
-            if spark_turn:
-                # The admission queue may change just the top-level scheduling
-                # field. Record the bytes actually sent, including their length.
-                def admitted(wire, rank):
-                    nonlocal body
-                    body = wire
-                    info["turn_priority"] = rank
-                    if rlog is not None:
-                        try:
-                            rlog.submit_bodies(self._rl["req_id"], raw_body, post_bytes, wire)
-                        except Exception:
-                            pass
-                self._forward_local(url, body, headers, is_streaming, norm_action, log_model,
-                                    admitted=admitted, reserved=reserved_turn)
-                return
             self._forward_messages_upstream(url, body, headers, is_streaming,
                                             norm_action, log_model, route_label)
         finally:
@@ -3206,7 +3141,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 pass
 
     def _forward_local(self, url, body, headers, is_streaming, norm_action, log_model,
-                       route="local", *, admitted=None, reserved=False):
+                       route="local"):
         """Forward a local- or GPT-route request, keeping the client connection alive.
 
         See LOCAL_KEEPALIVE_SECONDS for why. The upstream exchange runs in a
@@ -3226,20 +3161,6 @@ class ProxyHandler(BaseHTTPRequestHandler):
         status = None
         spark = local and log_model.lower().startswith("local-sparks-")
         next_night_check = 0.0
-        ticket = None
-
-        def disconnected():
-            # Only inspect readiness on a fully read local HTTP request.
-            # Do not consume any pipelined bytes while it waits for admission.
-            try:
-                ready = select.poll()
-                ready.register(self.connection, select.POLLIN)
-                return (bool(ready.poll(0)) and
-                        self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b"")
-            except BlockingIOError:
-                return False
-            except (OSError, ValueError):
-                return True
 
         def cutover(*, starting=False):
             nonlocal next_night_check
@@ -3359,38 +3280,6 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     doc = _local_liveness()
                 log("LOCAL: upstream recovered; forwarding held request")
                 deadline = time.monotonic() + LOCAL_HEADER_WAIT_SECONDS
-            if spark and admitted:
-                from obs_agent.turn_priority import HEADER, manual_priority
-                key = self.headers.get(HEADER)
-                rank = json.loads(body)["priority"]
-                if not reserved and rank == "background":
-                    ticket = object()
-                    last_ka = time.monotonic()
-                    expires = last_ka + SPARK_ADMISSION_WAIT_SECONDS
-                    while True:
-                        entered = _SPARK_ADMISSION.enter(ticket, key)
-                        if disconnected():
-                            raise ConnectionAbortedError("client closed before Spark admission")
-                        if time.monotonic() >= expires:
-                            fail("Spark admission wait expired before submission")
-                            return
-                        if cutover(starting=True):
-                            return
-                        if entered:
-                            break
-                        now = time.monotonic()
-                        if not committed and now >= deadline:
-                            commit(200)
-                            last_ka = now
-                        elif committed and now - last_ka >= LOCAL_KEEPALIVE_SECONDS:
-                            keepalive()
-                            last_ka = now
-                    if manual_priority(key) and self._spark_night_phase() == "off":
-                        payload = json.loads(body)
-                        payload["priority"] = rank = "foreground"
-                        upstream.body = json.dumps(payload, separators=(",", ":")).encode()
-                        headers["content-length"] = str(len(upstream.body))
-                admitted(upstream.body, rank)
             if cutover(starting=True):
                 return
             upstream.start()
@@ -3523,8 +3412,6 @@ class ProxyHandler(BaseHTTPRequestHandler):
             rl["error"] = f"client disconnected: {e}"
             log(f"LOCAL: client disconnected ({e}); closing upstream request")
         finally:
-            if ticket is not None:
-                _SPARK_ADMISSION.leave(ticket)
             upstream.cancel()
 
     def _send_translated_overflow(self, status: int, error_body: bytes) -> bool:

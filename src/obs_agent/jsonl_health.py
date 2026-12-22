@@ -396,26 +396,18 @@ def _analyze_jsonl_path_uncached(
     by_uuid: dict[str, _ParsedEntry] = {}
     uuid_lines: dict[str, int] = {}
 
-    with path.open("rb") as handle:
+    with path.open("r", encoding="utf-8") as handle:
         for line_no, line in enumerate(handle, 1):
-            # Temporary EOF can split a growing row (even a UTF-8 character).
-            # Never read its continuation and descendants as separate rows in
-            # this snapshot. Still accept a complete final row without a newline.
-            final = not line.endswith(b"\n")
-            try:
-                raw = line.rstrip(b"\r\n").decode("utf-8")
-            except UnicodeDecodeError:
-                if final:
-                    break
-                raise
-            entry = _parse_entry(line_no, raw) if raw.strip() else None
-            if entry is not None:
-                entries.append(entry)
-                if entry.uuid:
-                    by_uuid[entry.uuid] = entry
-                    uuid_lines[entry.uuid] = entry.line_no
-            if final:
-                break
+            raw = line.rstrip("\n")
+            if not raw.strip():
+                continue
+            entry = _parse_entry(line_no, raw)
+            if entry is None:
+                continue
+            entries.append(entry)
+            if entry.uuid:
+                by_uuid[entry.uuid] = entry
+                uuid_lines[entry.uuid] = entry.line_no
 
     total_entries = len(entries)
     # CLI replay uses the latest copy of a UUID. Keep its original event position

@@ -96,9 +96,7 @@ class QueuedEntry:
     # second time. Older markers lack these; readers default them.
     held: bool = False
     direct_human: bool = False
-    callback_id: str | None = None
     inbox_key: list[str] | None = None
-    teammate: list[str] | None = None
 
 
 @dataclass
@@ -122,13 +120,6 @@ class ResumeEntry:
     # vault-b22t.5: only in ``ResumeMarker.kept``: the route was stopped by a
     # task stop (obs-2 latch), so its kept input waits for explicit new input.
     latched: bool = False
-    # Delivery priority only; do not turn recovery into a new human request.
-    interactive_delivery: bool = False
-    delivery_rank: int = 0
-    # Notification provenance is independent of manual scheduling leases.
-    answer_pending: bool = False
-    # (task, parent chat, parent topic, queued letter identity).
-    parent_rechecks: list[list] = field(default_factory=list)
 
 
 @dataclass
@@ -146,12 +137,6 @@ class ResumeMarker:
     # for them. Older markers lack it (readers default []); older readers
     # ignore it.
     kept: list[ResumeEntry] = field(default_factory=list)
-    # Exact, timestamped notifications inside the outage look-back window.
-    # A notification is not a read acknowledgement.
-    inbox_wakes: dict[str, float] = field(default_factory=dict)
-    # Last explicit route reset visible when this snapshot was collected.
-    # Older snapshots predate every recorded reset.
-    reset_sequence: int = 0
 
 
 def marker_path(state_dir: Path) -> Path:
@@ -300,9 +285,7 @@ def _entry_from_dict(raw: dict) -> ResumeEntry:
             reply_to_message_id=item.get("reply_to_message_id"),
             held=bool(item.get("held", False)),
             direct_human=bool(item.get("direct_human", False)),
-            callback_id=str(item["callback_id"]) if item.get("callback_id") else None,
             inbox_key=_inbox_key(item.get("inbox_key")),
-            teammate=_inbox_key(item.get("teammate")),
         )
         for item in (raw.get("queued") or [])
         if isinstance(item, dict) and str(item.get("text") or "").strip()
@@ -322,12 +305,6 @@ def _entry_from_dict(raw: dict) -> ResumeEntry:
         crash_resume_count=int(raw.get("crash_resume_count") or 0),
         inflight_prompt=(str(raw.get("inflight_prompt")) if raw.get("inflight_prompt") else None),
         latched=bool(raw.get("latched", False)),
-        interactive_delivery=bool(raw.get("interactive_delivery", False)),
-        delivery_rank=max(0, int(raw.get("delivery_rank") or 0)),
-        answer_pending=bool(raw.get("answer_pending", False)),
-        parent_rechecks=[v for v in raw.get("parent_rechecks", []) if isinstance(v, list)
-                         and len(v) == 4 and isinstance(v[0], str) and isinstance(v[1], int)
-                         and (v[2] is None or isinstance(v[2], int)) and isinstance(v[3], str)],
     )
 
 
@@ -406,9 +383,6 @@ def _marker_from_raw(
     age = _write_age_seconds(path, requested_at, current)
     if age < 0 or (max_age_seconds is not None and age > max_age_seconds):
         return None, f"stale:{int(age)}s"
-    reset_sequence = raw.get("reset_sequence", 0)
-    if type(reset_sequence) is not int or not 0 <= reset_sequence < 2**63:
-        return None, "unreadable:reset_sequence"
     entries = _entries_from_raw(raw.get("entries") or [])
     kept = [entry for entry in _entries_from_raw(raw.get("kept") or []) if entry.queued]
     inflight_raw = raw.get("inflight_task_ids")
@@ -424,11 +398,6 @@ def _marker_from_raw(
             entries=entries,
             inflight_task_ids=inflight,
             kept=kept,
-            reset_sequence=reset_sequence,
-            inbox_wakes={
-                k: v for k, v in raw["inbox_wakes"].items()
-                if isinstance(k, str) and len(k)==64 and isinstance(v, (int, float))
-            } if isinstance(raw.get("inbox_wakes"), dict) else {},
         ),
         "ok",
     )

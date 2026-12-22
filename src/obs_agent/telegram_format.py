@@ -12,7 +12,10 @@ Unsupported tags are converted:
   <p> -> text + double newline
   <strong> -> <b>, <em> -> <i>
 
-Telegram counts characters after entity parsing; formatting is balanced per chunk.
+Message splitting respects:
+  - 4000 char limit (not 4096 — HTML tags consume bytes)
+  - Never splits inside fenced code blocks
+  - Paragraph > line > word > hard boundaries
 """
 
 from __future__ import annotations
@@ -21,42 +24,8 @@ import re
 
 from markdown_it import MarkdownIt
 
-MAX_MESSAGE_LENGTH = 4096
-
-
-def pack_html(text: str, markers: tuple[str, str] | None = None) -> list[str]:
-    """Split rendered HTML by visible characters, excluding tags and origin markers."""
-    from html import unescape
-
-    if len(text) <= MAX_MESSAGE_LENGTH:
-        return [text]
-    chunks = []
-    parts = []
-    opened = []
-    visible = 0
-    # Keep a username intact at a chunk boundary: notification detection runs
-    # on the exact text of each message, not on the original uncut string.
-    tokens = r'<(/?)([a-zA-Z0-9]+)\b[^>]*>|&(?:#\d+|#x[0-9a-fA-F]+|\w+);|@[A-Za-z0-9_]{1,32}\b|.'
-    for match in re.finditer(tokens, text, re.S):
-        token = match[0]
-        if match[2]:
-            if match[1]:
-                if opened and opened[-1][0] == match[2]:
-                    opened.pop()
-            else:
-                opened.append((match[2], token))
-            parts.append(token)
-            continue
-        size = 0 if markers and token in markers else len(unescape(token))
-        if visible + size > MAX_MESSAGE_LENGTH:
-            chunks.append(''.join(parts) + ''.join(f'</{name}>' for name, _ in reversed(opened)))
-            parts = [tag for _, tag in opened]
-            visible = 0
-        parts.append(token)
-        visible += size
-    if parts:
-        chunks.append(''.join(parts))
-    return chunks
+# Telegram message size limit (conservative to account for HTML entity expansion)
+MAX_MESSAGE_LENGTH = 4000
 
 # Shared markdown-it instance with table + strikethrough plugins
 _md = MarkdownIt().enable("table").enable("strikethrough")

@@ -88,7 +88,6 @@ async def exercise(config, session_team):
     daemon._schedule_fork_task = AsyncMock()
     await daemon._start_idle_team_worker_wake(record=record, sender='fixture', summary='fixture', content='fixture')
     assert record.parent_route == holder.route and daemon._spark_night_role(holder) == 'pi'
-    await daemon._wait_team_projections()
     daemon._state_store.close()
 
     restored = TelegramBot(config)
