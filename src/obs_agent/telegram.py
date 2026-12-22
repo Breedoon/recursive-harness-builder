@@ -12932,6 +12932,44 @@ class TelegramBot:
             and normalized.endswith("]")
         )
 
+    # Below this many characters per tool call, details say too little: use counts.
+    _TOOL_DETAIL_MIN_CHARS = 60
+
+    def _fit_tool_details(self, turn_items):
+        """Shorten tool-call details so the whole turn fits one message, or None.
+
+        Every call gets the same cap (calls shorter than it keep their full
+        text, so the room they leave goes to the longer ones). The largest cap
+        that still fits one message wins. None when even the minimum share does
+        not fit, or there are no tool calls; the caller then shows counts.
+        """
+        tools = [i for i, item in enumerate(turn_items)
+                 if isinstance(item, StatusEvent) and item.type == "tool_use"]
+        if not tools:
+            return None
+
+        def capped(cap):
+            out = list(turn_items)
+            for i in tools:
+                summary = turn_items[i].summary
+                if len(summary) > cap:
+                    out[i] = _dc_replace(turn_items[i], summary=summary[:cap - 1].rstrip() + "…")
+            return out
+
+        def fits(cap):
+            return len(pack_html(self._render_turn_html(capped(cap)))) == 1
+
+        low, high = self._TOOL_DETAIL_MIN_CHARS, max(len(turn_items[i].summary) for i in tools)
+        if high <= low or not fits(low):
+            return None
+        while low < high:
+            mid = (low + high + 1) // 2
+            if fits(mid):
+                low = mid
+            else:
+                high = mid - 1
+        return capped(low)
+
     def _render_turn_html(
         self, turn_items: list[TextEvent | StatusEvent], *, origin_markers: tuple[str, str] | None = None,
     ) -> str:
@@ -13060,13 +13098,15 @@ class TelegramBot:
             return
         # Never combine distinct TurnEndEvent fork points. Keep the tool inputs
         # when they fit, but spend the space on the assistant's words first.
-        # Current obs-cli may give a tool block its own UUID. Compact long
-        # tool-only rows too, without joining separate editable fork points.
-        verbose_tools = (
-            all(isinstance(item, StatusEvent) and item.type == "tool_use" for item in turn_items)
-            and sum(len(item.summary) for item in turn_items) > 160
-        )
-        if verbose_tools or len(pack_html(html_text)) > 1:
+        # Daniel 2026-12-22 18:08Z: show what each tool call did, sharing one
+        # message's characters across all calls; fall back to "Bash × 2"
+        # counts only when there are too many calls for a useful share.
+        if len(pack_html(html_text)) > 1:
+            fitted = self._fit_tool_details(turn_items)
+            if fitted is not None:
+                turn_items = fitted
+                html_text = self._render_turn_html(turn_items)
+        if len(pack_html(html_text)) > 1:
             counts = {}
             compact = []
             for item in turn_items:
