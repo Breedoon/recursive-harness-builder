@@ -23,12 +23,16 @@ _DATE = re.compile(r"(?<!\d)(20\d\d)-(\d\d)-(\d\d)(?!\d)", re.ASCII)
 _ROLES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (role, re.compile(rf"(?<![a-z])(?:{words})(?![a-z])"))
     for role, words in (
-        ("reviewer", r"review(?:er|s)?|verif(?:y|ier|ies|ication)|check(?:er|s)?|audit(?:or|s)?|gate|judge"),
+        ("audit", r"audit(?:or|s)?"),
+        ("reviewer", r"review(?:er|s)?|verif(?:y|ier|ies|ication)|check(?:er|s)?|gate|judge"),
         ("probe", r"probes?"),
         ("fixer", r"fix(?:er|es)?|repairs?|correct(?:ion|ions)?"),
-        ("day reader", r"(?:day|late|recording|transcript)[\s_-]*(?:re)?read(?:er|ers|ing)?|addendum"),
-        ("note writer", r"notes?|writer|write"),
+        ("day note holder", r"holder"),
+        ("morning questions", r"morning[\s_-]+questions?"),
         ("questions", r"questions?"),
+        ("note writer", r"notes?|writer|write"),
+        # PI names a day's readers "day <date> <word>".
+        ("day reader", r"(?:day|late|recording|transcript)[\s_-]*(?:re)?read(?:er|ers|ing)?|addendum|day[\s_-]+20\d\d-\d\d-\d\d"),
         ("morning update", r"morning"),
         ("timeline", r"timeline"),
         ("calendar and tasks", r"calendar|tasks?|tasknotes?"),
@@ -74,9 +78,7 @@ def past_date(launcher_name: str | None, *, today: date) -> str | None:
 
 
 def readable_title(*, launcher_name: str | None, team_name: str | None, worker_id: str, today: date) -> str:
-    """``PI day reader 21 Dec (d692f2)``; ``worker_id`` is the hex in the child's neutral name."""
-    parts = [tree_label(team_name), role_for(launcher_name)]
+    """``PI day reader, 21 Dec (d692f2)``; ``worker_id`` is the hex in the child's neutral name."""
+    title = f"{tree_label(team_name)} {role_for(launcher_name)}"
     when = past_date(launcher_name, today=today)
-    if when:
-        parts.append(when)
-    return f"{' '.join(parts)} ({worker_id})"
+    return f"{title}, {when} ({worker_id})" if when else f"{title} ({worker_id})"
