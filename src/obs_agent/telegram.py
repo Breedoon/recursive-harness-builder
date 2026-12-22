@@ -1457,7 +1457,7 @@ class TelegramBot:
         self._sender_rr_by_chat[chat_id] = start + 1
         return candidates[start:] + candidates[:start]
 
-    async def _wait_for_chat_send_slot(self, chat_id: int, *, sender=None, lifecycle=False) -> None:
+    async def _wait_for_chat_send_slot(self, chat_id: int, *, sender=None, lifecycle=False, posts=False) -> None:
         # Explicit-confirmation paths share the outbox's bot budget. A topic
         # create/delete is not a message but still respects bot-wide floods.
         bot = sender or self._primary_bot
@@ -1468,6 +1468,7 @@ class TelegramBot:
             delay = self._chat_next_send_at.get(chat_id, 0.0) - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
+        if posts:
             # A topic create posts a service message into the chat, so it
             # also spends this bot's per-chat slot. Book the next one rather
             # than racing the outbox for it, which can starve a launch.
@@ -1558,7 +1559,7 @@ class TelegramBot:
                         **self._outbox.reply_kwargs(op.route, anchor),
                     )
                     await self._outbox.check_destination(op.route, candidate, sent)
-                    self._outbox.anchored(op.route)
+                    self._outbox.anchored(op.route, self._outbox.sender_id(candidate), anchor)
                     self._note_chat_send_success(op.route.chat_id)
                     _event_tap.emit_route("telegram_send", self, op.route, message_id=getattr(sent, "message_id", None), reply_to_message_id=op.reply_to_message_id, text=op.text, text_head=160)
                     return sent
@@ -1590,7 +1591,7 @@ class TelegramBot:
                         "message to be replied not found" in msg_lower
                         or "reply message not found" in msg_lower
                     )
-                    if replied and anchor is not None and anchor != op.reply_to_message_id:
+                    if replied and anchor and anchor != op.reply_to_message_id:
                         # The topic root or an own receipt: try another
                         # anchor or sender. Never a topic-deletion vote.
                         self._outbox.anchor_missing(op.route, self._outbox.sender_id(candidate), anchor)
@@ -1629,6 +1630,7 @@ class TelegramBot:
                             len(candidates),
                             exc,
                         )
+                        self._outbox.thread_missing(op.route)
                         topic_missing_exc = exc
                         last_error = exc
                         continue
@@ -1646,10 +1648,11 @@ class TelegramBot:
                     last_error = exc
                     break
             else:
-                if anchorless:
+                if anchorless and topic_missing_exc is None:
                     # No remaining sender can address any message in the
-                    # topic: neither a send nor a deletion vote, even beside
-                    # another sender's vote.
+                    # topic and none reported it missing: a backoff, not a
+                    # vote. Beside a 'thread not found' vote, an anchorless
+                    # sender abstains, so it cannot block retirement.
                     attempt += 1
                     if max_attempts is not None and attempt >= max_attempts and last_error is not None:
                         raise last_error
@@ -1729,7 +1732,7 @@ class TelegramBot:
         last_error: Exception | None = None
         while True:
             for candidate in candidates:
-                await self._wait_for_chat_send_slot(op.route.chat_id, sender=candidate, lifecycle=True)
+                await self._wait_for_chat_send_slot(op.route.chat_id, sender=candidate, lifecycle=True, posts=True)
                 try:
                     topic = await candidate.create_forum_topic(
                         chat_id=op.route.chat_id,
@@ -8857,8 +8860,11 @@ class TelegramBot:
                 member = await bot.get_chat_member(chat_id=chat, user_id=uid)
                 if member.user.id != uid or member.user.is_bot or before != self._known_usernames.get(uid):
                     continue
-                present = member.status in {"creator", "administrator", "member"} or getattr(member, "is_member", False)
-                self._remember_verified_name(uid, member.user.username if present else None)
+                # A person absent from the probed chat (Pati may not be in
+                # every OBS chat) keeps the name learned elsewhere; never
+                # forget a handle for absence, or it stops being defused.
+                if member.user.username:
+                    self._remember_verified_name(uid, member.user.username)
             except RetryAfter as exc:
                 self._outbox.flood(self._outbox.sender_id(bot), exc.retry_after)
                 self._name_refresh_after = time.monotonic() + 60
@@ -13250,9 +13256,11 @@ class TelegramBot:
         async def _notify_tag(names: set[str], user_ids: set[int]) -> bool:
             pending_tags.clear()
             pending_tags.update(f"id:{user_id}" for user_id in user_ids.intersection(self._config.direct_human_user_ids))
+            digests = {hashlib.sha256(name.casefold().encode()).hexdigest() for name in names}
             for user_id in self._config.direct_human_user_ids:
                 username = self._known_usernames.get(user_id)
-                if username and username.casefold() in names:
+                # After a restart only the stored digest may be known yet.
+                if (username and username.casefold() in names) or self._verified_names.get(user_id) in digests:
                     pending_tags.add(f"id:{user_id}")
             pending_tags.difference_update(alerted_tags)
             return bool(pending_tags)
