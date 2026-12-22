@@ -69,7 +69,6 @@ class Outbox:
         self.alive = {}  # route -> (time, sender) of the last send with a required reply
         self.missing_seen = {}  # route -> last 'thread not found' from any sender
         self.anchorless_since = {}  # route -> first round in which no sender had an anchor
-        self.inbound = None  # route -> latest person's message id there (set by the adapter)
         self.next_report = 0
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS telegram_outbox (
@@ -102,7 +101,13 @@ class Outbox:
                 sender INTEGER, chat INTEGER, mid INTEGER, topic INTEGER, due REAL DEFAULT 0,
                 attempts INTEGER DEFAULT 0, failed TEXT, PRIMARY KEY(sender,chat,mid)
             );
+            CREATE TABLE IF NOT EXISTS telegram_root_unreachable (
+                chat INTEGER, topic INTEGER, since REAL, PRIMARY KEY(chat,topic)
+            );
         ''')
+        # Topics proven alive although no bot may reply to their root.
+        self.root_unreachable = {self.route_type(chat, topic) for chat, topic in
+                                 self.db.execute('SELECT chat,topic FROM telegram_root_unreachable')}
         # A second bot may not be able to address the first bot's own
         # messages. Store the author with the original durable receipt.
         if "receipt_sender" not in {r[1] for r in self.db.execute("PRAGMA table_info(telegram_outbox)")}:
@@ -262,19 +267,16 @@ class Outbox:
         now = time.time()
         dead = {mid for mid, at in self.dead_anchors.get(route, {}).get(sender, {}).items()
                 if now - at < self.DEAD_ANCHOR_TTL}
+        # Only the topic root may be an implicit anchor: Telegram shows a reply
+        # to any other message as a quote, which Daniel found distracting on
+        # every message (2026-12-22 21:45Z). Long-lived topics can have a root
+        # no bot may reply to (Proc work, seen live 22 December). Once such a
+        # topic has proven itself alive (LIVE_AFTER below), it is remembered,
+        # across restarts, and later messages post plainly at once.
+        if route in self.root_unreachable:
+            return self.UNANCHORED
         if route.thread_id not in dead:
             return route.thread_id
-        for (mid,) in self.db.execute(
-                'SELECT sent FROM telegram_outbox WHERE chat=? AND topic=? AND receipt_sender=? AND sent>? '
-                'ORDER BY seq DESC LIMIT 1', (route.chat_id, route.thread_id, sender, route.thread_id)):
-            if mid not in dead:
-                return mid
-        # Long-lived topics can have a root no bot may reply to (seen live on
-        # 22 December, Proc work and an agent topic). A person's latest message
-        # in the topic is addressable and still fails closed if it is deleted.
-        human = self.inbound(route) if self.inbound else None
-        if human and human not in dead:
-            return human
         # A bot may be unable to reply to another bot's messages, including
         # the root of a topic the primary bot created. While a different bot
         # has just proven the topic alive with a required reply, and nobody
@@ -333,12 +335,33 @@ class Outbox:
             self.anchorless_since.pop(route, None)
         if anchor and route.thread_id is not None:
             self.alive[route] = time.time(), sender
+            if anchor == route.thread_id and route in self.root_unreachable:
+                self._root_reachable(route, True)
+        elif route.thread_id is not None and route in self.anchorless_since:
+            # Every bot was refused for LIVE_AFTER and none was told the
+            # thread is missing, and a plain post landed in the topic.
+            self._root_reachable(route, False)
+
+    def _root_reachable(self, route, reachable):
+        key = route.chat_id, route.thread_id
+        try:
+            if reachable:
+                self.db.execute('DELETE FROM telegram_root_unreachable WHERE chat=? AND topic=?', key)
+                self.root_unreachable.discard(route)
+            else:
+                self.db.execute('INSERT OR REPLACE INTO telegram_root_unreachable VALUES(?,?,?)', (*key, time.time()))
+                self.root_unreachable.add(route)
+                logger.info('outbox topic root unreachable, posting plainly route=%s', route)
+        except sqlite3.Error as exc:
+            logger.error('outbox root status write failed route=%s error=%s', route, type(exc).__name__)
 
     def retire(self, route):
         self.busy_author.pop(route, None)
         self.dead_anchors.pop(route, None)
         self.anchor_rounds.pop(route, None)
         self.alive.pop(route, None)
+        if route in self.root_unreachable:
+            self._root_reachable(route, True)
         self.missing_seen.pop(route, None)
         self.anchorless_since.pop(route, None)
         self.finish(route)
@@ -420,8 +443,11 @@ class Outbox:
         sender = self.sender_id(bot)
         self.off_topic[route, sender] = time.time() + 60
         # A misroute is evidence the topic may be gone: earn LIVE_AFTER again
-        # before any further unanchored send (review oldroot, F10).
+        # before any further unanchored send (review oldroot, F10), and try
+        # its root again even if it was remembered as unreachable.
         self.anchorless_since.pop(route, None)
+        if route in self.root_unreachable:
+            self._root_reachable(route, True)
         logger.error('outbox wrong topic route=%s sender=%d id=%s actual=%s',
                      route, sender, sent.message_id, sent.message_thread_id)
         # Retract only this just-returned message, from the sending bot in

@@ -1365,7 +1365,6 @@ class TelegramBot:
             lambda chat: self._sender_candidates(fallback_bot=self._primary_bot, chat_id=chat),
             self._transport_base_chat_interval_seconds,
         )
-        self._outbox.inbound = self._last_inbound_message_id_by_route.get
 
     def _ack_outbound(self, route, row, message_id, reply):
         if row['system']:
