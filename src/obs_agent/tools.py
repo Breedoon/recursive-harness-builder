@@ -803,6 +803,8 @@ def create_obs_tools(
             if _start_step.transcript_has_bead(jsonl, known, session_id=session_id):
                 return None
             blocked = check_mode == "block"
+            if hook_state.recording_marked is not None and hook_state.recording_marked():
+                display_name = None  # hosted agents read this log
             _start_step.log_warning(
                 session_id=session_id,
                 agent_name=bootstrap.agent_name if bootstrap is not None else None,

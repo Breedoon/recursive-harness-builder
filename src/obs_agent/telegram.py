@@ -4992,6 +4992,7 @@ class TelegramBot:
             topic_icon_custom_emoji_id=self._topic_metadata_for_route(route).icon_custom_emoji_id,
         )
         hook_state.fork_task_launcher = self._make_fork_task_launcher(route)
+        hook_state.recording_marked = lambda: self._r38_mode(route) is not None
         state.session_manager.client_slot_acquirer = self._make_cli_slot_acquirer(state)
         hook_state.fork_task_outputter = self._make_fork_task_outputter(route)
         hook_state.fork_task_stopper = self._make_fork_task_stopper(route)
@@ -9320,6 +9321,7 @@ class TelegramBot:
             hook_state.pending_obs_bootstrap_xml = parent_hooks.pending_obs_bootstrap_xml
             hook_state.sdk_env_overrides = dict(parent_hooks.sdk_env_overrides)
             hook_state.fork_task_launcher = self._make_fork_task_launcher(parent.route)
+            hook_state.recording_marked = parent_hooks.recording_marked
             prompt = str(args.get("prompt") or "")
             payload: dict[str, Any] = {
                 "display_name": str(args["display_name"]),
@@ -17640,7 +17642,9 @@ class TelegramBot:
             or record.description
         )
         if caller_r38 is not None:
-            description = record.description  # obs-76.3: no new name from a marked resumer
+            # obs-76.3: no new name or team from a marked resumer
+            args = {k: v for k, v in args.items() if k not in ("team_name", "agent_name")}
+            description = record.description
         team_name = str(args.get("team_name") or "").strip() or record.team_name
         agent_name = (
             str(args.get("agent_name") or "").strip()
@@ -18013,6 +18017,7 @@ class TelegramBot:
             worker_id = uuid.uuid4().hex[:6]
             description = f"R38 worker {worker_id}"
             agent_name = None
+            team_name = None  # the child joins its launcher's team
         prompt = str(args["prompt"])
         # timeout_ms and max_turns disabled — all agents run without limits.
         timeout_ms = None
@@ -18020,12 +18025,11 @@ class TelegramBot:
         lineage_name, topic_name = self._next_topic_alias_and_title(state, description)
         if worker_id is not None:
             # Daniel sees a role from a fixed list in Telegram; the identity above stays neutral.
-            projection = self._state_inbox_projection(state)
             topic_name = _r38_title.readable_title(
                 launcher_name=launcher_name,
-                team_name=projection[0] if projection else team_name,
+                team_name=self._get_parent_team_key(state),
                 worker_id=worker_id,
-                today=datetime.now(timezone.utc).date(),
+                today=datetime.now(self._user_timezone).date(),
                 parent_title=state.topic_title,
             )
         source_link = (
