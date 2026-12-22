@@ -46,6 +46,8 @@ def is_skill_edit(tool_name: str, tool_input: dict[str, Any], vault_path: str | 
     raw = tool_input.get(key)
     if not isinstance(raw, str) or not raw or raw != raw.strip():
         return False
+    if raw.startswith("~") and not raw.startswith("~/"):
+        return False  # obs-cli reads ~user/... as relative to its cwd
     expanded = os.path.expanduser(raw)
     # Relative paths resolve against the CLI's current directory, which may
     # not be the vault after a cd, so only absolute paths are judged.

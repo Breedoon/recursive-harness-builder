@@ -27,6 +27,7 @@ def test_relative_whitespace_and_nested_protected_names_are_denied(tmp_path):
     # Relative paths resolve against the CLI's cwd, which may not be the vault.
     assert not is_skill_edit("Write", {"file_path": ".claude/skills/demo/SKILL.md"}, vault)
     assert not is_skill_edit("Write", {"file_path": " " + str(vault / ".claude/skills/demo/SKILL.md")}, vault)
+    assert not is_skill_edit("Write", {"file_path": "~agent/.claude/skills/demo/SKILL.md"}, vault)
     for nested in ("demo/.git/config", "demo/.claude/settings.json", "demo/settings.json", "demo/.mcp.json"):
         assert not is_skill_edit("Write", {"file_path": str(vault / ".claude/skills" / nested)}, vault)
 
