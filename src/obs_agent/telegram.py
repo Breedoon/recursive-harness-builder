@@ -18026,6 +18026,7 @@ class TelegramBot:
                 team_name=projection[0] if projection else team_name,
                 worker_id=worker_id,
                 today=datetime.now(timezone.utc).date(),
+                parent_title=state.topic_title,
             )
         source_link = (
             self._build_message_link(source_route, source_message_id)

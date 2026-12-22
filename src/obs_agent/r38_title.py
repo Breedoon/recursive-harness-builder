@@ -5,7 +5,7 @@ detail to hosted agents. Daniel then saw hundreds of identical topics (2026-12-2
 name as its identity; only its topic title says what it does.
 
 Nothing the launcher wrote is copied. Its name selects one role from ``_ROLES`` and at most one past calendar
-date, which is parsed and printed again. A title is therefore safe wherever it is shown.
+date, which is parsed and printed again; without a date, the day in the launcher's own title is used. A title is therefore safe wherever it is shown.
 """
 
 from __future__ import annotations
@@ -17,6 +17,8 @@ FALLBACK_ROLE = "helper"
 FALLBACK_TREE = "Local"
 _EARLIEST = date(2024, 1, 1)
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+# The day in a title this module wrote, so a helper shows the day its launcher works on.
+_TITLE_DAY = re.compile(rf", (\d{{1,2}} (?:{'|'.join(_MONTHS)})(?: 20\d\d)?) \([0-9a-f]{{6}}\)", re.ASCII)
 _DATE = re.compile(r"(?<!\d)(20\d\d)-(\d\d)-(\d\d)(?!\d)", re.ASCII)
 
 # First match wins: what an agent does to a thing (review, fix) comes before the thing (note, question).
@@ -77,8 +79,12 @@ def past_date(launcher_name: str | None, *, today: date) -> str | None:
     return None
 
 
-def readable_title(*, launcher_name: str | None, team_name: str | None, worker_id: str, today: date) -> str:
+def readable_title(
+    *, launcher_name: str | None, team_name: str | None, worker_id: str, today: date, parent_title: str | None = None
+) -> str:
     """``PI day reader, 21 Dec (d692f2)``; ``worker_id`` is the hex in the child's neutral name."""
     title = f"{tree_label(team_name)} {role_for(launcher_name)}"
     when = past_date(launcher_name, today=today)
+    if when is None and (inherited := _TITLE_DAY.search(parent_title or "")):
+        when = inherited[1]
     return f"{title}, {when} ({worker_id})" if when else f"{title} ({worker_id})"
