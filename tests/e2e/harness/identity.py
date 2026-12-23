@@ -64,7 +64,38 @@ def lane_identity(lane_dir: Path, manifest: dict) -> dict:
                 row["errors"].append("turn_end differs from requested CLI")
         row["status"] = "SETUP-INVALID" if row["errors"] else "MATCH"
         rows.append(row)
-        errors.extend({"agent_name": agent[1], "build_seq": build["seq"], "reason": error}
+    # A maintenance restart can interrupt an open turn before turn_end. Count
+    # its identity only when native argv0 matched and OBS records a forked
+    # recovery in a different daemon followed by a fully matched resumed turn.
+    for index, row in enumerate(rows):
+        if row["errors"] != ["missing turn_end"]:
+            continue
+        build = row["session_build"]
+        agent = (build.get("team"), build.get("agent_name"))
+        successor = next((r for r in rows[index + 1:] if (
+            r["session_build"].get("team"), r["session_build"].get("agent_name")
+        ) == agent), None)
+        if successor is None or successor["status"] != "MATCH":
+            continue
+        next_build = successor["session_build"]
+        if (next_build.get("source") != "resume" or not next_build.get("pid")
+                or next_build["pid"] == build.get("pid")
+                or not any(not e.get("failed") for e in successor["turn_ends"])):
+            continue
+        recovery = next((e for e in events if e.get("kind") == "recovery"
+                         and (e.get("team"), e.get("agent_name")) == agent
+                         and e.get("pid") == next_build["pid"]
+                         and e.get("outcome") == "forked" and e.get("source") == "run_start"
+                         and e.get("old_session_id") and e.get("session_id") == next_build.get("session_id")
+                         and (not build.get("session_id") or e.get("old_session_id") == build["session_id"])
+                         and build["ts"] < e["ts"] <= next_build["ts"]), None)
+        if recovery is not None:
+            row["errors"] = []
+            row["status"] = "MATCH"
+            row["recovered_interruption"] = {"recovery": recovery, "next_build": next_build}
+    for row in rows:
+        build = row["session_build"]
+        errors.extend({"agent_name": build.get("agent_name"), "build_seq": build["seq"], "reason": error}
                       for error in row["errors"])
     for process in processes:
         if (process["pid"], process["start"]) not in used_processes:

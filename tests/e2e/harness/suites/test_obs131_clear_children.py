@@ -11,6 +11,41 @@ import pytest
 pytestmark = [pytest.mark.suite("obs131-clear")]
 
 
+@pytest.mark.parametrize("fault", [None, "no-recovery", "no-completion", "wrong-argv", "wrong-daemon"])
+def test_restart_identity_gate_rejects_missing_evidence(tmp_path, fault):
+    from tests.e2e.harness.identity import BUNDLED_PATH, lane_identity
+
+    lane = tmp_path / "lanes" / "lane1"
+    lane.mkdir(parents=True)
+    common = {"team": "test-team", "agent_name": "test-child"}
+    events = [
+        {**common, "kind": "session_build", "ts": 1, "seq": 1, "pid": 10,
+         "source": "fresh", "runtime": "cc-2.1.59", "version": "2.1.59"},
+        {**common, "kind": "recovery", "ts": 2, "seq": 2, "pid": 11,
+         "source": "run_start", "outcome": "forked", "old_session_id": "old", "session_id": "new"},
+        {**common, "kind": "session_build", "ts": 3, "seq": 3, "pid": 11,
+         "source": "resume", "session_id": "new", "runtime": "cc-2.1.59", "version": "2.1.59"},
+        {**common, "kind": "turn_end", "ts": 4, "seq": 4, "pid": 11,
+         "failed": False, "cli_runtime": "cc-2.1.59"},
+    ]
+    processes = [
+        {**common, "ts": 1.5, "pid": 100, "start": 1, "argv0": BUNDLED_PATH},
+        {**common, "ts": 3.5, "pid": 101, "start": 2, "argv0": BUNDLED_PATH},
+    ]
+    if fault == "no-recovery":
+        events.pop(1)
+    elif fault == "no-completion":
+        events.pop()
+    elif fault == "wrong-argv":
+        processes[0]["argv0"] = "/wrong/cli"
+    elif fault == "wrong-daemon":
+        events[1]["pid"] = 10
+    for name, records in (("events.jsonl", events), ("cli-processes.jsonl", processes)):
+        (lane / name).write_text("".join(json.dumps(r) + "\n" for r in records))
+    result = lane_identity(lane, {})
+    assert result["status"] == ("MATCH" if fault is None else "SETUP-INVALID"), result
+
+
 @pytest.mark.parametrize("restart", [False, True])
 async def test_clear_preserves_child_and_queued_message(lane, restart):
     nonce = uuid.uuid4().hex[:8].upper()
@@ -78,4 +113,15 @@ async def test_clear_preserves_child_and_queued_message(lane, restart):
         match=lambda e: str(e.get("text_head") or "").strip() == f"CHILD-QUEUED-{nonce}",
         after=cleared, timeout=360,
     )
-    lane.assert_none("turn_start", agent=parent, after=cleared, before=reply)
+    lane.assert_none("turn_start", match={"topic_id": topic.topic_id}, after=cleared)
+    with lane.state_db() as db:
+        handle = db.execute(
+            "SELECT parent_callback_message_id FROM task_handle_state "
+            "WHERE agent_name=? ORDER BY updated_at DESC LIMIT 1", (child,),
+        ).fetchone()
+        callbacks = db.execute(
+            "SELECT count(*) FROM telegram_callbacks WHERE chat=? AND topic IS ?",
+            (topic.chat_id, topic.topic_id),
+        ).fetchone()[0]
+    assert handle and handle[0] is None
+    assert callbacks == 0
