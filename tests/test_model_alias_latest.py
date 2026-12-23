@@ -19,6 +19,18 @@ def _mock_obs_tools():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _fresh_session_models():
+    from obs_agent import session as m
+
+    saved = dict(m._SESSION_MODELS), set(m._NO_TRANSCRIPT_MODEL), m._SESSION_MODEL_SAVER
+    m._SESSION_MODELS.clear(); m._NO_TRANSCRIPT_MODEL.clear(); m._SESSION_MODEL_SAVER = None
+    yield
+    m._SESSION_MODELS.clear(); m._SESSION_MODELS.update(saved[0])
+    m._NO_TRANSCRIPT_MODEL.clear(); m._NO_TRANSCRIPT_MODEL.update(saved[1])
+    m._SESSION_MODEL_SAVER = saved[2]
+
+
 def _manager(config, *, override, session_id=None, pinned=None):
     mgr = SessionManager(config=config)
     mgr.model_override = override

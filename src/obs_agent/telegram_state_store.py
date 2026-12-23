@@ -486,6 +486,9 @@ class TelegramStateStore:
             WHERE notify_on_completion != 1
             """
         )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS session_model (session_id TEXT PRIMARY KEY, model TEXT NOT NULL, recorded_at REAL NOT NULL)"
+        )
         self._migrate_model_requests_once()
 
     # Versions that an alias resolved to before 2026-12-23 and the alias that now
@@ -503,13 +506,9 @@ class TelegramStateStore:
         "claude-fable-5-2": "fable",
         "claude-mythos-5-2": "mythos",
         "gpt-6.1-terra": "terra",
-        "gpt-5.6-terra": "terra",
         "gpt-6.2-sol": "sol",
-        "gpt-5.6-sol": "sol",
         "gpt-6-luna": "luna",
-        "gpt-5.6-luna": "luna",
         "gpt-6.3-astra": "astra",
-        "gpt-6.2-astra": "astra",
         "gemini-4-hydrogen": "gemini",
         "local-sparks-glm-5.3-flash-uncensored": "glm",
     }
@@ -525,12 +524,25 @@ class TelegramStateStore:
         moved = 0
         conn.execute("BEGIN IMMEDIATE")
         try:
+            # A route whose launch named a full id chose that version on purpose: it stays pinned.
+            from obs_agent.config import is_floating_alias
+
+            deliberate: set[str] = set()
+            for row in conn.execute(
+                "SELECT t.child_chat_id, t.child_thread_id, a.requested_model FROM launch_attempt a "
+                "JOIN task_handle_state t ON t.task_id = a.task_id WHERE a.requested_model IS NOT NULL"
+            ):
+                requested = str(row["requested_model"]).strip()
+                if requested and requested.lower() not in ("inherit", "source") and not is_floating_alias(requested):
+                    deliberate.add(_route_key(int(row["child_chat_id"]), row["child_thread_id"]))
             rows = conn.execute(
                 "SELECT route_key, model_override FROM route_state "
                 "WHERE model_request IS NULL AND model_override IS NOT NULL"
             ).fetchall()
             for row in rows:
                 stored = str(row["model_override"])
+                if row["route_key"] in deliberate:
+                    continue
                 try:
                     clean, _ctx = split_context_suffix(stored)
                 except ValueError:
@@ -1041,6 +1053,29 @@ class TelegramStateStore:
                 model_request,
                 now,
             ),
+        )
+
+    def load_session_models(self) -> dict[str, str]:
+        """The model each session runs on (SessionManager.effective_model keeps it for that session)."""
+        conn = self._require_conn()
+        return {str(r["session_id"]): str(r["model"]) for r in conn.execute("SELECT session_id, model FROM session_model")}
+
+    def save_session_models(self, models: dict[str, str]) -> None:
+        conn = self._require_conn()
+        now = time.time()
+        with self.transaction():
+            conn.executemany(
+                "INSERT INTO session_model (session_id, model, recorded_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(session_id) DO NOTHING",
+                [(sid, model, now) for sid, model in models.items()],
+            )
+
+    def save_session_model(self, session_id: str, model: str) -> None:
+        conn = self._require_conn()
+        conn.execute(
+            "INSERT INTO session_model (session_id, model, recorded_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET model=excluded.model, recorded_at=excluded.recorded_at",
+            (session_id, model, time.time()),
         )
 
     def delete_route_state(self, *, chat_id: int, thread_id: int | None) -> None:

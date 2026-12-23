@@ -290,6 +290,22 @@ def model_line(model_id: str) -> str:
     return name
 
 
+_LINE_ALIASES = ("opus", "sonnet", "haiku", "fable", "mythos", "terra", "sol", "luna", "astra", "gemini", "glm")
+
+
+def alias_for_line(model_id: str) -> str:
+    """The alias that follows a versioned id's line (claude-opus-5-5[1m] -> opus[1m]); else the id."""
+    try:
+        clean, ctx = split_context_suffix(model_id)
+    except ValueError:
+        return model_id
+    line = model_line(clean)
+    for alias in _LINE_ALIASES:
+        if model_line(MODEL_RESOLUTION[alias]) == line:
+            return alias + (_context_suffix_for_tokens(ctx) if ctx is not None else "")
+    return model_id
+
+
 def default_session_budget_tokens(environ: Mapping[str, str] | None = None) -> int:
     """OBS's default context budget for a session that chose none (0 = model window)."""
     raw = ((environ if environ is not None else os.environ).get("OBS_DEFAULT_CONTEXT_TOKENS") or "").strip()

@@ -48,6 +48,7 @@ from obs_agent.context_stats import (
     format_context_snapshot_compact,
 )
 from obs_agent.config import (
+    alias_for_line,
     is_floating_alias,
     model_line,
     model_request,
@@ -84,6 +85,7 @@ from obs_agent.lineage import (
 from obs_agent.queueing import QueuedMessage, coerce_queued_message, first_routing_group
 from obs_agent.runner import ConversationRunner, DoneEvent, ResponseEndEvent, TextEvent, TurnEndEvent
 from obs_agent.session import SessionConnectStopped, SessionManager
+from obs_agent import session as _session_mod
 from obs_agent.session_info import (
     SessionViewContext, build_session_info, format_session_info_lines, session_context_window,
 )
@@ -419,6 +421,16 @@ def _path_is_within(path: Path, parent: Path) -> bool:
     normalized_path = path.expanduser().resolve(strict=False)
     normalized_parent = parent.expanduser().resolve(strict=False)
     return normalized_path == normalized_parent or normalized_parent in normalized_path.parents
+
+
+def _same_model_line(request: str, resolved: str) -> bool:
+    """Whether a stored alias request and a stored resolved id name the same model line."""
+    try:
+        return model_line(split_context_suffix(resolve_model(request))[0]) == model_line(
+            split_context_suffix(resolved)[0]
+        )
+    except ValueError:
+        return False
 
 
 def _fork_keeps_parent_budget(child_model: str, parent_planned_model: str | None) -> str:
@@ -2345,6 +2357,18 @@ class TelegramBot:
         # Children left over from older outages never are (vault-u3b.81). Unlike
         # the inbox floor, the marker's age does not matter here (obs-105).
         owed_scope = self._last_outage_inflight_scope()
+        # The version each session runs on: recorded ones, then each route's stored resolved
+        # id for its current session (what it has been running), saved in one transaction.
+        _session_mod.install_session_model_store(
+            self._state_store.load_session_models(), self._state_store.save_session_model
+        )
+        seeded = _session_mod.seed_session_models({
+            entry.session_id: entry.model_override
+            for entry in snapshot.route_states
+            if entry.session_id and entry.model_override
+        })
+        if seeded:
+            self._state_store.save_session_models(seeded)
         for entry in snapshot.route_states:
             route = TelegramRoute(chat_id=entry.chat_id, thread_id=entry.thread_id)
             if entry.topic_title or entry.topic_icon_custom_emoji_id:
@@ -2367,11 +2391,13 @@ class TelegramBot:
             state.spark_night_pi = entry.spark_night_pi
             state.idle_reset_pending = entry.idle_reset_pending
             # Restore model_override and user_hooks for non-Claude sessions
-            if entry.model_request or entry.model_override:
-                state.session_manager.model_override = entry.model_request or entry.model_override
-            if entry.session_id and entry.model_override:
-                # The stored resolved id is what this session runs on: it keeps it after the restart.
-                state.session_manager.pin_session_model(entry.session_id, entry.model_override)
+            request = entry.model_request
+            if request and entry.model_override and not _same_model_line(request, entry.model_override):
+                # Code that does not know model_request changed the model meanwhile (a rollback
+                # and roll-forward): model_override is the current choice.
+                request = None
+            if request or entry.model_override:
+                state.session_manager.model_override = request or entry.model_override
             if entry.effort_override:
                 from obs_agent.effort import normalize_effort
 
@@ -10698,6 +10724,8 @@ class TelegramBot:
     def _bot_for_state(self, state: TelegramSessionState) -> Any | None:
         return state.last_bot or self._primary_bot
 
+    # CACHE-PREFIX WARNING: activating another session on a route must keep that session's
+    # recorded model version (session.session_model); never re-resolve an alias for it.
     async def _activate_route_session(
         self,
         state: TelegramSessionState,
@@ -15947,6 +15975,7 @@ class TelegramBot:
         lineage_name: str | None = None,
         lineage_origin: str | None = None,
         model: str | None = None,
+        model_choice: str | None = None,
         effort: str | None = None,
         inherit_schedules: bool = True,
         env_override: dict[str, str] | None = None,
@@ -15960,18 +15989,14 @@ class TelegramBot:
         # A fork copies its parent's transcript, so it starts on the parent's version and
         # keeps it for that session (SessionManager.effective_model); an alias moves on at its
         # next new session.
-        child_request = model_request(model) if model else parent_state.session_manager.requested_model
-        child_model = resolve_model(child_request)
-        if is_fork and not model:
-            child_model = parent_state.session_manager.effective_model  # the copied history's model
-        elif is_fork and is_floating_alias(parent_state.session_manager.requested_model):
-            # A fork the launcher pointed at its source's own version keeps following the
-            # source's alias after this session (fork_model.choose returns a resolved id).
-            parent_request = parent_state.session_manager.requested_model
-            if model_line(split_context_suffix(child_model)[0]) == model_line(
-                split_context_suffix(resolve_model(parent_request))[0]
-            ):
-                child_request = split_context_suffix(parent_request)[0] + child_request[len(split_context_suffix(child_request)[0]):]
+        child_request = model_choice or (
+            model_request(model) if model else parent_state.session_manager.requested_model
+        )
+        # The model the child's first session runs on: the given (resolved) one, else for a
+        # fork the parent's running version (the copied history's), else the request resolved.
+        child_model = resolve_model(model) if model else (
+            parent_state.session_manager.effective_model if is_fork else resolve_model(child_request)
+        )
         if is_fork:
             budgeted = _fork_keeps_parent_budget(child_model, parent_state.session_manager.effective_model)
             if budgeted != child_model:
@@ -16247,7 +16272,7 @@ class TelegramBot:
         if child_session_id:
             # A fork's copied history runs on the model it was written with; its next
             # new session follows the alias.
-            child_state.session_manager.pin_session_model(child_session_id, child_model)
+            _session_mod.record_session_model(child_session_id, child_model, replace=True)
         child_state.session_manager.effort_override = selected_effort
         # --- User hooks ---
         # Resolve effective hooks: explicit hooks take precedence, then
@@ -18267,6 +18292,9 @@ class TelegramBot:
         prompt_file_content = str(args.get("prompt_file_content") or "").strip() or None
         model_raw = str(args.get("model") or "").strip()
         model = model_raw if model_raw and model_raw.lower() not in ("inherit", "source") else None
+        # What the child stores: an alias follows the newest version at its next new session, a
+        # full id given on purpose stays pinned (Daniel 2026-12-12; review ff006e8 F4).
+        model_choice = model_request(model) if model else None
         child_effort = args.get("effort")
         if is_fork:
             # A fork runs on its SOURCE's model and effort unless a same-family model is given
@@ -18277,6 +18305,21 @@ class TelegramBot:
                 source_jsonl_path=source_jsonl_path,
                 explicit=explicit_session_source,
             )
+            if model and is_floating_alias(model) and _same_model_line(model, source.model):
+                # CACHE-PREFIX WARNING: an alias of the source's own line means the source's running
+                # version, not the newest one; the copied history was written on it (review F3).
+                suffix = model[len(split_context_suffix(model)[0]):]
+                model = split_context_suffix(source.model)[0] + suffix if suffix.strip() else source.model
+            if model_choice is None:
+                if source.origin == "launcher":
+                    model_choice = state.session_manager.requested_model
+                else:
+                    owner_route = self._route_by_session_id.get(source_session_id) if source_session_id else None
+                    owner = self._get_state(owner_route, create=False) if owner_route is not None else None
+                    model_choice = (
+                        owner.session_manager.requested_model if owner is not None and source.origin == "route"
+                        else alias_for_line(source.model)
+                    )
             model, same_as_source = _fork_model.choose(
                 model,
                 source,
@@ -18324,6 +18367,7 @@ class TelegramBot:
             lineage_name=lineage_name,
             lineage_origin="agent_task_fork" if is_fork else "agent_task_fresh",
             model=model,
+            model_choice=model_choice,
             effort=child_effort,
             inherit_schedules=inherit_schedules,
             launcher_lineage=bool(is_fork and explicit_session_source),

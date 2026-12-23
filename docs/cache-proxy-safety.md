@@ -419,6 +419,14 @@ Any change to one of these (each carries a `CACHE-PREFIX WARNING` comment;
 
 ## Special cases
 
+- **Model aliases (2026-12-23).** A route stores an alias (`opus`, `terra`) and it
+  resolves to the newest version only when a session starts. Every later build of the
+  same conversation (resume, restart, reconnect, recovery fork, a reply that brings back
+  an older session, a fork's copied history) must run the version recorded for that
+  session id in `session_model` (`obs_agent.session.session_model`, transcript fallback).
+  A change to how `effective_model`, `set_session_id`, `_activate_route_session`, the
+  restore seeding or fork model choice works needs the full checklist: a different
+  version for the same history re-bills it silently.
 - **After any CLIProxyAPI upgrade or config change** run
   `.venv/bin/python scripts/cliproxy_cache_key_probe.py`. It checks that each
   conversation still gets its own GPT cache key (mechanism 8). Then run
