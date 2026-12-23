@@ -124,7 +124,8 @@ def test_settings_edits_that_switch_hooks_off_or_change_other_settings_are_refus
         res = asyncio.run(cb("Write", {"file_path": path, "content": json.dumps(after)}, None))
         assert isinstance(res, PermissionResultDeny), change
     for bad in ({"type": "prompt", "command": "x"}, {"type": "command", "command": ""},
-                {"type": "command", "command": "x", "timeout": 0}, {"type": "command", "command": "x", "extra": 1}):
+                {"type": "command", "command": "x", "timeout": 0}, {"type": "command", "command": "x", "extra": 1},
+                {"type": "command", "command": "x", "timeout": 10 ** 400}, {"type": "command", "command": "x", "timeout": 1e300}):
         after = json.loads(json.dumps(SETTINGS))
         after["hooks"]["PreToolUse"].append({"matcher": "Grep", "hooks": [bad]})
         res = asyncio.run(cb("Write", {"file_path": path, "content": json.dumps(after)}, None))

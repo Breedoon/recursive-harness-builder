@@ -187,8 +187,8 @@ def _malformed_hooks(hooks: Any) -> str | None:
                         or set(hook) - {"type", "command", "timeout"}
                         or ("timeout" in hook and (isinstance(hook["timeout"], bool)
                                                    or not isinstance(hook["timeout"], (int, float))
-                                                   or hook["timeout"] <= 0))):
-                    return f"a hooks.{event} hook must be {{type: command, command, optional timeout > 0}}"
+                                                   or not 0 < hook["timeout"] <= 86400))):
+                    return f"a hooks.{event} hook must be {{type: command, command, optional 0 < timeout <= 86400}}"
     return None
 
 
