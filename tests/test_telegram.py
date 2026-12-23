@@ -6151,7 +6151,8 @@ class TestForkTaskRuntime:
 
         child_state = bot._get_state(TelegramRoute(chat_id=-10067890, thread_id=334))
         assert child_state is not None
-        assert child_state.session_manager.model_override == "gpt-6.1-terra"
+        assert child_state.session_manager.model_override == "gpt"
+        assert child_state.session_manager.effective_model == "gpt-6.1-terra"
         child_options = child_state.session_manager.create_options()
         assert child_options.model == "gpt-6.1-terra[1m]"
         assert child_options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "500000"  # obs-115
@@ -6192,7 +6193,8 @@ class TestForkTaskRuntime:
 
         child_state = bot._get_state(TelegramRoute(chat_id=-10067890, thread_id=335))
         assert child_state is not None
-        assert child_state.session_manager.model_override == "gpt-6.1-terra[200k]"
+        assert child_state.session_manager.model_override == "gpt[200k]"
+        assert child_state.session_manager.effective_model == "gpt-6.1-terra[200k]"
         child_options = child_state.session_manager.create_options()
         assert child_options.model == "gpt-6.1-terra[200k]"
         assert child_options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "200000"
@@ -6233,7 +6235,8 @@ class TestForkTaskRuntime:
 
         child_state = bot._get_state(TelegramRoute(chat_id=-10067890, thread_id=336))
         assert child_state is not None
-        assert child_state.session_manager.model_override == "gpt-6.1-terra"
+        assert child_state.session_manager.model_override == "terra"
+        assert child_state.session_manager.effective_model == "gpt-6.1-terra"
         child_options = child_state.session_manager.create_options()
         assert child_options.model == "gpt-6.1-terra[1m]"
         assert child_options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "500000"  # obs-115
@@ -6279,8 +6282,9 @@ class TestForkTaskRuntime:
         )
         child_state = bot._get_state(TelegramRoute(chat_id=-10067890, thread_id=336))
         assert child_state is not None
+        assert child_state.session_manager.model_override == "qwen-fn"
         assert (
-            child_state.session_manager.model_override
+            child_state.session_manager.effective_model
             == "local-sparks-qwen3.8-flash-next-abliterated"
         )
         env = child_state.session_manager.create_options().env

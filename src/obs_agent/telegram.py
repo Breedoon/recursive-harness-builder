@@ -48,9 +48,13 @@ from obs_agent.context_stats import (
     format_context_snapshot_compact,
 )
 from obs_agent.config import (
+    is_floating_alias,
+    model_line,
+    model_request,
     normalize_model_for_claude_code,
     parse_context_suffix,
     resolve_model,
+    split_context_suffix,
 )
 from obs_agent import event_tap as _event_tap
 from obs_agent.events import StatusEvent
@@ -2316,7 +2320,11 @@ class TelegramBot:
             last_inbound_message_id=last_inbound,
             agent_lineage=state.agent_lineage,
             pending_obs_bootstrap=state.pending_obs_bootstrap,
-            model_override=state.session_manager.model_override,
+            # What the session runs on (outside readers), and the choice as given (OBS).
+            model_override=(
+                state.session_manager.effective_model if state.session_manager.model_override else None
+            ),
+            model_request=state.session_manager.model_override,
             user_hooks_json=user_hooks_json,
             effort_override=state.session_manager.effort_override,
             explicit_env_json=explicit_env_json,
@@ -2359,8 +2367,11 @@ class TelegramBot:
             state.spark_night_pi = entry.spark_night_pi
             state.idle_reset_pending = entry.idle_reset_pending
             # Restore model_override and user_hooks for non-Claude sessions
-            if entry.model_override:
-                state.session_manager.model_override = entry.model_override
+            if entry.model_request or entry.model_override:
+                state.session_manager.model_override = entry.model_request or entry.model_override
+            if entry.session_id and entry.model_override:
+                # The stored resolved id is what this session runs on: it keeps it after the restart.
+                state.session_manager.pin_session_model(entry.session_id, entry.model_override)
             if entry.effort_override:
                 from obs_agent.effort import normalize_effort
 
@@ -2840,7 +2851,7 @@ class TelegramBot:
         return _maint.shutdown_marker_path(self._state_dir())
 
     def _state_model_name(self, state: TelegramSessionState) -> str:
-        return str(state.session_manager.model_override or self._config.model or "")
+        return str(state.session_manager.effective_model or self._config.model or "")
 
     # ------------------------------------------------------------------
     # R38 gate (obs-76.3): words of a route that reads Daniel's recordings
@@ -5473,7 +5484,7 @@ class TelegramBot:
                 }
         effective_model = None
         if state is not None:
-            effective_model = state.session_manager.model_override or self._config.model
+            effective_model = state.session_manager.effective_model or self._config.model
         return {
             "route": route_payload,
             "team": team_payload,
@@ -9721,7 +9732,7 @@ class TelegramBot:
         if hooks is not None:
             state.session_manager.user_hooks = hooks
         if resolved_model:
-            state.session_manager.model_override = resolved_model
+            state.session_manager.model_override = model_request(model)
         if selected_effort:
             state.session_manager.effort_override = selected_effort
         bootstrap_xml = self._prime_obs_bootstrap(state, lineage=(title,), origin="new_trunk", is_fork=False)
@@ -12296,7 +12307,7 @@ class TelegramBot:
                 )
             else:
                 state.session_manager.model_override = (
-                    None if requested.lower() == "inherit" else resolve_model(requested)
+                    None if requested.lower() == "inherit" else model_request(requested)
                 )
                 effective_model = normalize_model_for_claude_code(
                     state.session_manager.effective_model
@@ -15946,9 +15957,26 @@ class TelegramBot:
     ) -> dict[str, Any]:
         from obs_agent.effort import child_effort_override, build_effort_env, resolve_effort
 
-        child_model = resolve_model(model) if model else parent_state.session_manager.effective_model
+        # A fork copies its parent's transcript, so it starts on the parent's version and
+        # keeps it for that session (SessionManager.effective_model); an alias moves on at its
+        # next new session.
+        child_request = model_request(model) if model else parent_state.session_manager.requested_model
+        child_model = resolve_model(child_request)
+        if is_fork and not model:
+            child_model = parent_state.session_manager.effective_model  # the copied history's model
+        elif is_fork and is_floating_alias(parent_state.session_manager.requested_model):
+            # A fork the launcher pointed at its source's own version keeps following the
+            # source's alias after this session (fork_model.choose returns a resolved id).
+            parent_request = parent_state.session_manager.requested_model
+            if model_line(split_context_suffix(child_model)[0]) == model_line(
+                split_context_suffix(resolve_model(parent_request))[0]
+            ):
+                child_request = split_context_suffix(parent_request)[0] + child_request[len(split_context_suffix(child_request)[0]):]
         if is_fork:
-            child_model = _fork_keeps_parent_budget(child_model, parent_state.session_manager.effective_model)
+            budgeted = _fork_keeps_parent_budget(child_model, parent_state.session_manager.effective_model)
+            if budgeted != child_model:
+                child_request = split_context_suffix(child_request)[0] + budgeted[len(split_context_suffix(budgeted)[0]):]
+                child_model = budgeted
         r38_mode, env_override = self._r38_launch_mode(
             parent_state=parent_state,
             child_model=child_model,
@@ -16215,7 +16243,11 @@ class TelegramBot:
         # compaction threshold, API key) for non-Claude models. When no explicit
         # model is provided, inherit the parent's effective model instead of
         # falling back to the shared config default.
-        child_state.session_manager.model_override = child_model
+        child_state.session_manager.model_override = child_request
+        if child_session_id:
+            # A fork's copied history runs on the model it was written with; its next
+            # new session follows the alias.
+            child_state.session_manager.pin_session_model(child_session_id, child_model)
         child_state.session_manager.effort_override = selected_effort
         # --- User hooks ---
         # Resolve effective hooks: explicit hooks take precedence, then
@@ -18024,7 +18056,7 @@ class TelegramBot:
             prompt_file_content=str(args.get("prompt_file_content") or "").strip() or None,
             hooks=args.get("hooks"),
             # Like AgentTask fork=false: an omitted model means the launcher's own model.
-            model=args.get("model") or state.session_manager.effective_model,
+            model=args.get("model") or state.session_manager.requested_model,
             effort=args.get("effort") if args.get("effort") not in (None, "inherit") else None,
             env=args.get("env"),
             origin=origin,

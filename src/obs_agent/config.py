@@ -252,6 +252,44 @@ def resolve_model(shorthand: str) -> str:
     return resolved
 
 
+def is_floating_alias(model_str: str) -> bool:
+    """Whether a stored model choice is an alias that follows the newest version of its family."""
+    try:
+        clean, _ctx = split_context_suffix(model_str)
+    except ValueError:
+        return False
+    return clean.lower().strip() in MODEL_RESOLUTION
+
+
+def model_request(shorthand: str) -> str:
+    """The form OBS stores for a model choice (Daniel 2026-12-12: "I want default to always be latest model").
+
+    An alias stays an alias, lower-cased, and is resolved when a session starts, so a
+    chat moves to the newest version at its next new session. Any other name is kept as
+    given: a full version id is a deliberate pin. The context suffix is kept.
+    """
+    clean, ctx_tokens = split_context_suffix(shorthand)
+    key = clean.lower().strip()
+    base = key if key in MODEL_RESOLUTION else clean.strip()
+    return base + (_context_suffix_for_tokens(ctx_tokens) if ctx_tokens is not None else "")
+
+
+_LINE_RES = (
+    re.compile(r"^(claude-[a-z]+)-\d[\w.-]*$"),  # claude-opus-5-6 -> claude-opus
+    re.compile(r"^gpt-[\d.]+-([a-z]+)$"),  # gpt-6.1-terra -> terra
+)
+
+
+def model_line(model_id: str) -> str:
+    """The family and tier a versioned id belongs to; an unversioned name is its own family."""
+    name = model_id.lower().strip()
+    for pattern in _LINE_RES:
+        match = pattern.match(name)
+        if match:
+            return match.group(1)
+    return name
+
+
 def default_session_budget_tokens(environ: Mapping[str, str] | None = None) -> int:
     """OBS's default context budget for a session that chose none (0 = model window)."""
     raw = ((environ if environ is not None else os.environ).get("OBS_DEFAULT_CONTEXT_TOKENS") or "").strip()

@@ -179,6 +179,9 @@ class SessionManager:
         # CLI-cap reservation is released.
         self._connecting_client: ClaudeSDKClient | None = None
         self._session_id: str | None = None
+        # (session id, model id it runs on): an alias resolves once per session (pin_session_model).
+        self._model_pin: tuple[str, str] | None = None
+        self._built_model: str | None = None
         self._turn_priority_key = secrets.token_hex(16)
         self._spark_route_key = secrets.token_hex(16)
         # P0 2026-12-03: a turn for a direct human message never waits on the live-CLI cap.
@@ -232,8 +235,24 @@ class SessionManager:
     def session_id(self) -> str | None:
         return self._session_id
 
+    def pin_session_model(self, session_id: str | None, model: str | None) -> None:
+        """Record the model a session runs on, so an alias does not move it mid-conversation."""
+        from obs_agent.config import split_context_suffix
+
+        if not session_id or not model:
+            self._model_pin = None
+            return
+        try:
+            clean, _ctx = split_context_suffix(model)
+        except ValueError:
+            return
+        self._model_pin = (session_id, clean.strip())
+
     def set_session_id(self, session_id: str) -> None:
         """Store the session ID from SDK init and record activity."""
+        if self._built_model and (self._model_pin is None or self._model_pin[0] != session_id):
+            # A new or re-keyed session keeps the model its client was built with.
+            self.pin_session_model(session_id, self._built_model)
         self._session_id = session_id
         self.last_activity = time.time()
         pending, self._pending_cli_runtime = self._pending_cli_runtime, None
@@ -301,9 +320,48 @@ class SessionManager:
         return self._sdk_env_overrides
 
     @property
+    def requested_model(self) -> str:
+        """The stored choice: an alias (follows the newest version) or a pinned id, with any budget.
+
+        Copy this, not effective_model, when another route inherits the choice.
+        """
+        if self.model_override:
+            return self.model_override
+        default = getattr(self.config, "default_model", None)
+        if default:
+            from obs_agent.config import model_request, resolve_model
+
+            try:
+                if resolve_model(default) == self.config.model:
+                    return model_request(default)
+            except ValueError:
+                pass
+        return self.config.model
+
+    @property
     def effective_model(self) -> str:
-        """Return the requested OBS model/budget, before CLI capacity translation."""
-        return self.model_override or self.config.model
+        """The resolved OBS model/budget for this session, before CLI capacity translation.
+
+        An alias resolves to the newest version when a session starts, and a running
+        session keeps the version it began on (Daniel 2026-12-12, trunk 2026-12-23: a
+        model change mid-conversation re-bills its whole cache), until /clear, a reset
+        or a checkpoint starts a new session.
+        """
+        from obs_agent.config import is_floating_alias, model_line, resolve_model, split_context_suffix
+
+        requested = self.requested_model
+        try:
+            resolved = resolve_model(requested)
+        except ValueError:
+            return requested
+        pin = self._model_pin
+        if not self._session_id or not is_floating_alias(requested) or pin is None or pin[0] != self._session_id:
+            return resolved
+        recorded = pin[1]
+        clean, _ctx = split_context_suffix(resolved)
+        if not recorded or recorded == clean or model_line(recorded) != model_line(clean):
+            return resolved
+        return recorded + resolved[len(clean):]
 
     @property
     def effective_effort(self) -> str:
@@ -635,6 +693,7 @@ class SessionManager:
                 resolved_model, context_tokens=model_window_tokens(resolved_model.model)
             )
         clean_model = resolved_model.model
+        self._built_model = clean_model
         context_tokens = resolved_model.context_tokens
         requested_model = resolved_model.model_with_context
         is_local_provider = clean_model.lower().startswith("local-")
@@ -1212,6 +1271,7 @@ class SessionManager:
     def reset(self) -> None:
         """Reset for a fresh start after memory flush."""
         self._session_id = None
+        self._model_pin = self._built_model = None
         self.last_activity = None
         # Mark client as stale — next get_client() will create fresh
         self._connected = False
@@ -1292,6 +1352,8 @@ class SessionManager:
                 target.health.first_unsafe_tail_uuid,
                 target.health.first_poison_uuid,
             )
+            if self._model_pin is not None and self._model_pin[0] == old_session_id:
+                self._model_pin = (new_session_id, self._model_pin[1])  # same conversation, same model
             self._session_id = new_session_id
             self.last_activity = time.time()
             _event_tap.emit("recovery", source="poisoned_session", outcome="forked", old_session_id=old_session_id, session_id=new_session_id, reason=target.health.unsafe_tail_reason, agent_name=self._sdk_env_overrides.get("CLAUDE_CODE_AGENT_NAME"), team=self._sdk_env_overrides.get("CLAUDE_CODE_TEAM_NAME"))
@@ -1310,4 +1372,5 @@ class SessionManager:
         """Async reset that also disconnects the client cleanly."""
         await self.disconnect()
         self._session_id = None
+        self._model_pin = self._built_model = None
         self.last_activity = None
