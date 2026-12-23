@@ -10,13 +10,36 @@ _PRODUCTION_BOT_ENV_KEYS = (
     "OBS_PROD_TELEGRAM_BOT_TOKEN",
     "OBS_PROD_TELEGRAM_BOT_TOKENS",
 )
+# Test bot keys and Telegram user sessions: removed by name, and their values
+# removed from any other variable, like the production bot keys.
+_TELEGRAM_SECRET_ENV_KEYS = (
+    "OBS_TEST_TELEGRAM_BOT_TOKEN",
+    "OBS_TEST_TELEGRAM_BOT_TOKENS",
+    "OBS_TEST_TELEGRAM_SESSION",
+    "OBS_TEST_TELEGRAM_API_HASH",
+    "OBS_TEST_TELEGRAM_API_ID",
+    "OBS_TELEGRAM_USERBOT_SESSION",
+    "OBS_TELEGRAM_USERBOT_API_HASH",
+    "OBS_TELEGRAM_USERBOT_API_ID",
+    "OBS_PROD_TELEGRAM_USERBOT_SESSION",
+    "OBS_PROD_TELEGRAM_USERBOT_API_HASH",
+    "OBS_PROD_TELEGRAM_USERBOT_API_ID",
+)
+_VALUE_STRIPPED_ENV_KEYS = _PRODUCTION_BOT_ENV_KEYS + tuple(
+    key for key in _TELEGRAM_SECRET_ENV_KEYS if not key.endswith("_API_ID")
+)
+# Removed by name only: OBS itself hands the local gateway key to local-model
+# children as ANTHROPIC_AUTH_TOKEN (session.py), which must keep working.
+# Agents that need it read /run/secrets/obs-local-llm-auth.
+_NAME_ONLY_ENV_KEYS = ("OBS_LOCAL_LLM_AUTH_TOKEN",)
+_STRIPPED_ENV_KEYS = frozenset(_PRODUCTION_BOT_ENV_KEYS + _TELEGRAM_SECRET_ENV_KEYS + _NAME_ONLY_ENV_KEYS)
 _BOT_ENV_PATCHED = False
 
 
 def _without_production_bot_tokens(values: dict[str, str], tokens: set[str]) -> dict[str, str]:
     cleaned = {}
     for key, value in values.items():
-        if key in _PRODUCTION_BOT_ENV_KEYS:
+        if key in _STRIPPED_ENV_KEYS:
             continue
         if any(token in value for token in tokens):
             value = ",".join(part for part in value.split(",") if part.strip() not in tokens)
@@ -63,6 +86,15 @@ def ensure_production_bot_env_patch() -> None:
                     for token in parent.get(key, "").split(",")
                     if token.strip()
                 )
+            # Short values (a stray "1") would erase unrelated text.
+            tokens.update(
+                token.strip()
+                for values in (parent, environment)
+                for key in _VALUE_STRIPPED_ENV_KEYS
+                if key not in _PRODUCTION_BOT_ENV_KEYS
+                for token in values.get(key, "").split(",")
+                if len(token.strip()) >= 8
+            )
             kwargs["env"] = _without_production_bot_tokens(environment, tokens)
             return await original_anyio.open_process(*args, **kwargs)
 
