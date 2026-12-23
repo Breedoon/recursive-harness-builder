@@ -89,6 +89,67 @@ async def _first_daemon(
 
 
 @pytest.mark.asyncio
+async def test_clear_detaches_running_child_across_crash_restore(config):
+    first = _bot(config)
+    parent = first._get_state(PARENT, topic_title="Parent")
+    parent.session_manager.set_session_id("sid-parent")
+    child_route = TelegramRoute(chat_id=67890, thread_id=501)
+    record = _child_record(child_route, task_id="t-clear")
+    child = first._get_state(child_route, topic_title="Child")
+    child.session_manager.set_session_id(record.child_session_id)
+    first._fork_tasks_by_id[record.task_id] = record
+    first._fork_task_by_child_route[child_route] = record.task_id
+    parent.active_fork_task_ids.add(record.task_id)
+    first._task_launch_parent[record.task_id] = PARENT
+    first._register_team_worker_record(record)
+    first._persist_state_for_route(child_route)
+    with patch.object(parent.session_manager, "async_reset", new_callable=AsyncMock):
+        await first._reset_route_state(parent, discard_delivery=True)
+    first.write_crash_snapshot()
+    await first.shutdown()
+    restored = await _restored(config)
+    rec = restored._fork_tasks_by_id[record.task_id]
+    assert rec.callback_owed is False
+    assert rec.parent_route == PARENT
+    assert record.task_id not in restored._task_launch_parent
+    restored_parent = restored._get_state(PARENT)
+    with patch.object(restored, "_send_system_html_message", new_callable=AsyncMock) as send:
+        await restored._notify_parent_of_stall(rec, stalled=600, busy=0.0)
+    send.assert_not_awaited()
+    assert restored_parent.hook_state.message_queue.empty()
+    await restored.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_clear_detaches_finishing_child_across_crash_restore(config):
+    first = _bot(config)
+    parent = first._get_state(PARENT, topic_title="Parent")
+    parent.session_manager.set_session_id("sid-parent")
+    child_route = TelegramRoute(chat_id=67890, thread_id=502)
+    record = _child_record(child_route, task_id="t-finishing")
+    child = first._get_state(child_route, topic_title="Child")
+    child.session_manager.set_session_id(record.child_session_id)
+    first._fork_tasks_by_id[record.task_id] = record
+    first._fork_task_by_child_route[child_route] = record.task_id
+    first._register_team_worker_record(record)
+    first._persist_state_for_route(child_route)
+    db = first._state_store._require_conn()
+    db.execute("INSERT INTO telegram_finishing VALUES(?,?,?,?,?,?,?,?)",
+               (record.task_id, time.time(), "done", None, 0, 1, None, "[]"))
+    with patch.object(parent.session_manager, "async_reset", new_callable=AsyncMock):
+        await first._reset_route_state(parent, discard_delivery=True)
+    await first.shutdown()
+    restored = await _restored(config)
+    with patch.object(restored, "_finish_fork_delivery", new_callable=AsyncMock) as finish:
+        restored._restore_callback_delivery(maint.ResumeMarker(requested_at=time.time(), source="test", entries=[]))
+        await asyncio.gather(*list(restored._fork_task_tasks.values()))
+    finish.assert_awaited_once()
+    assert finish.await_args.args[0].emit_parent_callback is False
+    assert restored._get_state(PARENT).hook_state.message_queue.empty()
+    await restored.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_crash_restore_marks_midrun_child_as_owing_callback(config):
     child = TelegramRoute(chat_id=67890, thread_id=501)
     await _first_daemon(config, [_child_record(child, task_id="t-501")])

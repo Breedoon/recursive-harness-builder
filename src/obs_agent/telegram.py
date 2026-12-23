@@ -706,6 +706,7 @@ class _ForkTaskRecord:
     # worker; that run's completion goes back to it. In memory only.
     wake_source_route: TelegramRoute | None = None
     emit_parent_callback: bool = True
+    parent_callback_discarded: bool = False
     # A reply carried through a restart chooses the branch. Its text is
     # still submitted exactly once by the pending queue.
     resume_trigger: QueuedMessage | None = None
@@ -2674,6 +2675,7 @@ class TelegramBot:
                 emit_parent_callback=False,
                 notify_parent_on_completion=entry.notify_parent_on_completion,
                 hold_parent_notice=entry.hold_parent_notice,
+                parent_callback_discarded=entry.parent_callback_discarded,
             )
             if (entry.created_at or 0.0) >= time.time() - 86400:
                 # vault-6dmhk.1: a restart restoring a recent handle is not a launch.
@@ -2683,6 +2685,7 @@ class TelegramBot:
                     logger.warning("[restore] could not record restore of task_id=%s", entry.task_id, exc_info=True)
             record.callback_owed = (
                 owed_scope is not None
+                and not record.parent_callback_discarded
                 and self._restored_record_owes_callback(record)
                 and self._record_cut_off_by_last_outage(record, owed_scope)
             )
@@ -2703,7 +2706,7 @@ class TelegramBot:
                 if record.team_name and record.agent_name:
                     record.idle_ready = True
             self._fork_tasks_by_id[record.task_id] = record
-            if record.parent_route != record.child_route:
+            if record.parent_route != record.child_route and not record.parent_callback_discarded:
                 self._task_launch_parent.setdefault(record.task_id, record.parent_route)
             self._fork_task_by_child_route[child_route] = record.task_id
             if record.team_name and record.agent_name:
@@ -3778,7 +3781,10 @@ class TelegramBot:
             record.completed_at = row["completed"]
             record.result_text, record.error = row["result"], row["error"]
             record.child_completion_message_id = row["child_anchor"]
-            record.emit_parent_callback = bool(row["emit"]) and record.parent_route != record.child_route
+            record.emit_parent_callback = (
+                bool(row["emit"]) and record.parent_route != record.child_route
+                and not record.parent_callback_discarded
+            )
             record.callback_owed = False
             child = self._get_state(record.child_route, create=False)
             parent = self._get_state(record.parent_route, create=False)
@@ -4105,7 +4111,9 @@ class TelegramBot:
             record.resume_answer = entry.answer_pending
             record.resume_trigger = queued[0] if queued and queued[0].reply_to_message_id is not None else None
             record.idle_ready = False
-            record.emit_parent_callback = record.parent_route != record.child_route
+            record.emit_parent_callback = (
+                record.parent_route != record.child_route and not record.parent_callback_discarded
+            )
             record.callback_owed = False
             parent_state = self._get_state(record.parent_route, create=False)
             if parent_state is not None and parent_state.last_bot is None:
@@ -7811,6 +7819,7 @@ class TelegramBot:
             completed_at=record.completed_at,
             notify_parent_on_completion=record.notify_parent_on_completion,
             hold_parent_notice=record.hold_parent_notice,
+            parent_callback_discarded=record.parent_callback_discarded,
         )
 
     def _record_launch_attempt(self, record: _ForkTaskRecord, args: dict[str, Any], *, launch_kind: str) -> None:
@@ -8409,9 +8418,11 @@ class TelegramBot:
             logger.debug("Route interrupt failed route=%s", state.route, exc_info=True)
             return False
 
-    async def _cancel_route_fork_tasks(self, route: TelegramRoute, status: str) -> None:
+    async def _cancel_route_fork_tasks(
+        self, route: TelegramRoute, status: str, *, child_only: bool = False,
+    ) -> None:
         for task_id, record in list(self._fork_tasks_by_id.items()):
-            if record.child_route != route and record.parent_route != route:
+            if record.child_route != route and (child_only or record.parent_route != route):
                 continue
             await self._cancel_fork_task_record(task_id, record, status)
 
@@ -9972,6 +9983,8 @@ class TelegramBot:
 
     async def _notify_parent_of_stall(self, record: _ForkTaskRecord, *, stalled: float, busy: float) -> None:
         """Tell the launching parent that its child's open turn has made no progress."""
+        if record.parent_callback_discarded:
+            return
         if record.parent_route == record.child_route:
             # vault-kng7c: a wake re-pointed the record at the child itself; a
             # launcher still waiting for this child's result is told instead.
@@ -10683,6 +10696,12 @@ class TelegramBot:
         for task, launcher in list(self._task_launch_parent.items()):
             if launcher == route:
                 del self._task_launch_parent[task]
+        db.execute(
+            "UPDATE task_handle_state SET parent_callback_discarded=1 "
+            "WHERE parent_chat_id=? AND parent_thread_id IS ? "
+            "AND NOT (child_chat_id=? AND child_thread_id IS ?)",
+            (route.chat_id, route.thread_id, route.chat_id, route.thread_id),
+        )
         for record in self._fork_tasks_by_id.values():
             if record.wake_source_route == route:
                 # A detached wake still belongs to the recipient. Convert
@@ -10696,6 +10715,8 @@ class TelegramBot:
                 record.wake_source_route = None
             if record.parent_route == route:
                 record.emit_parent_callback = record.callback_owed = False
+                if record.child_route != route:
+                    record.parent_callback_discarded = True
         self._refresh_crash_snapshot("explicit_reset")
 
     async def _reset_route_state(self, state: TelegramSessionState, *, discard_delivery: bool = False) -> None:
@@ -12099,8 +12120,8 @@ class TelegramBot:
             state.last_bot = context.bot
             state.hook_state.interrupt_flag = True
             state.hook_state.pause_queue_delivery = False
-            self._mark_task_terminal_request(state.route, "failed")
-            await self._cancel_route_fork_tasks(state.route, status="failed")
+            self._mark_child_task_terminal_request(state.route, "failed")
+            await self._cancel_route_fork_tasks(state.route, status="failed", child_only=True)
 
         for state in states:
             lock = self._get_route_lock(state.route)
@@ -16856,6 +16877,7 @@ class TelegramBot:
         record.wake_source_content = None
         record.wake_source_route = None
         record.emit_parent_callback = owed_callback or reply_state is not None
+        record.parent_callback_discarded = False
         self._register_team_worker_record(record)
         await self._schedule_fork_task(
             task_id=record.task_id,
@@ -17697,6 +17719,7 @@ class TelegramBot:
         record.wake_source_content = None
         record.wake_source_route = None
         record.emit_parent_callback = True
+        record.parent_callback_discarded = False
         record.notify_parent_on_completion = self._coerce_fork_flag(args.get("notify_parent_on_completion"))
         record.hold_parent_notice = args.get("hold_parent_notice") is True
         record.answering_recheck = False

@@ -3859,6 +3859,42 @@ class TestForkViaReply:
 
 
 class TestCommands:
+    async def test_clear_parent_does_not_stop_child(self, config):
+        bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
+        parent = TelegramRoute(chat_id=67890, thread_id=321)
+        child = TelegramRoute(chat_id=67890, thread_id=322)
+        parent_state = bot._get_state(parent)
+        child_state = bot._get_state(child)
+        record = _ForkTaskRecord(
+            task_id="task-child", parent_route=parent,
+            parent_session_id_at_launch="sid-parent", parent_source_uuid="parent-uuid",
+            child_route=child, child_session_id="sid-child", prompt="continue work",
+        )
+        bot._fork_tasks_by_id[record.task_id] = record
+        bot._fork_task_by_child_route[child] = record.task_id
+        parent_state.active_fork_task_ids.add(record.task_id)
+        child_state.hook_state.enqueue(QueuedMessage(text="carry on"))
+        running = asyncio.create_task(asyncio.Event().wait())
+        bot._fork_task_tasks[record.task_id] = running
+        ctx = _make_context()
+        try:
+            with patch.object(parent_state.session_manager, "async_reset", new_callable=AsyncMock):
+                await bot.handle_clear(_make_update("/clear", thread_id=321), ctx)
+            assert record.terminal_request is None
+            assert record.status not in {"failed", "stopped"}
+            assert bot._fork_task_by_child_route.get(child) == record.task_id
+            assert not child_state.hook_state.interrupt_flag
+            assert not running.done()
+            assert child_state.hook_state.message_queue.qsize() == 1
+            child_state.last_bot = ctx.bot
+            with patch.object(bot, "_run_and_send", new_callable=AsyncMock) as deliver:
+                await bot._deliver_background_queue(child_state)
+            deliver.assert_awaited_once()
+            assert child_state.pending_messages[0].text == "carry on"
+        finally:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+
     async def test_clear_resets_route_state_and_keeps_identity(self, config):
         bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
         route = TelegramRoute(chat_id=67890, thread_id=321)
