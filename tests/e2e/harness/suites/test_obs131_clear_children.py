@@ -37,7 +37,7 @@ async def test_clear_preserves_child_and_queued_message(lane, restart):
     await lane.command(topic, "/clear")
     cleared = await lane.wait(
         "telegram_send", agent=parent,
-        match=lambda e: "session cleared" in str(e.get("text") or ""), after=start, timeout=120,
+        match=lambda e: "session cleared" in str(e.get("text_head") or ""), after=start, timeout=120,
     )
     if restart:
         await lane.restart_obs("maintenance")
@@ -45,7 +45,7 @@ async def test_clear_preserves_child_and_queued_message(lane, restart):
     assert not end.get("failed"), end
     reply = await lane.wait(
         "telegram_send", agent=child,
-        match=lambda e: f"CHILD-QUEUED-{nonce}" in str(e.get("text") or ""),
+        match=lambda e: str(e.get("text_head") or "").strip() == f"CHILD-QUEUED-{nonce}",
         after=cleared, timeout=360,
     )
     assert reply
