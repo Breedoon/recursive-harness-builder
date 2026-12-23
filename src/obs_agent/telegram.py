@@ -13572,6 +13572,16 @@ class TelegramBot:
                 )
             else:
                 _ctx_line = "\nContext: first turn"
+            if (
+                state.inflight_first_turn
+                and trigger_message is not None
+                and trigger_message.sender_user_id is not None
+                and trigger_message.sender_user_id == self._config.telegram_principal_user_id
+            ):
+                # Before his words, so they stay the last thing in the message.
+                remember = _remember_list_block(self._config.vault_path)
+                if remember:
+                    run_user_text = f"{remember}\n\n{run_user_text}"
             run_user_text = f"<system-note>\nTime: {_now_str}{_ctx_line}\n</system-note>\n\n{run_user_text}"
 
             # A restarted turn can still be in the same stalled episode. Keep
@@ -14437,6 +14447,8 @@ class TelegramBot:
             text=annotated_user_text,
             telegram_message_id=update.effective_message.message_id,
             reply_to_message_id=reply_to_message_id,
+            sender_user_id=(None if getattr(update.effective_user, "is_bot", None) is not False
+                            else update.effective_user.id),
             direct_human=(update.effective_user.id in tuple(
                 getattr(self._config, "direct_human_user_ids", (227177188, 1350518665)))
                           and getattr(update.effective_user, "is_bot", None) is False),
@@ -19425,6 +19437,38 @@ def _cli_stall_notify_seconds() -> float:
         return max(0.0, float(raw)) if raw else 1800.0
     except ValueError:
         return 1800.0
+
+
+_REMEMBER_LIST_PATH = "Projects/Personal Projects/Vault System/Remember for Next Time.md"
+_REMEMBER_LIST_MAX_CHARS = 8000  # about 2,000 tokens
+
+
+def _remember_list_block(vault_path) -> str:
+    """Daniel's "remember this" list for a chat's first message from him (vault-6l11l.3).
+
+    Written into the saved first message, so it survives resume and is part of
+    the cached prefix from the start. Same lines as register.py's task briefs.
+    """
+    try:
+        text = (Path(vault_path) / _REMEMBER_LIST_PATH).read_text(encoding="utf-8")
+    except (OSError, TypeError, ValueError):
+        return ""
+    lines = [re.sub(r"\s*%%src: ([^%]*)%%", r" (his words: \1)", line)
+             for line in text.splitlines() if line.startswith("- ") and "%%src:" in line]
+    if not lines:
+        return ""
+    head = ('<remember-list source="' + _REMEMBER_LIST_PATH + '">\n'
+            'What Daniel asked agents to remember ("you" is Daniel; apply what fits this chat, ignore the rest):\n')
+    body, used = [], len(head)
+    for line in lines:
+        if used + len(line) + 1 > _REMEMBER_LIST_MAX_CHARS:
+            body.append("- (list cut here; the rest is in the note)")
+            break
+        body.append(line)
+        used += len(line) + 1
+    # Inside a system-note: tools that read his words (autoreg, transcript-quote)
+    # already skip OBS's notes, so the list is never quoted as something he said.
+    return "<system-note>\n" + head + "\n".join(body) + "\n</remember-list>\n</system-note>"
 
 
 def _read_proc_rchar(pid: int) -> int | None:
