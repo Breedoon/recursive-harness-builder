@@ -8103,6 +8103,22 @@ class TelegramBot:
             if record.terminal_request is None:
                 record.terminal_request = status
 
+    def _clear_revived_task_stop(self, route: TelegramRoute) -> None:
+        """vault-cik3a: a turn that starts unstopped revives a stopped agent.
+
+        The stop recorded on its finished tasks is over; left in place, it
+        makes a restart drop this turn (and later ones) as stopped. A task
+        whose own run is still going keeps the mark, so it ends as stopped.
+        """
+        for task_id, record in self._fork_tasks_by_id.items():
+            if record.child_route != route or record.terminal_request is None:
+                continue
+            run = self._fork_task_tasks.get(task_id)
+            if run is not None and not run.done():
+                continue
+            record.terminal_request = None
+            self._persist_task_handle_record(record)
+
     def _resolve_existing_tree_state(
         self,
         *,
@@ -9459,7 +9475,8 @@ class TelegramBot:
             persist()
             if not args.get("observe_only"):
                 latch = child.hook_state.stop_latched_at if child is not None else None
-                if record.terminal_request != "stopped" and latch is None:
+                # A confirmed stop is not repeated against an agent woken since (vault-cik3a).
+                if receipt["stop_requested_at"] is None and record.terminal_request != "stopped" and latch is None:
                     callbacks = self.__dict__.setdefault("_control_stop_callbacks", {})
                     callback = callbacks.get(key)
                     if callback is None:
@@ -13457,6 +13474,8 @@ class TelegramBot:
         # A latched task stop (obs-2) survives turn starts: a turn that starts
         # without explicit new input stays marked stopped and cannot reconnect.
         state.hook_state.stop_requested_at = state.hook_state.stop_latched_at
+        if state.hook_state.stop_requested_at is None:
+            self._clear_revived_task_stop(state.route)
         state.hook_state.pause_queue_delivery = False
         run_user_text = user_text
         # A stop ends the prior turn, not the task described by the next message.
