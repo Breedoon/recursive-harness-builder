@@ -59,7 +59,7 @@ def lane_identity(lane_dir: Path, manifest: dict) -> dict:
             if process.get("argv0") != requested:
                 row["errors"].append("native process argv0 differs from requested CLI")
         for end in completions:
-            used_ends.add(end["seq"])
+            used_ends.add((end.get("pid"), end["seq"]))
             if (end.get("cli_path") or BUNDLED_PATH) != requested or end.get("cli_runtime") != expected_runtime:
                 row["errors"].append("turn_end differs from requested CLI")
         row["status"] = "SETUP-INVALID" if row["errors"] else "MATCH"
@@ -101,7 +101,7 @@ def lane_identity(lane_dir: Path, manifest: dict) -> dict:
         if (process["pid"], process["start"]) not in used_processes:
             errors.append({"reason": "CLI process has no matching session_build", "process": process})
     for end in ends:
-        if end["seq"] not in used_ends:
+        if (end.get("pid"), end["seq"]) not in used_ends:
             errors.append({"reason": "turn_end has no matching session_build", "turn_end": end})
     return {"lane": lane_dir.name, "requested": manifest.get("cli_path") or BUNDLED_PATH,
             "status": "SETUP-INVALID" if errors else "MATCH" if rows else "NOT-EXERCISED",

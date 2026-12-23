@@ -11,7 +11,9 @@ import pytest
 pytestmark = [pytest.mark.suite("obs131-clear")]
 
 
-@pytest.mark.parametrize("fault", [None, "no-recovery", "no-completion", "wrong-argv", "wrong-daemon"])
+@pytest.mark.parametrize("fault", [None, "no-recovery", "no-completion", "wrong-argv", "wrong-daemon",
+                                  "wrong-successor-cli", "other-agent", "other-session", "fresh-successor",
+                                  "failed-successor", "unmatched-turn"])
 def test_restart_identity_gate_rejects_missing_evidence(tmp_path, fault):
     from tests.e2e.harness.identity import BUNDLED_PATH, lane_identity
 
@@ -40,6 +42,18 @@ def test_restart_identity_gate_rejects_missing_evidence(tmp_path, fault):
         processes[0]["argv0"] = "/wrong/cli"
     elif fault == "wrong-daemon":
         events[1]["pid"] = 10
+    elif fault == "wrong-successor-cli":
+        processes[1]["argv0"] = "/wrong/cli"
+    elif fault == "other-agent":
+        events[1]["agent_name"] = "other"
+    elif fault == "other-session":
+        events[1]["session_id"] = "other"
+    elif fault == "fresh-successor":
+        events[2]["source"] = "fresh"
+    elif fault == "failed-successor":
+        events[3]["failed"] = True
+    elif fault == "unmatched-turn":
+        events.append({**events[3], "agent_name": "other", "pid": 12})
     for name, records in (("events.jsonl", events), ("cli-processes.jsonl", processes)):
         (lane / name).write_text("".join(json.dumps(r) + "\n" for r in records))
     result = lane_identity(lane, {})
@@ -70,6 +84,11 @@ store = TelegramStateStore(p)
 store.initialize()
 row = store._require_conn().execute("SELECT status,updated_at,parent_callback_discarded FROM task_handle_state WHERE task_id='t'").fetchone()
 assert tuple(row) == ('launched', 11.0, 0), tuple(row)
+handles = store.load_snapshot().task_handle_states
+assert len(handles) == 1 and handles[0].task_id == 't' and not handles[0].parent_callback_discarded
+store.close()
+store.initialize()
+assert store._require_conn().execute("SELECT count(*) FROM task_handle_state").fetchone()[0] == 1
 store.close()
 '''
     result = await lane.exec(
@@ -147,15 +166,24 @@ async def test_clear_preserves_child_and_queued_message(lane, restart):
         match=lambda e: str(e.get("text_head") or "").strip() == f"CHILD-QUEUED-{nonce}",
         after=cleared, timeout=360,
     )
+    deadline = time.monotonic() + 120
+    while True:
+        with lane.state_db() as db:
+            handle = db.execute(
+                "SELECT task_id,status,parent_callback_message_id FROM task_handle_state "
+                "WHERE agent_name=? ORDER BY updated_at DESC LIMIT 1", (child,),
+            ).fetchone()
+            finishing = db.execute(
+                "SELECT count(*) FROM telegram_finishing WHERE task=?", (handle[0],),
+            ).fetchone()[0] if handle else 1
+            callbacks = db.execute(
+                "SELECT count(*) FROM telegram_callbacks WHERE chat=? AND topic IS ?",
+                (topic.chat_id, topic.topic_id),
+            ).fetchone()[0]
+        if handle and handle[1] == "completed" and not finishing:
+            break
+        assert time.monotonic() < deadline, ("child delivery did not finish", handle, finishing)
+        await asyncio.sleep(0.25)  # obs-e2e-lint: allow (delivery transaction has no event)
     lane.assert_none("turn_start", match={"topic_id": topic.topic_id}, after=cleared)
-    with lane.state_db() as db:
-        handle = db.execute(
-            "SELECT parent_callback_message_id FROM task_handle_state "
-            "WHERE agent_name=? ORDER BY updated_at DESC LIMIT 1", (child,),
-        ).fetchone()
-        callbacks = db.execute(
-            "SELECT count(*) FROM telegram_callbacks WHERE chat=? AND topic IS ?",
-            (topic.chat_id, topic.topic_id),
-        ).fetchone()[0]
-    assert handle and handle[0] is None
+    assert handle[2] is None
     assert callbacks == 0
