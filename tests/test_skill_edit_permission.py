@@ -85,9 +85,10 @@ def test_settings_edit_that_adds_a_hook_is_allowed(tmp_path):
     assert isinstance(asyncio.run(cb("Write", {"file_path": path, "content": json.dumps(after)}, None)),
                       PermissionResultAllow)
     text = (vault / ".claude/settings.json").read_text()
-    edit = {"file_path": path, "old_string": '"A": "1"', "new_string": '"A": "1", "B": "2"'}
+    added = '"command": "python3 guard.py"\n          },\n          {"type": "command", "command": "recall.py"}'
+    edit = {"file_path": path, "old_string": '"command": "python3 guard.py"\n          }', "new_string": added}
     assert isinstance(asyncio.run(cb("Edit", edit, None)), PermissionResultAllow)
-    multi = {"file_path": path, "edits": [{"old_string": '"A": "1"', "new_string": '"A": "3"'}]}
+    multi = {"file_path": path, "edits": [edit]}
     assert isinstance(asyncio.run(cb("MultiEdit", multi, None)), PermissionResultAllow)
     assert text == (vault / ".claude/settings.json").read_text()  # the check never writes
 
@@ -96,7 +97,7 @@ def test_settings_edit_that_breaks_json_or_drops_a_hook_is_refused(tmp_path):
     vault, path, cb = _settings_vault(tmp_path)
     broken = asyncio.run(cb("Edit", {"file_path": path, "old_string": '"A": "1"', "new_string": '"A": '}, None))
     assert isinstance(broken, PermissionResultDeny) and "valid JSON" in broken.message
-    dropped = asyncio.run(cb("Write", {"file_path": path, "content": json.dumps({"env": {}})}, None))
+    dropped = asyncio.run(cb("Write", {"file_path": path, "content": json.dumps({**SETTINGS, "hooks": {}})}, None))
     assert isinstance(dropped, PermissionResultDeny) and "PreToolUse Bash" in dropped.message
     changed = asyncio.run(cb("Edit", {"file_path": path, "old_string": "guard.py", "new_string": "other.py"}, None))
     assert isinstance(changed, PermissionResultDeny)
@@ -114,3 +115,25 @@ def test_only_the_vault_settings_file_gets_the_settings_path(tmp_path):
     sneaky = asyncio.run(cb("Write", {"file_path": str(vault / ".claude/L/../settings.json"),
                                       "content": json.dumps(SETTINGS)}, None))
     assert isinstance(sneaky, PermissionResultDeny)
+
+
+def test_settings_edits_that_switch_hooks_off_or_change_other_settings_are_refused(tmp_path):
+    vault, path, cb = _settings_vault(tmp_path)
+    for change in ({"disableAllHooks": True}, {"model": 5}, {"permissions": "x"}, {"env": {}}):
+        after = {**json.loads(json.dumps(SETTINGS)), **change}
+        res = asyncio.run(cb("Write", {"file_path": path, "content": json.dumps(after)}, None))
+        assert isinstance(res, PermissionResultDeny), change
+    for bad in ({"type": "prompt", "command": "x"}, {"type": "command", "command": ""},
+                {"type": "command", "command": "x", "timeout": 0}, {"type": "command", "command": "x", "extra": 1}):
+        after = json.loads(json.dumps(SETTINGS))
+        after["hooks"]["PreToolUse"].append({"matcher": "Grep", "hooks": [bad]})
+        res = asyncio.run(cb("Write", {"file_path": path, "content": json.dumps(after)}, None))
+        assert isinstance(res, PermissionResultDeny), bad
+    after = json.loads(json.dumps(SETTINGS))
+    after["hooks"]["NotAnEvent"] = [{"hooks": [{"type": "command", "command": "x"}]}]
+    assert isinstance(asyncio.run(cb("Write", {"file_path": path, "content": json.dumps(after)}, None)),
+                      PermissionResultDeny)
+    nan = json.dumps(SETTINGS).replace('"python3 guard.py"}', '"python3 guard.py", "timeout": NaN}')
+    assert isinstance(asyncio.run(cb("Write", {"file_path": path, "content": nan}, None)), PermissionResultDeny)
+    empty = asyncio.run(cb("Edit", {"file_path": path, "old_string": '"A": "1"', "new_string": ""}, None))
+    assert isinstance(empty, PermissionResultDeny)

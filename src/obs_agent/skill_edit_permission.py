@@ -82,6 +82,10 @@ def _is_settings_path(tool_name: str, tool_input: dict[str, Any], vault_path: st
 def _apply_edit(text: str, old: Any, new: Any, replace_all: bool) -> str:
     if not isinstance(old, str) or not isinstance(new, str) or not old:
         raise ValueError("an edit needs old_string and new_string")
+    if not new:
+        # The CLI also swallows a following newline when new_string is empty
+        # (review B2); hooks are only ever added, so an empty one is refused.
+        raise ValueError("new_string may not be empty in settings.json")
     count = text.count(old)
     if count == 0 or (count > 1 and not replace_all):
         raise ValueError("old_string must match exactly once (or set replace_all)")
@@ -133,13 +137,58 @@ def check_settings_edit(tool_name: str, tool_input: dict[str, Any], vault_path: 
     except ValueError as exc:
         return str(exc)
     try:
-        after = json.loads(after_text)
+        after = json.loads(after_text, parse_constant=_reject_constant)
     except ValueError as exc:
         return f"the edited settings.json would not be valid JSON ({exc})"
+    if not isinstance(after, dict) or not isinstance(before, dict):
+        return "settings.json must stay a JSON object"
+    # Only hooks may be added; every other setting (disableAllHooks, model,
+    # permissions, env, ...) stays exactly as it is (review B1).
+    if {k: v for k, v in after.items() if k != "hooks"} != {k: v for k, v in before.items() if k != "hooks"}:
+        return "only hooks may be added; every other setting must stay as it is"
+    malformed = _malformed_hooks(after.get("hooks", {}))
+    if malformed:
+        return malformed
     lost = _hooks(before) - _hooks(after)
     if lost:
         names = sorted({f"{event} {matcher or '*'}" for event, matcher, _ in lost})
         return "the edit would remove or change existing hooks (" + ", ".join(names) + "); hooks may only be added"
+    return None
+
+
+_HOOK_EVENTS = {"PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SubagentStop", "Notification",
+                "PreCompact", "SessionStart", "SessionEnd"}
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _malformed_hooks(hooks: Any) -> str | None:
+    """Why the hooks block is not one the CLI runs as written, or None."""
+    if not isinstance(hooks, dict):
+        return "hooks must be an object"
+    for event, groups in hooks.items():
+        if event not in _HOOK_EVENTS:
+            return f"unknown hook event {event!r}"
+        if not isinstance(groups, list):
+            return f"hooks.{event} must be a list"
+        for group in groups:
+            if not isinstance(group, dict) or set(group) - {"matcher", "hooks"}:
+                return f"a hooks.{event} entry must hold only matcher and hooks"
+            if "matcher" in group and not isinstance(group["matcher"], str):
+                return f"a hooks.{event} matcher must be text"
+            entries = group.get("hooks")
+            if not isinstance(entries, list) or not entries:
+                return f"a hooks.{event} entry needs a non-empty hooks list"
+            for hook in entries:
+                if (not isinstance(hook, dict) or hook.get("type") != "command"
+                        or not isinstance(hook.get("command"), str) or not hook["command"].strip()
+                        or set(hook) - {"type", "command", "timeout"}
+                        or ("timeout" in hook and (isinstance(hook["timeout"], bool)
+                                                   or not isinstance(hook["timeout"], (int, float))
+                                                   or hook["timeout"] <= 0))):
+                    return f"a hooks.{event} hook must be {{type: command, command, optional timeout > 0}}"
     return None
 
 
