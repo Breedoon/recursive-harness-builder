@@ -86,8 +86,14 @@ async def _parent_and_child(lane, prompt: str):
     return team, parent, fields["agent_name"], mark
 
 
-async def _stop(lane, how: str, team: str, parent: str, child: str) -> None:
-    row = _handle(lane, child)
+async def _settle(lane, agent: str, after) -> None:
+    # Leave no turn of ``agent`` cut off by teardown: the identity gate needs its end.
+    for start in lane.find("turn_start", agent=agent, after=after):
+        await lane.wait("turn_end", agent=agent, after=start, timeout=360)
+
+
+async def _stop(lane, how: str, team: str, parent: str, child: str, row=None) -> None:
+    row = row or _handle(lane, child)
     if how == "task":
         await _control(
             lane, "stop", "--parent-team", team, "--parent", parent, "--team", team, "--agent", child,
@@ -123,35 +129,48 @@ async def test_woken_after_stop_is_resumed_after_restart(lane, how):
     else:
         await lane.send(row[3], go)
     await _entered(lane, ready)
+    if how == "task":
+        # A stop timer retrying the same, already confirmed stop must leave the woken agent alone.
+        await _stop(lane, how, team, parent, child, row)
+        lane.assert_none("turn_end", agent=child, after=woken)
 
     restarted = lane.events.mark()
-    assert restarted != woken
     await lane.restart_obs("maintenance")
     await lane.wait("turn_start", agent=child, after=restarted, timeout=240)
     await _release(lane, fifo)
     end = await lane.wait("turn_end", agent=child, after=restarted, timeout=360)
     assert not end.get("failed"), end
+    await _settle(lane, parent, restarted)
 
 
-@pytest.mark.parametrize("how", ["task", "slash", "branch"])
-async def test_stopped_and_never_woken_stays_stopped_after_restart(lane, how):
+@pytest.mark.parametrize("how,mode", [("task", "maintenance"), ("slash", "maintenance"),
+                                      ("branch", "maintenance"), ("task", "kill")])
+async def test_stopped_and_never_woken_stays_stopped_after_restart(lane, how, mode):
     fifo, ready, prompt = await _blocking_prompt(lane)
     team, parent, child, mark = await _parent_and_child(lane, prompt)
     await _entered(lane, ready)
-    await _stop(lane, how, team, parent, child)
-    await lane.wait("turn_end", agent=child, after=mark, timeout=180)
-    await _handle_when(lane, child, ("stopped",))
+    if mode == "maintenance":
+        await _stop(lane, how, team, parent, child)
+        await lane.wait("turn_end", agent=child, after=mark, timeout=180)
+        await _handle_when(lane, child, ("stopped",))
 
     # A second busy child, never stopped, proves that the restart resume did run.
     # (A test root chat may not run Bash, so this cannot be a root chat.)
     other_fifo, other_ready, other_prompt = await _blocking_prompt(lane)
-    _, _, other_agent, _ = await _parent_and_child(lane, other_prompt)
+    _, other_parent, other_agent, _ = await _parent_and_child(lane, other_prompt)
     await _entered(lane, other_ready)
 
+    if mode == "kill":
+        # A crash right after the stop: the periodic snapshot may still list the
+        # stopped agent as mid-turn, so only the stop recorded on its task holds it.
+        await asyncio.sleep(20)  # obs-e2e-lint: allow (periodic crash snapshot has no event)
+        await _stop(lane, how, team, parent, child)
     restarted = lane.events.mark()
-    await lane.restart_obs("maintenance")
+    await lane.restart_obs(mode)
     await lane.wait("turn_start", agent=other_agent, after=restarted, timeout=240)
     await _release(lane, other_fifo)
     await lane.wait("turn_end", agent=other_agent, after=restarted, timeout=360)
     lane.assert_none("turn_start", agent=child, after=restarted)
-    assert _handle(lane, child)[1] == "stopped"
+    assert _handle(lane, child)[4] == "stopped"
+    await _settle(lane, parent, restarted)
+    await _settle(lane, other_parent, restarted)
