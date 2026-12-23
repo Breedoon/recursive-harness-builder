@@ -106,3 +106,17 @@ async def test_a_long_quiet_stretch_shows_progress(config, monkeypatch):
     ]], pause=0.6)
     tools = [s for s in sent if "Bash" in s]
     assert len(tools) == 2 and "ls" in tools[0] and "pwd" in tools[1], sent
+
+
+async def test_thinking_lines_between_tool_calls_join_the_group(config):
+    think = StatusEvent(type="thinking", summary="thinking...")
+    sent = await _run(config, [[
+        think, _end("u0"), _tool("Bash: ls"), _end("u1"),
+        think, _end("u2"), _tool("Bash: pwd"), _end("u3"),
+        think, _end("u4"),
+        TextEvent(text="the answer"), TurnEndEvent(jsonl_uuid="u5", message_role="assistant", has_text=True),
+        DoneEvent(),
+    ]])
+    tools = [s for s in sent if "Bash" in s]
+    assert len(tools) == 1 and "ls" in tools[0] and "pwd" in tools[0], sent
+    assert sent[-1] == "the answer" and len(sent) == 2, sent

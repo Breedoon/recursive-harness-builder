@@ -13025,12 +13025,14 @@ class TelegramBot:
     def _tool_turn_kind(self, turn_items) -> str | None:
         """How one model response joins a run's group of tool calls.
 
-        "tools": only tool calls, joins the group. "opens": interim text then
-        tool calls, starts a new group. None: anything else, sent on its own.
+        "tools": only tool calls or thinking lines, joins the group (the CLI
+        reports thinking as a turn of its own, which would otherwise split
+        almost every group). "opens": interim text then tool calls, starts a
+        new group. None: anything else, sent on its own.
         """
         seen_tool = seen_text = False
         for item in turn_items:
-            if isinstance(item, StatusEvent) and item.type == "tool_use":
+            if isinstance(item, StatusEvent) and item.type in ("tool_use", "thinking"):
                 seen_tool = True
             elif not self._render_turn_html([item]):
                 continue
