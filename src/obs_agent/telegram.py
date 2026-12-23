@@ -8114,6 +8114,10 @@ class TelegramBot:
             run = self._fork_task_tasks.get(task_id)
             if run is not None and not run.done():
                 continue
+            if record.status not in {"completed", "failed", "stopped"}:
+                # A crash kept the stopped run "launched"; unmarked, it would
+                # pass for a live launch and call its parent back.
+                record.status = record.terminal_request
             record.terminal_request = None
             self._persist_task_handle_record(record)
 
