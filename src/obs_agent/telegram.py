@@ -13507,19 +13507,22 @@ class TelegramBot:
         tool_group: list[TextEvent | StatusEvent] = []
         tool_group_uuid: str | None = None
         tool_group_timer: asyncio.Task | None = None
+        # A timed send and the run's next send go out in order.
+        tool_group_lock = asyncio.Lock()
 
         async def flush_tool_group() -> None:
             nonlocal tool_group, tool_group_uuid, tool_group_timer
             timer, tool_group_timer = tool_group_timer, None
             if timer is not None and timer is not asyncio.current_task():
-                timer.cancel()
+                timer.cancel()  # still sleeping: a timer that woke has already cleared itself
             items, mapped = tool_group, tool_group_uuid
             tool_group, tool_group_uuid = [], None
-            if items:
-                await self._flush_turn(
-                    state=state, bot=bot, turn_items=items,
-                    jsonl_uuid=mapped, deferred_bindings=deferred_bindings,
-                )
+            async with tool_group_lock:
+                if items:
+                    await self._flush_turn(
+                        state=state, bot=bot, turn_items=items,
+                        jsonl_uuid=mapped, deferred_bindings=deferred_bindings,
+                    )
 
         async def _tool_group_timeout() -> None:
             try:
@@ -13535,10 +13538,11 @@ class TelegramBot:
             kind = self._tool_turn_kind(items)
             if kind is None:
                 await flush_tool_group()
-                await self._flush_turn(
-                    state=state, bot=bot, turn_items=items,
-                    jsonl_uuid=mapped, deferred_bindings=deferred_bindings,
-                )
+                async with tool_group_lock:
+                    await self._flush_turn(
+                        state=state, bot=bot, turn_items=items,
+                        jsonl_uuid=mapped, deferred_bindings=deferred_bindings,
+                    )
                 return
             if kind == "opens" or (tool_group and not self._fits_one_message(tool_group + items)):
                 await flush_tool_group()
