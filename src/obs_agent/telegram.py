@@ -29,7 +29,7 @@ from dataclasses import dataclass, field, replace as _dc_replace
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
@@ -1122,6 +1122,9 @@ class TelegramBot:
         # route -> (session_id, error) already reported, so retries do not spam the topic.
         self._recovery_failure_notified: dict[TelegramRoute, tuple[str | None, str]] = {}
         self._fork_tasks_by_id: dict[str, _ForkTaskRecord] = {}
+        # A running _run_and_send's "send the held tool calls now", per route:
+        # a launch notice must not overtake the tool call that caused it.
+        self._tool_group_flushers: dict[TelegramRoute, Callable[[], Awaitable[None]]] = {}
         self._fork_task_by_child_route: dict[TelegramRoute, str] = {}
         self._fork_task_tasks: dict[str, asyncio.Task] = {}
         # Detached route-target inbox wakes.  Held by strong reference: asyncio
@@ -10437,6 +10440,12 @@ class TelegramBot:
         the last attempt returns no messages instead of failing the launch.
         Other errors (deleted topic, bad request) still raise.
         """
+        flusher = self._tool_group_flushers.get(route)
+        if flusher is not None:
+            try:
+                await flusher()
+            except Exception:
+                logger.warning("[tool_group] flush before launch notice failed route=%s", route, exc_info=True)
         try:
             return await self._send_system_html_message(
                 route=route,
@@ -13527,8 +13536,11 @@ class TelegramBot:
         # "only when they're in same actual turn, differnt turns stay differnt".
         # Model responses that only call tools (the first may open with interim
         # text) are held and sent together; anything else this run sends, the
-        # run's end, or the hold time sends them first. The message replies to
-        # the last call only.
+        # run's end, a launch notice for a child of this route, or the hold
+        # time sends them first. A group is held at most
+        # _TOOL_GROUP_HOLD_SECONDS from its first item, so a long steady run
+        # of calls still shows progress (one message about every 20 s). The
+        # message replies to the last call only.
         tool_group: list[TextEvent | StatusEvent] = []
         tool_group_uuid: str | None = None
         tool_group_timer: asyncio.Task | None = None
@@ -13549,6 +13561,8 @@ class TelegramBot:
                         jsonl_uuid=mapped, deferred_bindings=deferred_bindings,
                     )
 
+        self._tool_group_flushers[state.route] = flush_tool_group
+
         async def _tool_group_timeout() -> None:
             try:
                 await asyncio.sleep(_TOOL_GROUP_HOLD_SECONDS)
@@ -13560,6 +13574,10 @@ class TelegramBot:
 
         async def hold_or_flush(items: list[TextEvent | StatusEvent], mapped: str | None) -> None:
             nonlocal tool_group, tool_group_uuid, tool_group_timer
+            if not self._render_turn_html(items):
+                # A tool result comes back as a turn end of its own with
+                # nothing to show; it must not close the group (review F1).
+                return
             kind = self._tool_turn_kind(items)
             if kind is None:
                 await flush_tool_group()
@@ -14129,6 +14147,8 @@ class TelegramBot:
                     await flush_tool_group()
                 except Exception:
                     logger.warning("[tool_group] final send failed route=%s", state.route, exc_info=True)
+            if self._tool_group_flushers.get(state.route) is flush_tool_group:
+                del self._tool_group_flushers[state.route]
             # Finish runner queue ownership before another route turn can start,
             # even if transport failed while the generator was yielding an event.
             if runner_events is not None:

@@ -120,3 +120,98 @@ async def test_thinking_lines_between_tool_calls_join_the_group(config):
     tools = [s for s in sent if "Bash" in s]
     assert len(tools) == 1 and "ls" in tools[0] and "pwd" in tools[0], sent
     assert sent[-1] == "the answer" and len(sent) == 2, sent
+
+
+# --- review a3a50dd F1-F3 -------------------------------------------------
+
+from types import SimpleNamespace
+
+from claude_agent_sdk import AssistantMessage, TextBlock, ToolResultBlock, ToolUseBlock, UserMessage
+
+from obs_agent.runner import ConversationRunner
+
+
+async def _real_runner_events():
+    """The sequence the real runner emits: each tool result is a user turn end with nothing to show."""
+    msgs = []
+    for i, cmd in enumerate(("ls", "pwd", "id"), 1):
+        a = AssistantMessage(content=[ToolUseBlock(id=f"t{i}", name="Bash", input={"command": cmd})], model="m")
+        a._raw_uuid = f"a{i}"
+        u = UserMessage(content=[ToolResultBlock(tool_use_id=f"t{i}", content="ok")])
+        u._raw_uuid = f"r{i}"
+        msgs += [a, u]
+    f = AssistantMessage(content=[TextBlock(text="the answer")], model="m")
+    f._raw_uuid = "a9"
+    msgs.append(f)
+    r = ConversationRunner.__new__(ConversationRunner)
+
+    async def receive():
+        for m in msgs:
+            yield m
+
+    r._client = SimpleNamespace(receive_response=receive)
+    r._msg_seq = 0
+    r._session_mgr = MagicMock()
+    r._last_assistant_usage = None
+    r._hook_state = SimpleNamespace(compaction_intercepted=False, status_queue=asyncio.Queue(), soft_queue_boundary=False)
+    return [e async for e in r._stream_response()]
+
+
+async def test_real_runner_tool_results_do_not_split_the_group(config):
+    events = await _real_runner_events()
+    assert any(isinstance(e, TurnEndEvent) and e.message_role == "user" for e in events)
+    sent = await _run(config, [events + [DoneEvent()]])
+    tools = [s for s in sent if "Bash" in s]
+    assert len(tools) == 1 and all(c in tools[0] for c in ("ls", "pwd", "id")), sent
+    assert sent[-1] == "the answer", sent
+
+
+async def test_launch_notice_sends_the_held_group_first(config):
+    bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
+    order = []
+    route = TelegramRoute(chat_id=67890, thread_id=None)
+
+    async def flush(*, turn_items, **kwargs):
+        order.append("group:" + " | ".join(getattr(i, "summary", "") or getattr(i, "text", "") for i in turn_items))
+
+    async def system(**kwargs):
+        order.append("notice")
+        return []
+
+    bot._flush_turn = flush
+    bot._send_system_html_message = system
+
+    async def notice_after_tool():
+        await asyncio.sleep(0.1)
+        await bot._send_task_launch_notice(route=route, bot=None, html_text="launched", purpose="launch")
+
+    with patch("obs_agent.telegram.ConversationRunner") as runner:
+        inst = runner.return_value
+        inst.remaining_pending = []
+
+        async def mock_run(msg):
+            bot._get_state(route).session_manager.set_session_id("sid-1")
+            yield _tool("AgentTask: child")
+            yield _end("u1")
+            await notice_after_tool()
+            yield TextEvent(text="the answer")
+            yield TurnEndEvent(jsonl_uuid="u2", message_role="assistant", has_text=True)
+            yield DoneEvent()
+
+        inst.run = mock_run
+        await bot.handle_message(_make_update("go"), _make_context())
+        await asyncio.sleep(0.3)
+    assert order[:2] == ["group:AgentTask: child", "notice"], order
+    assert route not in bot._tool_group_flushers
+
+
+async def test_hold_runs_from_the_first_held_item(config, monkeypatch):
+    """A steady run of calls is shown about every hold period, not only after a quiet gap."""
+    monkeypatch.setattr(tg, "_TOOL_GROUP_HOLD_SECONDS", 0.3)
+    events = []
+    for i in range(6):
+        events += [_tool(f"Bash: step{i}"), _end(f"u{i}"), "PAUSE"]
+    sent = await _run(config, [events + [DoneEvent()]], pause=0.12)
+    tools = [s for s in sent if "Bash" in s]
+    assert len(tools) >= 2, sent
+    assert "step0" in tools[0] and "step5" in tools[-1], sent
