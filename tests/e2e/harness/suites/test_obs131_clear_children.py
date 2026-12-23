@@ -46,6 +46,40 @@ def test_restart_identity_gate_rejects_missing_evidence(tmp_path, fault):
     assert result["status"] == ("MATCH" if fault is None else "SETUP-INVALID"), result
 
 
+async def test_existing_database_migrates_without_changing_task(lane):
+    script = r'''
+import sqlite3, sys
+from pathlib import Path
+from obs_agent.telegram_state_store import TelegramStateStore
+p = Path(sys.argv[1])
+db = sqlite3.connect(p)
+db.execute("""CREATE TABLE task_handle_state (
+ task_id TEXT PRIMARY KEY, parent_chat_id INTEGER NOT NULL, parent_thread_id INTEGER,
+ parent_session_id_at_launch TEXT, parent_source_uuid TEXT, child_chat_id INTEGER NOT NULL,
+ child_thread_id INTEGER, child_session_id TEXT NOT NULL, description TEXT, status TEXT NOT NULL,
+ is_fork INTEGER NOT NULL DEFAULT 1, launch_tool_name TEXT NOT NULL DEFAULT 'ForkTask',
+ team_name TEXT, agent_name TEXT, idle_ready INTEGER NOT NULL DEFAULT 0, terminal_request TEXT,
+ result_text TEXT, error TEXT, timeout_ms INTEGER, max_turns INTEGER, launch_parent_message_id INTEGER,
+ launch_child_message_id INTEGER, child_completion_message_id INTEGER, parent_callback_message_id INTEGER,
+ created_at REAL NOT NULL, completed_at REAL, updated_at REAL NOT NULL,
+ notify_parent_on_completion INTEGER NOT NULL DEFAULT 1, hold_parent_notice INTEGER NOT NULL DEFAULT 0)""")
+db.execute("INSERT INTO task_handle_state(task_id,parent_chat_id,child_chat_id,child_session_id,status,created_at,updated_at) VALUES('t',1,2,'sid','launched',10,11)")
+db.commit()
+db.close()
+store = TelegramStateStore(p)
+store.initialize()
+row = store._require_conn().execute("SELECT status,updated_at,parent_callback_discarded FROM task_handle_state WHERE task_id='t'").fetchone()
+assert tuple(row) == ('launched', 11.0, 0), tuple(row)
+store.close()
+'''
+    result = await lane.exec(
+        "/workspace/obs/.venv/bin/python", "-c", script,
+        f"/workspace/runtime/obs131-migration-{uuid.uuid4().hex}.sqlite3",
+        env={"PYTHONPATH": f"{lane.info['code_dir']}/src", "OBS_TELEGRAM_STATE_WAL_PATH": ""},
+    )
+    assert result["rc"] == 0, result
+
+
 @pytest.mark.parametrize("restart", [False, True])
 async def test_clear_preserves_child_and_queued_message(lane, restart):
     nonce = uuid.uuid4().hex[:8].upper()
