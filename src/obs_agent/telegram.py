@@ -9791,7 +9791,7 @@ class TelegramBot:
             update(), name="stall-clear" if show is None else "stall-show"
         )
 
-    async def _cli_hang_sweep(self, *, now: float | None = None, read_cpu=None) -> int:
+    async def _cli_hang_sweep(self, *, now: float | None = None, read_cpu=None, read_rchar=None) -> int:
         """Kill a running turn's Claude CLI that spins without making progress.
 
         Seen 2026-10-12/13: a CLI stopped emitting output mid-turn while burning
@@ -9805,11 +9805,21 @@ class TelegramBot:
         same route within 3 h ends the turn instead and says so in the topic.
         Long no-output stretches are also logged as ``[cli_stall]`` (no action)
         so stalls that are not CPU spins are visible next time.
+
+        vault-rcbrn: a reply is written to the JSONL only when it ends, so a long
+        local reply looked like a stall. While the CLI is still reading bytes
+        (the model stream, which the local proxy keeps alive with pings, or tool
+        output) the topic is not marked stalled and the parent is not told; only
+        a stretch with no JSONL write AND nothing read counts. The CPU-spin kill
+        above is unchanged.
         """
         threshold = _cli_hang_watchdog_seconds()
         if threshold <= 0:
             return 0
         now = time.time() if now is None else now
+        if read_rchar is None:
+            # Injected CPU readers are tests with made-up pids: never read a real process.
+            read_rchar = _read_proc_rchar if read_cpu is None else (lambda pid: None)
         read_cpu = read_cpu or _read_proc_cpu_seconds
         live: set[tuple[TelegramRoute, int]] = set()
         killed = 0
@@ -9834,9 +9844,11 @@ class TelegramBot:
             key = (route, pid)
             live.add(key)
             mtime = self._session_jsonl_mtime(state.session_id)
+            rchar = read_rchar(pid)
             sample = self._cli_hang_samples.get(key)
             if sample is None or sample.get("mtime") != mtime:
-                self._cli_hang_samples[key] = {"since": now, "cpu0": cpu, "mtime": mtime, "last_log": now}
+                self._cli_hang_samples[key] = {"since": now, "cpu0": cpu, "mtime": mtime, "last_log": now,
+                                               "rchar": rchar, "recv": now}
                 if sample is not None:
                     self._schedule_stall_update(route)
                     record = self._stalled_child_record(route)
@@ -9845,11 +9857,17 @@ class TelegramBot:
                 continue
             stalled = now - float(sample["since"] or now)
             busy = (cpu - float(sample["cpu0"] or 0.0)) / max(stalled, 1.0)
+            previous = sample.get("rchar")
+            if rchar is not None and previous is not None and rchar > previous:
+                sample["recv"] = now
+            if rchar is not None:
+                sample["rchar"] = rchar
+            quiet = now - float(sample.get("recv") or sample["since"] or now)
             if stalled >= 600 and now - float(sample["last_log"] or now) >= 600:
                 sample["last_log"] = now
                 logger.warning(
-                    "[cli_stall] route=%s session_id=%s pid=%s no JSONL progress for %.0fs cpu=%.0f%%",
-                    route, state.session_id, pid, stalled, busy * 100,
+                    "[cli_stall] route=%s session_id=%s pid=%s no JSONL progress for %.0fs cpu=%.0f%% nothing read for %.0fs",
+                    route, state.session_id, pid, stalled, busy * 100, quiet,
                 )
             if stalled >= threshold and busy >= 0.8:
                 self._cli_hang_samples.pop(key, None)
@@ -9858,7 +9876,16 @@ class TelegramBot:
                 killed += 1
                 continue
             notify_after = _cli_stall_notify_seconds()
-            if notify_after > 0 and stalled >= notify_after:
+            if notify_after > 0 and stalled >= notify_after and quiet < notify_after:
+                # Still receiving: a long reply or tool output, not a stall.
+                if sample.get("notified") or self._stall_marker(route) is not None:
+                    sample.pop("notified", None)
+                    self._schedule_stall_update(route)
+                    record = self._stalled_child_record(route)
+                    if record is not None:
+                        record.stalled_since = None
+                continue
+            if notify_after > 0 and quiet >= notify_after:
                 # obs-105: a quiet hang (tool or hook wait at ~0% CPU) is not
                 # killed, but it must not pass for healthy work. Mark the child
                 # stalled for discovery and tell its parent once per episode.
@@ -19398,6 +19425,17 @@ def _cli_stall_notify_seconds() -> float:
         return max(0.0, float(raw)) if raw else 1800.0
     except ValueError:
         return 1800.0
+
+
+def _read_proc_rchar(pid: int) -> int | None:
+    """Bytes one process has read so far (sockets, pipes and files), or None."""
+    try:
+        for line in Path(f"/proc/{pid}/io").read_text().splitlines():
+            if line.startswith("rchar:"):
+                return int(line.split(":", 1)[1])
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _read_proc_cpu_seconds(pid: int) -> float | None:
