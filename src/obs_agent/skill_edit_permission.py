@@ -8,12 +8,15 @@ callback is not provided"), so agents could not create or edit skills or their
 scripts, which the vault's agent scope gives them. This callback allows the
 file-edit tools for paths that resolve under ``<vault>/.claude/skills`` and
 denies every other question, which is what those questions came to before.
-``.claude/settings.json``, the hooks and everything else that controls
+``<vault>/.claude/settings.json`` may be edited when the result is valid JSON
+and keeps every hook it had (the trunk, 23 December 10:21Z: hook lines went in
+this way before obs-cli). The hook scripts and everything else that controls
 permissions stay protected.
 """
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -66,10 +69,89 @@ def is_skill_edit(tool_name: str, tool_input: dict[str, Any], vault_path: str | 
     return True
 
 
+def _is_settings_path(tool_name: str, tool_input: dict[str, Any], vault_path: str | os.PathLike[str]) -> bool:
+    if tool_name not in ("Edit", "Write", "MultiEdit"):
+        return False
+    raw = tool_input.get("file_path")
+    if not isinstance(raw, str) or not raw or raw != raw.strip() or not os.path.isabs(raw):
+        return False
+    target = os.path.realpath(Path(vault_path) / ".claude" / "settings.json")
+    return all(os.path.realpath(c) == target for c in (raw, os.path.normpath(raw)))
+
+
+def _apply_edit(text: str, old: Any, new: Any, replace_all: bool) -> str:
+    if not isinstance(old, str) or not isinstance(new, str) or not old:
+        raise ValueError("an edit needs old_string and new_string")
+    count = text.count(old)
+    if count == 0 or (count > 1 and not replace_all):
+        raise ValueError("old_string must match exactly once (or set replace_all)")
+    return text.replace(old, new) if replace_all else text.replace(old, new, 1)
+
+
+def _hooks(settings: Any) -> set[tuple[str, str, str]]:
+    """Every (event, matcher, command) the settings file installs."""
+    found: set[tuple[str, str, str]] = set()
+    hooks = settings.get("hooks") if isinstance(settings, dict) else None
+    if not isinstance(hooks, dict):
+        return found
+    for event, groups in hooks.items():
+        for group in groups if isinstance(groups, list) else []:
+            if not isinstance(group, dict):
+                continue
+            matcher = str(group.get("matcher", ""))
+            for hook in group.get("hooks") or []:
+                if isinstance(hook, dict):
+                    found.add((str(event), matcher, json.dumps(hook, sort_keys=True)))
+    return found
+
+
+def check_settings_edit(tool_name: str, tool_input: dict[str, Any], vault_path: str | os.PathLike[str]) -> str | None:
+    """Why an edit of ``.claude/settings.json`` must be refused, or None to allow it.
+
+    One bad edit there reaches every conversation, so the result must parse as
+    JSON and keep every hook that was installed (adding hooks is fine).
+    """
+    path = Path(vault_path) / ".claude" / "settings.json"
+    try:
+        current = path.read_text(encoding="utf-8")
+        before = json.loads(current)
+    except (OSError, ValueError) as exc:
+        return f"the current settings.json could not be read as JSON ({type(exc).__name__})"
+    try:
+        if tool_name == "Write":
+            after_text = tool_input.get("content")
+            if not isinstance(after_text, str):
+                return "Write needs content"
+        elif tool_name == "Edit":
+            after_text = _apply_edit(current, tool_input.get("old_string"), tool_input.get("new_string"),
+                                     bool(tool_input.get("replace_all")))
+        else:
+            after_text = current
+            for edit in tool_input.get("edits") or []:
+                after_text = _apply_edit(after_text, edit.get("old_string"), edit.get("new_string"),
+                                         bool(edit.get("replace_all")))
+    except ValueError as exc:
+        return str(exc)
+    try:
+        after = json.loads(after_text)
+    except ValueError as exc:
+        return f"the edited settings.json would not be valid JSON ({exc})"
+    lost = _hooks(before) - _hooks(after)
+    if lost:
+        names = sorted({f"{event} {matcher or '*'}" for event, matcher, _ in lost})
+        return "the edit would remove or change existing hooks (" + ", ".join(names) + "); hooks may only be added"
+    return None
+
+
 def make_can_use_tool(vault_path: str | os.PathLike[str]):
     async def can_use_tool(tool_name: str, tool_input: dict[str, Any], _context: Any):
         if is_skill_edit(tool_name, tool_input, vault_path):
             return PermissionResultAllow()
+        if _is_settings_path(tool_name, tool_input, vault_path):
+            reason = check_settings_edit(tool_name, tool_input, vault_path)
+            if reason is None:
+                return PermissionResultAllow()
+            return PermissionResultDeny(message=f"settings.json edit refused: {reason}.")
         return PermissionResultDeny(
             message=(
                 f"{tool_name} needs a permission OBS does not grant: only file edits under "

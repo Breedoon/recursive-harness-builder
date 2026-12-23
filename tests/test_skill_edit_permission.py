@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 
 from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
@@ -62,6 +63,54 @@ def test_callback_results(tmp_path):
     vault = _vault(tmp_path)
     cb = make_can_use_tool(vault)
     allow = asyncio.run(cb("Edit", {"file_path": str(vault / ".claude/skills/demo/SKILL.md")}, None))
-    deny = asyncio.run(cb("Edit", {"file_path": str(vault / ".claude/settings.json")}, None))
+    deny = asyncio.run(cb("Edit", {"file_path": str(vault / ".claude/hooks/x.py")}, None))
     assert isinstance(allow, PermissionResultAllow)
     assert isinstance(deny, PermissionResultDeny) and ".claude/skills" in deny.message
+
+
+SETTINGS = {"env": {"A": "1"}, "hooks": {"PreToolUse": [
+    {"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 guard.py"}]}]}}
+
+
+def _settings_vault(tmp_path):
+    vault = _vault(tmp_path)
+    (vault / ".claude/settings.json").write_text(json.dumps(SETTINGS, indent=2))
+    return vault, str(vault / ".claude/settings.json"), make_can_use_tool(vault)
+
+
+def test_settings_edit_that_adds_a_hook_is_allowed(tmp_path):
+    vault, path, cb = _settings_vault(tmp_path)
+    after = json.loads(json.dumps(SETTINGS))
+    after["hooks"]["PreToolUse"].append({"matcher": "Grep", "hooks": [{"type": "command", "command": "recall.py"}]})
+    assert isinstance(asyncio.run(cb("Write", {"file_path": path, "content": json.dumps(after)}, None)),
+                      PermissionResultAllow)
+    text = (vault / ".claude/settings.json").read_text()
+    edit = {"file_path": path, "old_string": '"A": "1"', "new_string": '"A": "1", "B": "2"'}
+    assert isinstance(asyncio.run(cb("Edit", edit, None)), PermissionResultAllow)
+    multi = {"file_path": path, "edits": [{"old_string": '"A": "1"', "new_string": '"A": "3"'}]}
+    assert isinstance(asyncio.run(cb("MultiEdit", multi, None)), PermissionResultAllow)
+    assert text == (vault / ".claude/settings.json").read_text()  # the check never writes
+
+
+def test_settings_edit_that_breaks_json_or_drops_a_hook_is_refused(tmp_path):
+    vault, path, cb = _settings_vault(tmp_path)
+    broken = asyncio.run(cb("Edit", {"file_path": path, "old_string": '"A": "1"', "new_string": '"A": '}, None))
+    assert isinstance(broken, PermissionResultDeny) and "valid JSON" in broken.message
+    dropped = asyncio.run(cb("Write", {"file_path": path, "content": json.dumps({"env": {}})}, None))
+    assert isinstance(dropped, PermissionResultDeny) and "PreToolUse Bash" in dropped.message
+    changed = asyncio.run(cb("Edit", {"file_path": path, "old_string": "guard.py", "new_string": "other.py"}, None))
+    assert isinstance(changed, PermissionResultDeny)
+    missing = asyncio.run(cb("Edit", {"file_path": path, "old_string": "nope", "new_string": "x"}, None))
+    assert isinstance(missing, PermissionResultDeny)
+
+
+def test_only_the_vault_settings_file_gets_the_settings_path(tmp_path):
+    vault, path, cb = _settings_vault(tmp_path)
+    local = asyncio.run(cb("Write", {"file_path": str(vault / ".claude/settings.local.json"), "content": "{}"}, None))
+    assert isinstance(local, PermissionResultDeny)
+    relative = asyncio.run(cb("Write", {"file_path": ".claude/settings.json", "content": json.dumps(SETTINGS)}, None))
+    assert isinstance(relative, PermissionResultDeny)
+    os.symlink(vault / ".claude/skills/demo", vault / ".claude/L")
+    sneaky = asyncio.run(cb("Write", {"file_path": str(vault / ".claude/L/../settings.json"),
+                                      "content": json.dumps(SETTINGS)}, None))
+    assert isinstance(sneaky, PermissionResultDeny)
