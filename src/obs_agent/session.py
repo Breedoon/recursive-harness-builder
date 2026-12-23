@@ -211,6 +211,36 @@ def record_session_model(session_id: str | None, model: str | None, *, replace: 
             logger.warning("could not persist session model session=%s", session_id, exc_info=True)
 
 
+def _deep_transcript_model(path: Path, limit: int = 64 * 1024 * 1024) -> str | None:
+    """The last assistant row's model, reading backwards in blocks (a large last row hides it)."""
+    block = 1024 * 1024
+    with Path(path).open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        end = pos = fh.tell()
+        carry = b""
+        while pos > 0 and end - pos < limit:
+            start = max(0, pos - block)
+            fh.seek(start)
+            chunk = fh.read(pos - start) + carry
+            pos = start
+            lines = chunk.split(b"\n")
+            carry = lines.pop(0) if pos > 0 else b""
+            for raw in reversed(lines):
+                if b'"assistant"' not in raw or b'"model"' not in raw:
+                    continue
+                try:
+                    row = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or row.get("type") != "assistant":
+                    continue
+                message = row.get("message")
+                model = message.get("model") if isinstance(message, dict) else None
+                if isinstance(model, str) and model and not model.startswith("<"):
+                    return model
+    return None
+
+
 def session_model(session_id: str, vault_path: "Path | str | None" = None) -> str | None:
     """The recorded version of a session; for an unrecorded one, read once from its transcript.
 
@@ -225,7 +255,7 @@ def session_model(session_id: str, vault_path: "Path | str | None" = None) -> st
         from obs_agent.fork_model import jsonl_model
 
         path = find_session_jsonl(session_id=session_id, cwd=Path(vault_path))
-        found = jsonl_model(path) if path is not None else None
+        found = (jsonl_model(path) or _deep_transcript_model(path)) if path is not None else None
     except Exception:
         logger.debug("transcript model lookup failed session=%s", session_id, exc_info=True)
         found = None

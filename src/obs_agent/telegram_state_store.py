@@ -43,6 +43,8 @@ class PersistedRouteState:
     # session); model_override keeps the resolved id the session runs on, which
     # scripts outside OBS read.
     model_request: str | None = None
+    # The model_override value written together with model_request (rollback detection).
+    model_request_for: str | None = None
 
 
 @dataclass(frozen=True)
@@ -440,6 +442,11 @@ class TelegramStateStore:
         )
         self._ensure_column_exists(
             table="route_state",
+            column="model_request_for",
+            declaration="TEXT",
+        )
+        self._ensure_column_exists(
+            table="route_state",
             column="user_hooks_json",
             declaration="TEXT",
         )
@@ -551,8 +558,8 @@ class TelegramStateStore:
                 if alias is None:
                     continue
                 conn.execute(
-                    "UPDATE route_state SET model_request=? WHERE route_key=?",
-                    (alias + stored.strip()[len(clean.strip()):], row["route_key"]),
+                    "UPDATE route_state SET model_request=?, model_request_for=? WHERE route_key=?",
+                    (alias + stored.strip()[len(clean.strip()):], stored, row["route_key"]),
                 )
                 moved += 1
             conn.execute("INSERT INTO obs_migration (name, done_at) VALUES (?, ?)", (name, time.time()))
@@ -610,7 +617,8 @@ class TelegramStateStore:
                 explicit_env_json,
                 spark_night_pi,
                 idle_reset_pending,
-                model_request
+                model_request,
+                model_request_for
             FROM route_state
             ORDER BY updated_at ASC
             """
@@ -761,6 +769,7 @@ class TelegramStateStore:
                     else None
                 ),
                 model_request=str(row["model_request"]) if row["model_request"] else None,
+                model_request_for=str(row["model_request_for"]) if row["model_request_for"] else None,
                 effort_override=str(row["effort_override"]) if row["effort_override"] else None,
                 user_hooks_json=(
                     str(row["user_hooks_json"])
@@ -1003,8 +1012,9 @@ class TelegramStateStore:
                 spark_night_pi,
                 idle_reset_pending,
                 model_request,
+                model_request_for,
                 updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(route_key) DO UPDATE SET
                 session_id=excluded.session_id,
                 topic_title=excluded.topic_title,
@@ -1022,6 +1032,7 @@ class TelegramStateStore:
                 spark_night_pi=excluded.spark_night_pi,
                 idle_reset_pending=excluded.idle_reset_pending,
                 model_request=excluded.model_request,
+                model_request_for=excluded.model_request_for,
                 updated_at=excluded.updated_at
             """,
             (
@@ -1051,6 +1062,7 @@ class TelegramStateStore:
                 int(spark_night_pi),
                 int(idle_reset_pending),
                 model_request,
+                model_override if model_request else None,
                 now,
             ),
         )

@@ -2392,7 +2392,7 @@ class TelegramBot:
             state.idle_reset_pending = entry.idle_reset_pending
             # Restore model_override and user_hooks for non-Claude sessions
             request = entry.model_request
-            if request and entry.model_override and not _same_model_line(request, entry.model_override):
+            if request and entry.model_request_for != entry.model_override:
                 # Code that does not know model_request changed the model meanwhile (a rollback
                 # and roll-forward): model_override is the current choice.
                 request = None
@@ -7710,6 +7710,10 @@ class TelegramBot:
 
         self._set_session_head(session_id=session_id, jsonl_uuid=target.target_uuid)
         self._set_session_head(session_id=recovery_session_id, jsonl_uuid=target.target_uuid)
+        # Same conversation, same version (CACHE-PREFIX WARNING; session.session_model).
+        _session_mod.record_session_model(
+            recovery_session_id, _session_mod.session_model(session_id, self._config.vault_path), replace=True
+        )
         await self._activate_route_session(state, recovery_session_id)
         state.session_manager.model_override = old_model_override
         state.session_manager.effort_override = old_effort_override
@@ -11317,6 +11321,9 @@ class TelegramBot:
         # vault-mngu: identity is read BEFORE the session switch, while the route's
         # env still describes the agent that owns the replied-to message.
         identity = self._resolve_agent_identity(state, source_session_id=binding.session_id)
+        _session_mod.record_session_model(
+            fork_session_id, _session_mod.session_model(binding.session_id, self._config.vault_path), replace=True
+        )
         await self._activate_route_session(state, fork_session_id)
         if identity is not None:
             self._adopt_conversation_branch(
@@ -15997,11 +16004,20 @@ class TelegramBot:
         child_model = resolve_model(model) if model else (
             parent_state.session_manager.effective_model if is_fork else resolve_model(child_request)
         )
+        if is_fork and not model and source_session_id and source_session_id != parent_state.session_id:
+            # /fork on a message of an older session copies that session's history: run the
+            # version it was written on when it is of the same line (CACHE-PREFIX WARNING).
+            source_version = _session_mod.session_model(source_session_id, self._config.vault_path)
+            if source_version and _same_model_line(child_request, source_version):
+                child_model = source_version + child_model[len(split_context_suffix(child_model)[0]):]
         if is_fork:
             budgeted = _fork_keeps_parent_budget(child_model, parent_state.session_manager.effective_model)
             if budgeted != child_model:
-                child_request = split_context_suffix(child_request)[0] + budgeted[len(split_context_suffix(budgeted)[0]):]
                 child_model = budgeted
+            # The stored choice keeps the budget the child starts with (obs-115).
+            model_suffix = child_model[len(split_context_suffix(child_model)[0]):]
+            if model_suffix and split_context_suffix(child_request)[1] is None:
+                child_request = child_request + model_suffix
         r38_mode, env_override = self._r38_launch_mode(
             parent_state=parent_state,
             child_model=child_model,
