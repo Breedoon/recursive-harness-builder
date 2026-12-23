@@ -1969,7 +1969,7 @@ class TestTelegramLiveSmoke:
                 live_tg_forum,
                 thread_id=parent_thread_id,
                 after_message_id=baseline,
-                token="https://t.me/c/",
+                token="tg://privatepost?channel=",
                 timeout=300.0,
             )
             child_thread_id, _ = _extract_topic_link(launch_message.text)

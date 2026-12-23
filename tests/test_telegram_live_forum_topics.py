@@ -44,8 +44,8 @@ _SESSION_ID_RE = re.compile(
     re.IGNORECASE,
 )
 _AGENT_ID_RE = re.compile(r"agentId:\s*([0-9a-f-]+)", re.IGNORECASE)
-_TOPIC_LINK_RE = re.compile(r"https://t\.me/c/\d+/(\d+)/(\d+)")
-_MESSAGE_LINK_RE = re.compile(r"https://t\.me/c/\d+/(?:\d+/)?\d+")
+_TOPIC_LINK_RE = re.compile(r"tg://privatepost\?channel=\d+&post=(\d+)&thread=(\d+)")
+_MESSAGE_LINK_RE = re.compile(r"tg://privatepost\?channel=\d+&post=\d+(?:&thread=\d+)?")
 _CACHED_FORUM_CHAT_ID: int | None = None
 
 
@@ -222,7 +222,7 @@ def _extract_session_id(text: str) -> str:
 def _extract_topic_link(text: str) -> tuple[int, int]:
     match = _TOPIC_LINK_RE.search(text)
     assert match, f"topic link missing in:\n{text}"
-    return int(match.group(1)), int(match.group(2))
+    return int(match.group(2)), int(match.group(1))  # (thread, message)
 
 
 def _extract_agent_id(text: str) -> str:

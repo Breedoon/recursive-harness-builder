@@ -11757,7 +11757,9 @@ class TelegramBot:
         chat_token = self._tree_chat_token(route.chat_id)
         if chat_token is None or route.thread_id is None:
             return None
-        return f"https://t.me/c/{chat_token}/{route.thread_id}"
+        # Daniel 2026-12-23: tg:// links open Telegram directly instead of a browser.
+        # post alone opens the group feed in Telegram Lite; &thread= opens the topic (links agent, 19:49Z).
+        return f"tg://privatepost?channel={chat_token}&post={route.thread_id}&thread={route.thread_id}"
 
     def _tree_display_name_for_member(self, member: dict[str, Any], team_name: str) -> str:
         agent_name = str(member.get("agent_name") or "").strip()
@@ -15575,8 +15577,9 @@ class TelegramBot:
         if chat_token is None:
             return None
         if route.thread_id is None:
-            return f"https://t.me/c/{chat_token}/{message_id}"
-        return f"https://t.me/c/{chat_token}/{route.thread_id}/{message_id}"
+            return f"tg://privatepost?channel={chat_token}&post={message_id}"
+        # &thread= is redundant for Telegram but agents and tests read the topic id from it.
+        return f"tg://privatepost?channel={chat_token}&post={message_id}&thread={route.thread_id}"
 
     def _resolve_runtime_log_file(self) -> str | None:
         for key in ("OBS_RUNTIME_LOG_FILE", "OBS_TELEGRAM_LOG_FILE"):
