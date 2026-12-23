@@ -99,7 +99,13 @@ async def _stop(lane, how: str, team: str, parent: str, child: str) -> None:
 
 @pytest.mark.parametrize("how", ["task", "slash"])
 async def test_woken_after_stop_is_resumed_after_restart(lane, how):
-    team, parent, child, mark = await _parent_and_child(lane, "Reply exactly READY and end your turn.")
+    fifo, ready, blocking = await _blocking_prompt(lane)
+    # The child takes the wake instruction from its launch prompt: it rightly
+    # refuses a command that only an outside message asks for.
+    team, parent, child, mark = await _parent_and_child(
+        lane, "For now reply exactly READY and end your turn. The next time a message arrives, "
+              "do this, which I am asking you for now: " + blocking,
+    )
     await lane.wait("turn_end", agent=child, after=mark, timeout=300)
     row = await _handle_when(lane, child, ("completed",))
     await _stop(lane, how, team, parent, child)
@@ -110,12 +116,12 @@ async def test_woken_after_stop_is_resumed_after_restart(lane, how):
                         match=lambda e: "interrupt sent" in str(e.get("text_head") or "").lower(),
                         after=mark, timeout=120)
 
-    fifo, ready, prompt = await _blocking_prompt(lane)
     woken = lane.events.mark()
+    go = "Now do what your launch prompt asked for when a message arrives."
     if how == "task":
-        await _control(lane, "message", "--team", team, "--to", child, "--text", prompt)
+        await _control(lane, "message", "--team", team, "--to", child, "--text", go)
     else:
-        await lane.send(row[3], prompt)
+        await lane.send(row[3], go)
     await _entered(lane, ready)
 
     restarted = lane.events.mark()
@@ -139,14 +145,14 @@ async def test_stopped_and_never_woken_stays_stopped_after_restart(lane, how):
     # A second, unrelated busy route proves that the restart resume did run.
     other_fifo, other_ready, other_prompt = await _blocking_prompt(lane)
     other = await lane.new_topic()
-    sent = await lane.send(other, other_prompt)
-    start = await lane.wait("turn_start", match={"trigger_message_id": sent.message_id}, timeout=180)
+    other_agent = (await lane.turn(other, "Reply exactly OTHER; do not call tools.")).end["agent_name"]
+    await lane.send(other, other_prompt)
     await _entered(lane, other_ready)
 
     restarted = lane.events.mark()
     await lane.restart_obs("maintenance")
-    await lane.wait("turn_start", agent=start["agent_name"], after=restarted, timeout=240)
+    await lane.wait("turn_start", agent=other_agent, after=restarted, timeout=240)
     await _release(lane, other_fifo)
-    await lane.wait("turn_end", agent=start["agent_name"], after=restarted, timeout=360)
+    await lane.wait("turn_end", agent=other_agent, after=restarted, timeout=360)
     lane.assert_none("turn_start", agent=child, after=restarted)
     assert _handle(lane, child)[1] == "stopped"
