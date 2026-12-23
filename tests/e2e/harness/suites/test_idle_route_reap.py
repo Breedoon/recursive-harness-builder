@@ -26,7 +26,8 @@ async def test_idle_plain_route_cli_is_reaped_and_resumes(lane):
     topic = await lane.new_topic()
     code = "C" + uuid.uuid4().hex[:6].upper()
     first = await lane.turn(topic, f"Remember the codeword {code}. Reply with exactly: NOTED")
-    assert "NOTED" in first.text, first.messages
+    await lane.wait("telegram_send", match=lambda e: e.get("topic_id") == topic.topic_id
+                    and "NOTED" in str(e.get("text_head") or ""), after=first.start, timeout=120)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 30  # turn-end kill after a ~2 s settle; never the 60 s sweep
     while _clis(await lane.procs()):  # obs-e2e-lint: allow (process reaping emits no tap event)
@@ -34,5 +35,6 @@ async def test_idle_plain_route_cli_is_reaped_and_resumes(lane):
         await asyncio.sleep(1)  # obs-e2e-lint: allow (bounded reaping poll)
 
     second = await lane.turn(topic, "What codeword did I ask you to remember? Reply with only the codeword.")
-    assert code in second.text, second.messages
+    await lane.wait("telegram_send", match=lambda e: e.get("topic_id") == topic.topic_id
+                    and code in str(e.get("text_head") or ""), after=second.start, timeout=120)
     assert second.end.get("session_id") == first.end.get("session_id"), (first.end, second.end)
