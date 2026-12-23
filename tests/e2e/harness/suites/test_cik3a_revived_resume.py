@@ -142,11 +142,10 @@ async def test_stopped_and_never_woken_stays_stopped_after_restart(lane, how):
     await lane.wait("turn_end", agent=child, after=mark, timeout=180)
     await _handle_when(lane, child, ("stopped",))
 
-    # A second, unrelated busy route proves that the restart resume did run.
+    # A second busy child, never stopped, proves that the restart resume did run.
+    # (A test root chat may not run Bash, so this cannot be a root chat.)
     other_fifo, other_ready, other_prompt = await _blocking_prompt(lane)
-    other = await lane.new_topic()
-    other_agent = (await lane.turn(other, "Reply exactly OTHER; do not call tools.")).end["agent_name"]
-    await lane.send(other, other_prompt)
+    _, _, other_agent, _ = await _parent_and_child(lane, other_prompt)
     await _entered(lane, other_ready)
 
     restarted = lane.events.mark()
