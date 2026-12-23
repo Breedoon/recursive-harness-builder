@@ -269,6 +269,8 @@ Bare commands are not supported; use the slash form, e.g. /stop.
 _PRIORITY_SYSTEM = 0
 _PRIORITY_ASSISTANT = 10
 _PRIORITY_OBSERVABILITY = 30
+# Longest a run's held tool calls wait for more before they are shown.
+_TOOL_GROUP_HOLD_SECONDS = 20.0
 _TOPIC_CREATE_MAX_ATTEMPTS = 3
 # obs-54: launch/resume notices retry through 2+4+8+16+30 s of backoff before
 # the launch goes on without them (_send_task_launch_notice); was 3 attempts.
@@ -13020,6 +13022,30 @@ class TelegramBot:
                 high = mid - 1
         return capped(low)
 
+    def _tool_turn_kind(self, turn_items) -> str | None:
+        """How one model response joins a run's group of tool calls.
+
+        "tools": only tool calls, joins the group. "opens": interim text then
+        tool calls, starts a new group. None: anything else, sent on its own.
+        """
+        seen_tool = seen_text = False
+        for item in turn_items:
+            if isinstance(item, StatusEvent) and item.type == "tool_use":
+                seen_tool = True
+            elif not self._render_turn_html([item]):
+                continue
+            elif isinstance(item, TextEvent) and not seen_tool and not self._is_interrupt_marker_text(item.text):
+                seen_text = True
+            else:
+                return None
+        if not seen_tool:
+            return None
+        return "opens" if seen_text else "tools"
+
+    def _fits_one_message(self, turn_items) -> bool:
+        """Whether _flush_turn can show these items in one message with tool details."""
+        return len(pack_html(self._render_turn_html(turn_items))) == 1 or self._fit_tool_details(turn_items) is not None
+
     def _render_turn_html(
         self, turn_items: list[TextEvent | StatusEvent], *, origin_markers: tuple[str, str] | None = None,
     ) -> str:
@@ -13472,8 +13498,58 @@ class TelegramBot:
         # that it was intermediate, or the submitted response actually ends.
         candidate = None
 
+        # Daniel 2026-12-22 21:45Z: consecutive tool calls share one message,
+        # "only when they're in same actual turn, differnt turns stay differnt".
+        # Model responses that only call tools (the first may open with interim
+        # text) are held and sent together; anything else this run sends, the
+        # run's end, or the hold time sends them first. The message replies to
+        # the last call only.
+        tool_group: list[TextEvent | StatusEvent] = []
+        tool_group_uuid: str | None = None
+        tool_group_timer: asyncio.Task | None = None
+
+        async def flush_tool_group() -> None:
+            nonlocal tool_group, tool_group_uuid, tool_group_timer
+            timer, tool_group_timer = tool_group_timer, None
+            if timer is not None and timer is not asyncio.current_task():
+                timer.cancel()
+            items, mapped = tool_group, tool_group_uuid
+            tool_group, tool_group_uuid = [], None
+            if items:
+                await self._flush_turn(
+                    state=state, bot=bot, turn_items=items,
+                    jsonl_uuid=mapped, deferred_bindings=deferred_bindings,
+                )
+
+        async def _tool_group_timeout() -> None:
+            try:
+                await asyncio.sleep(_TOOL_GROUP_HOLD_SECONDS)
+                await flush_tool_group()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.warning("[tool_group] timed send failed route=%s", state.route, exc_info=True)
+
+        async def hold_or_flush(items: list[TextEvent | StatusEvent], mapped: str | None) -> None:
+            nonlocal tool_group, tool_group_uuid, tool_group_timer
+            kind = self._tool_turn_kind(items)
+            if kind is None:
+                await flush_tool_group()
+                await self._flush_turn(
+                    state=state, bot=bot, turn_items=items,
+                    jsonl_uuid=mapped, deferred_bindings=deferred_bindings,
+                )
+                return
+            if kind == "opens" or (tool_group and not self._fits_one_message(tool_group + items)):
+                await flush_tool_group()
+            tool_group = tool_group + list(items)
+            tool_group_uuid = mapped or tool_group_uuid
+            if tool_group_timer is None:
+                tool_group_timer = asyncio.create_task(_tool_group_timeout())
+
         async def flush_candidate(final: bool) -> None:
             nonlocal candidate, last_answer_alerted
+            await flush_tool_group()
             if candidate is None:
                 return
             items, mapped = candidate
@@ -13659,6 +13735,7 @@ class TelegramBot:
                         # lands mid-turn.
                         at_turn_start = event_count == 1 and isinstance(working_message_id, int)
                         if event.teammates or not at_turn_start:
+                            await flush_tool_group()
                             try:
                                 if event.teammates:
                                     queued_marker_messages = await self._send_teammate_notices(
@@ -13817,10 +13894,7 @@ class TelegramBot:
                     ):
                         candidate = (list(turn_items), mapped_uuid)
                     else:
-                        await self._flush_turn(
-                            state=state, bot=bot, turn_items=turn_items,
-                            jsonl_uuid=mapped_uuid, deferred_bindings=deferred_bindings,
-                        )
+                        await hold_or_flush(list(turn_items), mapped_uuid)
                     turn_items.clear()
                     continue
 
@@ -14020,6 +14094,12 @@ class TelegramBot:
             turn_settled = True
 
         finally:
+            # Held tool calls never cross into the next turn; normally already sent.
+            if tool_group or tool_group_timer is not None:
+                try:
+                    await flush_tool_group()
+                except Exception:
+                    logger.warning("[tool_group] final send failed route=%s", state.route, exc_info=True)
             # Finish runner queue ownership before another route turn can start,
             # even if transport failed while the generator was yielding an event.
             if runner_events is not None:
