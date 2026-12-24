@@ -1,150 +1,266 @@
-"""vault-lvgsp: a deleted topic whose sends Telegram answers in General is recognised and retired.
+"""vault-lvgsp: a deleted topic that Telegram keeps as an empty shell is recognised without posting.
 
-Reproduces 24 Dec 2026, topic -1003780712622/1086005: every bot was refused the topic root
-('message to be replied not found'), no bot was ever told 'thread not found', so after LIVE_AFTER
-the outbox posted plainly and Telegram put each post in General (retracted, then tried again,
-20-30 times an hour for hours). Now such a post is a silent probe, and two bots' probes landing
-in General retire the topic through the obs-123 path.
+Topic -1003780712622/1086005 on 24 Dec 2026: every bot was refused the topic root ('message to be
+replied not found'), no bot was told 'thread not found', and each plain post appeared in General
+(retracted, then tried again, 20-30 times an hour). reopenForumTopic, editForumTopic and
+GetForumTopicsByID all said the topic was open. Live topics whose root no bot may reply to answered
+the same in every way but one: their earlier messages still existed, those of 1086005 did not.
+The fake Telegram below behaves as measured that day.
 """
 import asyncio
-import time
 from collections import namedtuple
 from types import SimpleNamespace
 
 import pytest
+from telegram.error import BadRequest, NetworkError, RetryAfter
 
+import obs_agent.telegram as tg
+import obs_agent.telegram_outbox as mod
+from obs_agent.telegram import TelegramBot, _TopicDeletedError
 from obs_agent.telegram_outbox import Outbox
 from obs_agent.telegram_state_store import TelegramStateStore
 
 Route = namedtuple('Route', 'chat_id thread_id')
 CHAT, TOPIC = -1003780712622, 1086005
+ROUTE = Route(CHAT, TOPIC)
 
 
-class FakeBot:
-    def __init__(self, sender, land_in=None):
-        self.token = f'{sender}:x'
-        self.id = sender
-        self.land_in = land_in  # thread Telegram reports for a plain post
-        self.sent = []
-        self.deleted = []
-        self.next_id = sender * 1000
+class Clock:
+    def __init__(self):
+        self.t = 1_000_000.0
+
+    def time(self):
+        return self.t
+
+    monotonic = time
+
+
+class World:
+    """One topic, its surviving messages (id -> author) and the bots."""
+
+    def __init__(self, bots=5, plain_lands=None, messages=(), root_ok=False):
+        self.plain_lands, self.messages, self.root_ok = plain_lands, dict(messages), root_ok
+        self.next_id = 2_000_000
+        self.posts = []  # (time, sender, thread, silent)
+        self.checks = 0
+        self.fail = None
+        self.clock = Clock()
+        self.bots = [Bot(self, 100 + i) for i in range(bots)]
+
+    def general(self):
+        return [p for p in self.posts if p[2] is None]
+
+
+class Bot:
+    def __init__(self, world, sender):
+        self.world, self.id, self.token = world, sender, f'{sender}:x'
 
     async def send_message(self, **kw):
-        self.sent.append(kw)
-        self.next_id += 1
-        thread = kw['message_thread_id'] if 'reply_parameters' in kw else self.land_in
-        return SimpleNamespace(message_id=self.next_id, chat_id=kw['chat_id'], message_thread_id=thread,
+        w = self.world
+        refused = kw.get('reply_markup') is not None
+        w.checks += refused
+        if refused and w.fail:
+            raise w.fail
+        reply = kw.get('reply_parameters')
+        if reply and not (reply.message_id == TOPIC and w.root_ok) and w.messages.get(reply.message_id) != self.id:
+            raise BadRequest('Message to be replied not found')  # also for another bot's message
+        if refused:
+            raise BadRequest('Button_data_invalid')
+        w.next_id += 1
+        thread = TOPIC if reply else w.plain_lands
+        w.posts.append((w.clock.t, self.id, thread, kw['disable_notification']))
+        if thread == TOPIC:
+            w.messages[w.next_id] = self.id
+        return SimpleNamespace(message_id=w.next_id, chat_id=kw['chat_id'], message_thread_id=thread,
                                from_user=SimpleNamespace(id=self.id))
 
     async def delete_message(self, chat_id, message_id):
-        self.deleted.append(message_id)
         return True
 
 
-def make(tmp_path, bots):
+def make(tmp_path, monkeypatch, world, bindings=()):
+    monkeypatch.setattr(mod, 'time', world.clock)
+    monkeypatch.setattr(tg, 'time', world.clock)
     store = TelegramStateStore(tmp_path / 'state.sqlite3')
     store.initialize()
+    for mid in bindings:
+        store._require_conn().execute(
+            'INSERT INTO message_binding VALUES(?,?,?,?,?,?,?,?,?)',
+            (CHAT, mid, 's', str(mid), 'assistant', f'{CHAT}:{TOPIC}', CHAT, TOPIC, 0))
     lost = []
 
     async def topic_lost(route):
         lost.append(route)
 
-    ob = Outbox(store, Route, lambda *a: None, topic_lost, lambda chat: bots, 0.0)
-    return ob, lost
+    return Outbox(store, Route, lambda *a: None, topic_lost, lambda chat: list(world.bots), 3.0), lost
 
 
-def all_refused(ob, route, bots, since_ago=200.0):
-    """Every bot refused the root and LIVE_AFTER has passed with no 'thread not found'."""
-    now = time.time()
-    ob.dead_anchors[route] = {ob.sender_id(b): {route.thread_id: now - 5} for b in bots}
-    ob.anchorless_since[route] = now - since_ago
+async def run(ob, world, seconds, until=lambda: False):
+    end = world.clock.t + seconds
+    while world.clock.t < end and not until():
+        due = ob._dispatch()
+        tasks = list(ob.active.values()) + ([ob.retraction_worker] if ob.retraction_worker else [])
+        if tasks:
+            await asyncio.gather(*tasks)
+            world.clock.t += 0.2
+        else:
+            world.clock.t += max(0.05, min((due or world.clock.t + 1) - world.clock.t, 30))
 
 
-def head(ob, route):
-    return ob.db.execute('SELECT * FROM telegram_outbox WHERE chat=? AND topic=? AND sent IS NULL '
-                         'AND failed IS NULL ORDER BY seq LIMIT 1', (route.chat_id, route.thread_id)).fetchone()
-
-
-async def drain(ob):
-    for task in list(ob.active.values()):
-        await task
-    await asyncio.sleep(0)
+def pending(ob):
+    return ob.db.execute('SELECT count(*) FROM telegram_outbox WHERE sent IS NULL AND failed IS NULL').fetchone()[0]
 
 
 @pytest.mark.asyncio
-async def test_two_probes_in_general_retire_the_topic_silently(tmp_path):
-    a, b = FakeBot(111, land_in=None), FakeBot(222, land_in=None)
-    ob, lost = make(tmp_path, [a, b])
-    route = Route(CHAT, TOPIC)
+@pytest.mark.parametrize('bots', [1, 2, 5])
+async def test_shell_of_a_deleted_topic_is_retired_without_a_single_post(tmp_path, monkeypatch, bots):
+    world = World(bots)
+    ob, lost = make(tmp_path, monkeypatch, world, bindings=range(1000, 1010))
+    start = world.clock.t
+    for i in range(5):
+        ob.put(ROUTE, f'm{i}', None, False, None)
+    await run(ob, world, 3600, lambda: lost)
+    await run(ob, world, 5)
+    assert lost == [ROUTE] and pending(ob) == 0
+    assert world.posts == []  # nothing ever appeared in General
+    assert world.clock.t - start < 240
+
+
+@pytest.mark.asyncio
+async def test_live_topic_with_unreachable_root_is_delivered_with_sound(tmp_path, monkeypatch):
+    # Allegro owner and Proc work topics: root refused, own earlier messages still there.
+    world = World(5, plain_lands=TOPIC, messages={1009: 103})
+    ob, lost = make(tmp_path, monkeypatch, world, bindings=range(1000, 1010))
     for i in range(3):
-        ob.put(route, f'update {i}', None, False, None)
-
-    all_refused(ob, route, [a, b])
-    await ob._deliver(route, head(ob, route), a, 111)
-    assert a.sent and a.sent[0]['disable_notification'] is True  # the probe never lights a phone
-    assert 'reply_parameters' not in a.sent[0]
-    assert set(ob.probe_votes[route]) == {111}
-    assert lost == [] and head(ob, route) is not None  # one bot is not enough
-    assert route not in ob.active
-
-    all_refused(ob, route, [a, b])  # the misroute reset the wait; it is earned again
-    await ob._deliver(route, head(ob, route), b, 222)
-    assert b.sent[0]['disable_notification'] is True
-    await drain(ob)
-    assert lost == [route]  # launchers told and route dropped via _handle_confirmed_topic_loss
-    assert head(ob, route) is None
-    failed = {r[0] for r in ob.db.execute('SELECT failed FROM telegram_outbox WHERE topic=?', (TOPIC,))}
-    assert failed == {'route retired'}
-    await asyncio.sleep(0.05)
-    assert a.deleted and b.deleted  # both General copies retracted
+        ob.put(ROUTE, f'm{i}', None, False, None)
+    await run(ob, world, 3600, lambda: not pending(ob))
+    assert not lost and len(world.posts) == 3 and not any(silent for *_, silent in world.posts)
+    assert ROUTE in ob.root_unreachable
+    checks = world.checks
+    ob.put(ROUTE, 'soon after', None, False, None)
+    await run(ob, world, 60, lambda: not pending(ob))
+    assert world.checks == checks and len(world.posts) == 4  # recent proof: no further check
 
 
 @pytest.mark.asyncio
-async def test_live_topic_with_unreachable_root_is_not_lost(tmp_path):
-    # Proc work, 22 Dec: no bot may reply to the root, but a plain post lands in the topic.
-    a, b = FakeBot(111, land_in=TOPIC), FakeBot(222, land_in=TOPIC)
-    ob, lost = make(tmp_path, [a, b])
-    route = Route(CHAT, TOPIC)
-    ob.put(route, 'hello', None, False, None)
-    all_refused(ob, route, [a, b])
-    await ob._deliver(route, head(ob, route), a, 111)
-    await drain(ob)
-    assert lost == [] and route in ob.root_unreachable and not ob.probe_votes.get(route)
-    ob.put(route, 'second', None, False, None)
-    await ob._deliver(route, head(ob, route), b, 222)
-    assert b.sent[0]['disable_notification'] is False  # once proven, later posts are ordinary
-    assert lost == []
+async def test_remembered_topic_deleted_while_quiet_posts_nothing(tmp_path, monkeypatch):
+    world = World(5, plain_lands=TOPIC, messages={1009: 103})
+    ob, lost = make(tmp_path, monkeypatch, world, bindings=range(1000, 1010))
+    ob.put(ROUTE, 'x', None, False, None)
+    await run(ob, world, 3600, lambda: not pending(ob))
+    world.messages.clear()
+    world.plain_lands = None
+    world.clock.t += 7200
+    ob.put(ROUTE, 'after the deletion', None, False, None)
+    await run(ob, world, 600, lambda: lost)
+    assert lost == [ROUTE] and world.general() == []
 
 
 @pytest.mark.asyncio
-async def test_one_bot_and_old_votes_do_not_retire(tmp_path):
-    a, b = FakeBot(111, land_in=None), FakeBot(222, land_in=None)
-    ob, lost = make(tmp_path, [a, b])
-    route = Route(CHAT, TOPIC)
-    ob.put(route, 'x', None, False, None)
-    for _ in range(2):  # the same bot twice is still one vote
-        all_refused(ob, route, [a, b])
-        ob.off_topic.clear()
-        await ob._deliver(route, head(ob, route), a, 111)
-    await drain(ob)
-    assert lost == [] and set(ob.probe_votes[route]) == {111}
-    ob.probe_votes[route][111] = time.time() - ob.PROBE_VOTE_TTL - 1  # an expired vote does not count
-    all_refused(ob, route, [a, b])
-    await ob._deliver(route, head(ob, route), b, 222)
-    await drain(ob)
-    assert lost == []
+@pytest.mark.parametrize('bots', [1, 5])
+async def test_nothing_known_in_the_topic_costs_two_silent_posts_at_most(tmp_path, monkeypatch, bots):
+    world = World(bots)
+    ob, lost = make(tmp_path, monkeypatch, world)
+    ob.put(ROUTE, 'x', None, False, None)
+    await run(ob, world, 3600, lambda: lost)
+    assert lost == [ROUTE]
+    assert len(world.posts) == 2 and all(silent for *_, silent in world.posts)
 
 
 @pytest.mark.asyncio
-async def test_unanchored_after_fresh_proof_is_not_a_probe(tmp_path):
-    # Another bot just proved the topic alive with a required reply: an ordinary send, not silent.
-    a, b = FakeBot(111, land_in=TOPIC), FakeBot(222, land_in=TOPIC)
-    ob, lost = make(tmp_path, [a, b])
-    route = Route(CHAT, TOPIC)
-    ob.put(route, 'x', None, False, None)
-    now = time.time()
-    ob.dead_anchors[route] = {222: {TOPIC: now - 5}}
-    ob.alive[route] = now - 1, 111
-    await ob._deliver(route, head(ob, route), b, 222)
-    assert b.sent[0]['disable_notification'] is False
-    assert lost == [] and not ob.probe_votes.get(route)
+@pytest.mark.parametrize('fail', [NetworkError('down'), RetryAfter(20)])
+async def test_an_unanswered_check_neither_posts_nor_votes(tmp_path, monkeypatch, fail):
+    world = World(2)
+    ob, lost = make(tmp_path, monkeypatch, world, bindings=[1000])
+    world.fail = fail
+    ob.put(ROUTE, 'x', None, False, None)
+    await run(ob, world, 1800)
+    assert not lost and world.posts == [] and ROUTE not in ob.gone_votes and pending(ob) == 1
+    world.fail = None
+    await run(ob, world, 600, lambda: lost)
+    assert lost == [ROUTE] and world.posts == []
+
+
+@pytest.mark.asyncio
+async def test_votes_need_time_between_them_and_expire(tmp_path, monkeypatch):
+    world = World(2)
+    ob, _ = make(tmp_path, monkeypatch, world, bindings=[1000])
+    assert await ob.topic_life(ROUTE) == 'gone' and not ob.is_lost(ROUTE)
+    world.clock.t += 2
+    assert await ob.topic_life(ROUTE) == 'gone' and not ob.is_lost(ROUTE)
+    world.clock.t += ob.GONE_TTL + 1
+    assert await ob.topic_life(ROUTE) == 'gone' and not ob.is_lost(ROUTE)
+    world.clock.t += ob.GONE_GAP
+    assert await ob.topic_life(ROUTE) == 'gone' and ob.is_lost(ROUTE)
+    world.messages[1000] = 101
+    assert await ob.topic_life(ROUTE) == 'alive' and not ob.is_lost(ROUTE)
+
+
+def confirmed(ob, world, monkeypatch, lost):
+    """The real confirmed-send path of TelegramBot on the virtual clock."""
+    real_sleep = asyncio.sleep
+
+    async def sleep(seconds, *a, **k):
+        world.clock.t += max(seconds, 0.01)
+        assert world.clock.t < 1_000_000 + 3600, 'still looping after an hour'
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, 'sleep', sleep)
+
+    async def slot(*a, **k):
+        pass
+
+    async def loss(route):
+        lost.append(route)
+
+    me = SimpleNamespace(_outbox=ob, _sender_candidates=lambda **k: list(world.bots), _wait_for_chat_send_slot=slot,
+                         _note_chat_send_success=lambda *a: None, _handle_confirmed_topic_loss=loss)
+    me._send_confirmed = lambda op, **k: TelegramBot._send_confirmed(me, op, **k)
+    monkeypatch.setattr(tg._event_tap, 'emit_route', lambda *a, **k: None)
+    return lambda **k: TelegramBot._enqueue_send(
+        me, route=ROUTE, text='notice', disable_notification=False, parse_mode=None, reply_to_message_id=None,
+        fallback_bot=None, priority=0, **k)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('known,posts', [(range(1000, 1010), 0), ((), 2)])
+async def test_confirmed_send_ends_and_retires_the_topic(tmp_path, monkeypatch, known, posts):
+    # Review of 13eab4d, F1: this path posted 29 times an hour with sound and never ended.
+    world = World(5)
+    ob, lost = make(tmp_path, monkeypatch, world, bindings=known)
+    send = confirmed(ob, world, monkeypatch, lost)
+    task = asyncio.ensure_future(send())
+    for _ in range(3):
+        await asyncio.sleep(0)
+        ob._dispatch()
+    ob.put(ROUTE, 'behind it', None, False, None)
+    assert await task is None
+    assert lost == [ROUTE] and pending(ob) == 0
+    assert len(world.posts) == posts and all(silent for *_, silent in world.posts)
+
+
+@pytest.mark.asyncio
+async def test_confirmed_send_reaches_a_live_topic_with_unreachable_root(tmp_path, monkeypatch):
+    world = World(5, plain_lands=TOPIC, messages={1009: 103})
+    ob, lost = make(tmp_path, monkeypatch, world, bindings=range(1000, 1010))
+    send = confirmed(ob, world, monkeypatch, lost)
+    task = asyncio.ensure_future(send())
+    for _ in range(3):
+        await asyncio.sleep(0)
+        ob._dispatch()
+    assert (await task).message_thread_id == TOPIC
+    assert not lost and [p[3] for p in world.posts] == [False]
+
+
+@pytest.mark.asyncio
+async def test_single_attempt_send_reports_the_deleted_topic(tmp_path, monkeypatch):
+    world = World(2)
+    ob, lost = make(tmp_path, monkeypatch, world, bindings=[1000])
+    confirmed(ob, world, monkeypatch, lost)
+    now = world.clock.t
+    ob.dead_anchors[ROUTE] = {b.id: {TOPIC: now - 5} for b in world.bots}
+    ob.anchorless_since[ROUTE] = now - 200
+    me = SimpleNamespace(_outbox=ob, _sender_candidates=lambda **k: list(world.bots))
+    with pytest.raises(_TopicDeletedError):
+        await TelegramBot._send_confirmed(me, tg._TransportSendOp(ROUTE, 'x', False, None, None, None, 1))
+    assert world.posts == []

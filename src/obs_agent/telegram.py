@@ -1590,6 +1590,20 @@ class TelegramBot:
                 if anchor is None and op.route.thread_id is not None:
                     anchorless = True
                     continue
+                probe = False
+                if anchor == Outbox.UNANCHORED and op.route.thread_id is not None:
+                    # The outbox's rule for a plain post (vault-lvgsp).
+                    life = await self._outbox.topic_life(op.route)
+                    if life == 'gone':
+                        raise _TopicDeletedError(op.route)
+                    if life == 'later':
+                        last_error = TelegramError("topic could not be checked before a plain post")
+                        attempt += 1
+                        if max_attempts is not None and attempt >= max_attempts:
+                            raise last_error
+                        await asyncio.sleep(Outbox.GONE_GAP)
+                        break
+                    probe = life == 'unknown'
                 await self._wait_for_chat_send_slot(op.route.chat_id, sender=candidate)
                 try:
                     sent = await candidate.send_message(
@@ -1597,11 +1611,11 @@ class TelegramBot:
                         text=op.text,
                         parse_mode=op.parse_mode,
                         disable_web_page_preview=True,
-                        disable_notification=op.disable_notification,
+                        disable_notification=op.disable_notification or probe,
                         message_thread_id=op.route.thread_id,
                         **self._outbox.reply_kwargs(op.route, anchor),
                     )
-                    await self._outbox.check_destination(op.route, candidate, sent)
+                    await self._outbox.check_destination(op.route, candidate, sent, probe=probe)
                     self._outbox.anchored(op.route, self._outbox.sender_id(candidate), anchor)
                     self._note_chat_send_success(op.route.chat_id)
                     _event_tap.emit_route("telegram_send", self, op.route, message_id=getattr(sent, "message_id", None), reply_to_message_id=op.reply_to_message_id, text=op.text, text_head=160)
@@ -1618,6 +1632,8 @@ class TelegramBot:
                     last_error = exc
                     break
                 except WrongTopic as exc:
+                    if self._outbox.is_lost(op.route):
+                        raise _TopicDeletedError(op.route) from exc
                     unavailable = last_error = exc
                     continue
                 except Forbidden as exc:
@@ -1864,7 +1880,7 @@ class TelegramBot:
                         fallback_bot, max_attempts,
                     ), recheck=check > 0)
                 except _TopicDeletedError:
-                    if check < len(confirm_delays):
+                    if check < len(confirm_delays) and not self._outbox.is_lost(route):
                         delay = float(confirm_delays[check])
                         check += 1
                         logger.warning(
