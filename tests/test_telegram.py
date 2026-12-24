@@ -4336,12 +4336,12 @@ class TestCommands:
         )
         root_display = format_root_display_name(team_name, "Root")
         assert html_text.startswith(
-            f'<b><a href="tg://privatepost?channel=67890&amp;post=111&amp;thread=111">{root_display}</a></b>\n\n'
+            f'<b><a href="https://t.me/c/67890/111">{root_display}</a></b>\n\n'
         )
         assert "- Branch (current)" in html_text
-        assert "\u00A0\u00A0\u00A0\u00A0- <a href=\"tg://privatepost?channel=67890&amp;post=333&amp;thread=333\">Child</a>" in html_text
-        assert "tg://privatepost?channel=67890&amp;post=444&amp;thread=444" in html_text
-        assert "- <a href=\"tg://privatepost?channel=67890&amp;post=555&amp;thread=555\">Sibling</a>" in html_text
+        assert "\u00A0\u00A0\u00A0\u00A0- <a href=\"https://t.me/c/67890/333\">Child</a>" in html_text
+        assert "https://t.me/c/67890/444" in html_text
+        assert "- <a href=\"https://t.me/c/67890/555\">Sibling</a>" in html_text
         await bot.shutdown()
 
     async def test_tree_ancestors_and_descendants_filters(
@@ -5441,7 +5441,7 @@ class TestCommands:
         assert f"- Chat ID: {chat_id}" in text
         assert f"- Topic thread ID: {thread_id}" in text
         assert f"- Trigger message ID: {trigger_message_id}" in text
-        assert "tg://privatepost?channel=555666777&post=42&thread=321" in text
+        assert "tg://privatepost?channel=555666777&post=42&thread=321" in text  # the report is a file
         assert "- Runtime log file: /tmp/runtime.log" in text
         assert "- Active route session ID: sid-root" in text
         assert "- Active route head UUID: head-uuid" in text
@@ -6009,7 +6009,9 @@ class TestForkTaskRuntime:
         assert launch_text.index("team_name:") < launch_text.index("agentId:")
         task_id = launch_text.split("agentId: ", 1)[1].splitlines()[0]
         assert "output_file (trusted internal record-derived):" in launch_text
-        assert "telegram_topic: tg://privatepost?channel=67890&post=900&thread=321" in launch_text
+        assert "telegram_topic: https://t.me/c/67890/321/900 (use this in Telegram messages)" in launch_text
+        assert ("telegram_topic_for_notes: tg://privatepost?channel=67890&post=900&thread=321 "
+                "(use this in notes and files)") in launch_text
         assert task_id in bot._fork_tasks_by_id
         record = bot._fork_tasks_by_id[task_id]
         assert record.child_route == TelegramRoute(chat_id=-10067890, thread_id=321)
@@ -6021,7 +6023,7 @@ class TestForkTaskRuntime:
         send_calls = state.last_bot.send_message.await_args_list
         assert "fork task launched by agent" in send_calls[0].kwargs["text"]
         assert "source message" in send_calls[0].kwargs["text"]
-        assert "tg://privatepost?channel=67890&post=55" in send_calls[0].kwargs["text"]
+        assert "https://t.me/c/67890/55" in send_calls[0].kwargs["text"]
         assert "session forked: sid-child" in send_calls[1].kwargs["text"]
         assert "team_name:" in launched["content"][0]["text"]
         assert "agent_name:" in launched["content"][0]["text"]
@@ -6663,11 +6665,13 @@ class TestForkTaskRuntime:
         assert "<task-notification>" in queued
         assert "<status>idle</status>" in queued
         assert "SECRET-42" in queued
-        assert "tg://privatepost?channel=67890&post=910&thread=321" in queued
+        assert "Telegram topic: https://t.me/c/67890/321/910 (use this in Telegram messages)" in queued
+        assert "tg://privatepost?channel=67890&post=910&thread=321 (use this in notes and files)" in queued
         send_calls = fake_bot.send_message.await_args_list
         assert "subtask: fork went idle" in send_calls[0].kwargs["text"]
         assert "open child idle notice" in send_calls[1].kwargs["text"]
-        assert "tg://privatepost?channel=67890&post=910&thread=321" in send_calls[1].kwargs["text"]
+        assert "https://t.me/c/67890/321/910" in send_calls[1].kwargs["text"]
+        assert "tg://" not in send_calls[1].kwargs["text"]
         run_text = run_mock.await_args.kwargs["user_text"]
         assert run_text == (
             '<prompt_file_context path="context.md">\n'
@@ -6677,7 +6681,7 @@ class TestForkTaskRuntime:
         )
         fake_bot.edit_message_text.assert_awaited_once()
         assert "subtask: fork went idle" in fake_bot.edit_message_text.await_args.kwargs["text"]
-        assert "return_to_parent: tg://privatepost?channel=67890&post=911&thread=911" in fake_bot.edit_message_text.await_args.kwargs["text"]
+        assert "return_to_parent: https://t.me/c/67890/911" in fake_bot.edit_message_text.await_args.kwargs["text"]
         assert record.idle_ready is True
         assert bot._fork_task_by_child_route[child_route] == "task-123"
         assert bot._team_worker_records[("team-alpha", "worker-a")] == "task-123"

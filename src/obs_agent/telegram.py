@@ -8752,7 +8752,7 @@ class TelegramBot:
                 record.child_route, record.child_completion_message_id
             )
         if child_link:
-            lines.append(f"Telegram topic: {child_link}")
+            lines.extend(self._agent_link_lines("Telegram topic", "Telegram topic outside Telegram", child_link))
         return "\n".join(lines)
 
     def _build_fork_task_output_text(
@@ -9817,6 +9817,7 @@ class TelegramBot:
             "ok": True,
             "text": (
                 f"new tree '{title}' started in chat {chat_name or chat_id}: {link or thread_id}"
+                f"{f' (in notes and files: {self._notes_link(link)})' if link else ''}"
                 f" (root_team_key={root_team_key}, agent_name={root_agent_name})"
             ),
             "result": {
@@ -9824,6 +9825,7 @@ class TelegramBot:
                 "chat_name": chat_name,
                 "thread_id": thread_id,
                 "link": link,
+                "link_for_notes": self._notes_link(link) if link else None,
                 "root_team_key": root_team_key,
                 "team_name": root_team_key,
                 "agent_name": root_agent_name,
@@ -11819,9 +11821,28 @@ class TelegramBot:
         chat_token = self._tree_chat_token(route.chat_id)
         if chat_token is None or route.thread_id is None:
             return None
-        # Daniel 2026-12-23: tg:// links open Telegram directly instead of a browser.
-        # post alone opens the group feed in Telegram Lite; &thread= opens the topic (links agent, 19:49Z).
-        return f"tg://privatepost?channel={chat_token}&post={route.thread_id}&thread={route.thread_id}"
+        return f"https://t.me/c/{chat_token}/{route.thread_id}"
+
+    @staticmethod
+    def _notes_link(link: str, *, in_topic: bool = True) -> str:
+        """The form of a topic or message link for use outside Telegram.
+
+        Daniel 2026-12-24 (dffa1f25:bd79a65c): t.me inside Telegram, where tg:// asks him to
+        confirm; tg:// from outside (Obsidian), where t.me goes through the browser. Without
+        &thread= Telegram Lite opens the group's mixed feed instead of the topic. A message in
+        General has no topic, and its link looks like a topic's: pass in_topic=False.
+        """
+        match = re.fullmatch(r"https://t\.me/c/(\d+)/(\d+)(?:/(\d+))?", link)
+        if match is None:
+            return link
+        chat, first, message = match.groups()
+        thread = f"&thread={first}" if in_topic else ""
+        return f"tg://privatepost?channel={chat}&post={message or first}{thread}"
+
+    def _agent_link_lines(self, key: str, notes_key: str, link: str) -> list[str]:
+        """Both forms, for text an agent reads and may pass on."""
+        return [f"{key}: {link} (use this in Telegram messages)",
+                f"{notes_key}: {self._notes_link(link)} (use this in notes and files)"]
 
     def _tree_display_name_for_member(self, member: dict[str, Any], team_name: str) -> str:
         agent_name = str(member.get("agent_name") or "").strip()
@@ -15639,9 +15660,8 @@ class TelegramBot:
         if chat_token is None:
             return None
         if route.thread_id is None:
-            return f"tg://privatepost?channel={chat_token}&post={message_id}"
-        # &thread= is redundant for Telegram but agents and tests read the topic id from it.
-        return f"tg://privatepost?channel={chat_token}&post={message_id}&thread={route.thread_id}"
+            return f"https://t.me/c/{chat_token}/{message_id}"
+        return f"https://t.me/c/{chat_token}/{route.thread_id}/{message_id}"
 
     def _resolve_runtime_log_file(self) -> str | None:
         for key in ("OBS_RUNTIME_LOG_FILE", "OBS_TELEGRAM_LOG_FILE"):
@@ -15685,6 +15705,8 @@ class TelegramBot:
         bound_uuid = bound.jsonl_uuid if bound is not None else None
         bound_session = bound.session_id if bound is not None else None
         trigger_link = self._build_message_link(route, trigger_message_id)
+        if trigger_link:  # the report is a file
+            trigger_link = self._notes_link(trigger_link, in_topic=route.thread_id is not None)
         log_file = self._resolve_runtime_log_file()
         normalized_comment = comment.strip() or "(no comment provided)"
 
@@ -16519,7 +16541,7 @@ class TelegramBot:
         if output_file:
             lines.append(f"output_file (trusted internal record-derived): {output_file}")
         if topic_link:
-            lines.append(f"telegram_topic: {topic_link}")
+            lines.extend(self._agent_link_lines("telegram_topic", "telegram_topic_for_notes", topic_link))
         return "\n".join(lines)
 
     def _build_super_task_lifecycle_html(

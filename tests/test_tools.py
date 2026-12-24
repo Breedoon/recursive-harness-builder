@@ -443,7 +443,7 @@ class TestAgentTaskTools:
                 "content": [
                     {
                         "type": "text",
-                        "text": "AgentTask launched.\nteam_name: team-alpha\nagent_name: abc123-worker\nsession_id: sid-123\nagentId: task-123\ntask_id_scope: deprecated/internal\noutput_file: /tmp/task-123.jsonl\ntelegram_topic: tg://privatepost?channel=1&post=2",
+                        "text": "AgentTask launched.\nteam_name: team-alpha\nagent_name: abc123-worker\nsession_id: sid-123\nagentId: task-123\ntask_id_scope: deprecated/internal\noutput_file: /tmp/task-123.jsonl\ntelegram_topic: https://t.me/c/1/2",
                     }
                 ]
             }
@@ -490,7 +490,7 @@ class TestAgentTaskTools:
         assert "AgentTask launched." in result["content"][0]["text"]
         assert "agentId: task-123" in result["content"][0]["text"]
         assert "task_id_scope: deprecated/internal" in result["content"][0]["text"]
-        assert "telegram_topic: tg://privatepost?channel=1&post=2" in result["content"][0]["text"]
+        assert "telegram_topic: https://t.me/c/1/2" in result["content"][0]["text"]
 
     @pytest.mark.asyncio
     async def test_agent_task_resolves_relative_hook_paths_against_vault(self, monkeypatch, skill_config, commit_hook):

@@ -66,9 +66,8 @@ _FALLBACK_LINEAGE_LENGTH_RE = re.compile(r"lineage_length\s*[:=]\s*(?P<value>\d+
 _FALLBACK_ORIGIN_RE = re.compile(r"origin\s*[:=]\s*[\"']?(?P<value>[^\"'\n<][^\"'\n]*)", re.IGNORECASE)
 _FALLBACK_SESSION_ID_RE = re.compile(r"session_id\s*[:=]\s*[\"']?(?P<value>[^\"'\n<][^\"'\n]*)", re.IGNORECASE)
 _FALLBACK_LINEAGE_RE = re.compile(r"lineage\s*[:=]\s*[\"']?(?P<value>[^\"'\n<][^\"'\n]*)", re.IGNORECASE)
-# A topic link: tg://privatepost?channel=C&post=T&thread=T (group 1 = topic id).
-_TOPIC_ONLY_LINK_RE = re.compile(r"^tg://privatepost\?channel=\d+&post=(\d+)&thread=\1$")
-_MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\((tg://privatepost\?channel=\d+&post=\d+(?:&thread=\d+)?)\)")
+_TOPIC_ONLY_LINK_RE = re.compile(r"^https://t\.me/c/\d+/\d+$")
+_MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\((https://t\.me/c/\d+/\d+)\)")
 
 
 def _first_named_value(pattern: re.Pattern[str], text: str) -> str | None:
@@ -1970,7 +1969,7 @@ class TestTelegramLiveSmoke:
                 live_tg_forum,
                 thread_id=parent_thread_id,
                 after_message_id=baseline,
-                token="tg://privatepost?channel=",
+                token="https://t.me/c/",
                 timeout=300.0,
             )
             child_thread_id, _ = _extract_topic_link(launch_message.text)
@@ -2024,15 +2023,15 @@ class TestTelegramLiveSmoke:
         assert root_lines[2].startswith("- Alpha (current)"), live_tg_forum.failure_context()
         assert root_lines[3].startswith("    - Gamma"), live_tg_forum.failure_context()
         assert any(
-            (m := _TOPIC_ONLY_LINK_RE.match(url)) and int(m.group(1)) == root_thread_id
+            _TOPIC_ONLY_LINK_RE.match(url) and url.endswith(f"/{root_thread_id}")
             for url in tree_urls
         ), live_tg_forum.failure_context()
         assert any(
-            (m := _TOPIC_ONLY_LINK_RE.match(url)) and int(m.group(1)) == gamma_thread_id
+            _TOPIC_ONLY_LINK_RE.match(url) and url.endswith(f"/{gamma_thread_id}")
             for url in tree_urls
         ), live_tg_forum.failure_context()
         assert all(
-            f"post={alpha_thread_id}&" not in url and not url.endswith(f"thread={alpha_thread_id}")
+            not url.endswith(f"/{alpha_thread_id}")
             for url in tree_urls
         ), live_tg_forum.failure_context()
 
