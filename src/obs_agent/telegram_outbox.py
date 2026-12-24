@@ -36,6 +36,13 @@ class Outbox:
     DEAD_ANCHOR_TTL = 600.0  # a refused anchor is retried after this, even on a live topic
     ALIVE_PROOF = 30.0  # how recent another bot's anchored send must be to allow UNANCHORED
     UNANCHORED = 0  # anchor() result: send without a reply, by the rule in anchor()
+    # vault-lvgsp (24 Dec 2026): a deleted topic whose root no bot may reply to
+    # never says 'thread not found'; Telegram puts a plain post in General.
+    # An unanchored post made while every bot was refused the root is a probe:
+    # it goes out silent, and once this many distinct bots' probes land in
+    # General within PROBE_VOTE_TTL, the topic is lost.
+    PROBE_VOTES = 2
+    PROBE_VOTE_TTL = 1800.0
     LIVE_AFTER = 120.0  # all refused this long, never 'thread not found': treat as live
 
     def __init__(self, store, route_type, acknowledge, topic_lost, senders, interval):
@@ -69,6 +76,7 @@ class Outbox:
         self.alive = {}  # route -> (time, sender) of the last send with a required reply
         self.missing_seen = {}  # route -> last 'thread not found' from any sender
         self.anchorless_since = {}  # route -> first round in which no sender had an anchor
+        self.probe_votes = {}  # route -> {sender: time} probes that Telegram put in General
         self.next_report = 0
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS telegram_outbox (
@@ -364,6 +372,7 @@ class Outbox:
             self._root_reachable(route, True)
         self.missing_seen.pop(route, None)
         self.anchorless_since.pop(route, None)
+        self.probe_votes.pop(route, None)
         self.finish(route)
         self.db.execute("UPDATE telegram_outbox SET failed='route retired' WHERE chat=? AND topic=? "
                         'AND sent IS NULL AND failed IS NULL', (route.chat_id, route.thread_id or 0))
@@ -433,7 +442,7 @@ class Outbox:
         self.off_topic = {k: until for k, until in self.off_topic.items() if until > now}
         return [b for b in bots if (route, self.sender_id(b)) not in self.off_topic]
 
-    async def check_destination(self, route, bot, sent):
+    async def check_destination(self, route, bot, sent, probe=False):
         # A stale bot can return HTTP 200 in General after a topic is deleted.
         # Never acknowledge it, or use its ID as a binding for the lost topic.
         if sent.chat_id != route.chat_id:
@@ -453,6 +462,13 @@ class Outbox:
             self._root_reachable(route, True)
         logger.error('outbox wrong topic route=%s sender=%d id=%s actual=%s',
                      route, sender, sent.message_id, sent.message_thread_id)
+        if probe and sent.message_thread_id is None:
+            now = time.time()
+            votes = {s: at for s, at in self.probe_votes.get(route, {}).items() if now - at < self.PROBE_VOTE_TTL}
+            votes[sender] = now
+            self.probe_votes[route] = votes
+            logger.warning('outbox probe landed in General route=%s sender=%d votes=%d/%d',
+                           route, sender, len(votes), self.PROBE_VOTES)
         # Retract only this just-returned message, from the sending bot in
         # the same chat. A cleanup failure is not proof of topic deletion.
         if not (sent.message_id > 0 and sent.from_user and sent.from_user.id == sender):
@@ -777,6 +793,7 @@ class Outbox:
         seq = row['seq']
         charged = False
         anchor = None
+        probe = lost = False
         try:
             reply = self.resolve(route, row['reply'])
             message_id, author = self.receipts.get(seq, (row['confirmed'], row['receipt_sender']))
@@ -789,6 +806,10 @@ class Outbox:
                 anchor = self.anchor(route, sender, reply)
                 if anchor is None and route.thread_id is not None:
                     return
+                # Every bot was refused the root and none was told the thread
+                # is missing: this plain post may land in General (vault-lvgsp).
+                probe = (anchor == self.UNANCHORED and route.thread_id is not None
+                         and route not in self.root_unreachable and route in self.anchorless_since)
                 chat = route.chat_id
                 streak = min(8, self.chat_streak[chat]+1) if row["urgent"] else 0
                 global_streak = (self.foreground_streak + 1
@@ -827,12 +848,13 @@ class Outbox:
                 self.wake.set()
                 sent = await bot.send_message(chat_id=route.chat_id, message_thread_id=route.thread_id,
                                               text=row['body'], parse_mode=row['mode'],
-                                              disable_web_page_preview=True, disable_notification=bool(row['silent']),
+                                              disable_web_page_preview=True,
+                                              disable_notification=bool(row['silent']) or probe,
                                               **self.reply_kwargs(route, anchor))
                 message_id = sent.message_id
                 if not isinstance(message_id, int) or message_id <= 0:
                     raise ValueError('unconfirmed Telegram message')
-                await self.check_destination(route, bot, sent)
+                await self.check_destination(route, bot, sent, probe=probe)
                 self.anchored(route, sender, anchor)
                 author = sender
                 self.receipts[seq] = message_id, author
@@ -861,7 +883,9 @@ class Outbox:
             # The flood belongs to this bot, not every sender for the row.
             self._retry(row, exc, 0)
         except WrongTopic:
-            # Keep the same head, but this sender cannot serve it right now.
+            # Keep the same head, but this sender cannot serve it right now,
+            # unless enough probes have shown the topic is gone (vault-lvgsp).
+            lost = len(self.probe_votes.get(route, {})) >= self.PROBE_VOTES
             return
         except (BadRequest, Forbidden) as exc:
             reason = str(exc).lower()
@@ -913,4 +937,8 @@ class Outbox:
             else:
                 self.dispatching.discard(sender)
             self.active.pop(route, None)
+            if lost:
+                logger.warning('outbox topic lost: probes from %d bots landed in General route=%s',
+                               len(self.probe_votes.get(route, {})), route)
+                self.active[route] = asyncio.create_task(self._lost(route))
             self.wake.set()
