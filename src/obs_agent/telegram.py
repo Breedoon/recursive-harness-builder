@@ -43,6 +43,7 @@ from telegram.error import BadRequest, Conflict, Forbidden, NetworkError, RetryA
 from telegram.ext import Application, ApplicationHandlerStop, CommandHandler, ContextTypes, MessageHandler, filters
 from telegram.request import HTTPXRequest
 
+from obs_agent import token_savings
 from obs_agent.context_stats import (
     build_context_snapshot,
     format_context_snapshot_compact,
@@ -4553,6 +4554,11 @@ class TelegramBot:
                         # may not yet have consumed its pre-outage final report.
                         continue
                     message_ts = self._try_parse_rfc3339_timestamp(item.get("timestamp"))
+                    if (token_savings.enabled("wake_full_messages") and message_ts is not None
+                            and message_ts >= self._inbox_wake_floor - 2 * 3600):
+                        # obs-145: delivery marks read, so a recent unread
+                        # message may not have reached the model yet.
+                        continue
                     if message_ts is not None and message_ts >= self._inbox_wake_floor:
                         # Sent during the outage of a non-kill-switch restart:
                         # leave unread so the inbox poller wakes the agent.

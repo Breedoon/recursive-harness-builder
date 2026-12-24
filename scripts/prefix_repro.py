@@ -184,6 +184,12 @@ async def _turn(client, prompt, *, stop_on_tool_use=False):
 
 
 def _initial_user_prompt(prompt, session_id=None):
+    # obs-145: PREFIX_REPRO_SHARED_PREFIX=<file> opens every fresh conversation as OBS
+    # does with the shared cache marker on (run with --cli-path of an obs-cli that has it).
+    shared = os.environ.get("PREFIX_REPRO_SHARED_PREFIX")
+    if shared:
+        prompt = (f"<obs-platform-context>\n{Path(shared).read_text()}\n<obs-cache-split/>\n"
+                  f"</obs-platform-context>\n\n{prompt}")
     # Independent roots must not share the model+first-message cache/pin namespace.
     return f"{prompt}\n\n[cache-regression fixture: {session_id or uuid.uuid4()}]"
 
