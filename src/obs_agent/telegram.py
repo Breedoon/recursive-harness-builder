@@ -5622,6 +5622,18 @@ class TelegramBot:
                 pass
         return None
 
+    def _own_inboxes(self, state: TelegramSessionState) -> set[tuple[str, str]]:
+        """obs-145: the inboxes whose notices this route's turns may expand."""
+        owners = {
+            self._route_inbox_target_keys_by_route.get(state.route),
+            self._state_inbox_projection(state, allow_jsonl_lookup=False),
+        }
+        record = self._fork_tasks_by_id.get(self._fork_task_by_child_route.get(state.route))
+        if record is not None and record.team_name and record.agent_name:
+            owners.add((record.team_name.strip(), record.agent_name.strip()))
+        owners.discard(None)
+        return owners
+
     def _state_inbox_projection(
         self,
         state: TelegramSessionState,
@@ -13500,6 +13512,7 @@ class TelegramBot:
             pending_messages=pending_messages,
             record_submission=self._record_callback_submission,
             reconcile_submission=self._reconcile_callback_writes,
+            inbox_owners=self._own_inboxes(state),
             direct_human=direct_human,
             spark_night_role=self._spark_night_role(state),
         )

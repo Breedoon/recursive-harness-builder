@@ -31,7 +31,11 @@ PREVIEW_CHARS = 3_000
 MAX_MESSAGES = 50
 
 _TARGET_RE = re.compile(r"with team_name=([A-Za-z0-9_.-]+), agent=([A-Za-z0-9_.-]+), include_read=false")
-_TURN_CAP_PREFIX = "(System: complete this task in at most "
+# What OBS itself puts in front of a turn's own text (telegram.py `_run_and_send`, fork task launch).
+_FRAMES_RE = re.compile(
+    r"(?:(?:<system-note>.*?</system-note>|<obs-bootstrap\b.*?</obs-bootstrap>|"
+    r"\(System: complete this task in at most \d+ turns\.\))\s*)*", re.S
+)
 _FRAME_TAGS = re.compile(
     r"<(/?)(telegram_sender|system-note|system-reminder|obs-bootstrap|obs-lineage|task-notification)", re.I
 )
@@ -65,7 +69,11 @@ def _render(entry: dict, number: int, total: int, team: str, body: str) -> str:
 class Expander:
     """One runner's notices: expanded at composition, acknowledged at the model's answer."""
 
-    def __init__(self) -> None:
+    def __init__(self, owners=()) -> None:
+        # The (team, agent) inboxes this route owns. A notice naming any other one is
+        # left short: ReadInbox applies the R38 gate to someone else's inbox.
+        self._owners = frozenset(owner for owner in owners if owner)
+        self._bound: str | None = None
         self._staged: dict[tuple[str, str], set] = {}
         self._awaiting: dict[tuple[str, str], set] = {}
         self._composed: set[tuple[str, str]] = set()
@@ -74,11 +82,17 @@ class Expander:
         """A new prompt is being composed."""
         self._staged, self._composed = {}, set()
 
-    def sent(self) -> None:
-        """The composed prompt was accepted by the CLI."""
-        for target, keys in self._staged.items():
-            self._awaiting.setdefault(target, set()).update(keys)
-        self._staged = {}
+    def sent(self, prompt: str) -> None:
+        """``prompt`` was accepted by the CLI.
+
+        What awaits an answer is bound to the prompt that carries it: an answer to
+        any other prompt (a recovery nudge, a compaction handoff) proves nothing
+        about these messages, so they stay unread.
+        """
+        if self._staged:
+            self._awaiting, self._bound, self._staged = self._staged, prompt, {}
+        elif prompt != self._bound:
+            self._awaiting = {}
 
     def expand(self, text: str) -> str | None:
         """``text`` with the notice expanded; None when an earlier one in this prompt carried it."""
@@ -90,9 +104,7 @@ class Expander:
             return text
 
     def _expand(self, text: str) -> str | None:
-        start = 0
-        if text.startswith(_TURN_CAP_PREFIX):
-            start = max(text.find("\n\n") + 2, 0)
+        start = _FRAMES_RE.match(text).end()
         header = next((h for h in (IDLE_HEADER, RUNNING_HEADER) if text.startswith(h, start)), None)
         if header is None or not token_savings.enabled("wake_full_messages"):
             return text
@@ -100,6 +112,8 @@ class Expander:
         if not found:
             return text
         team, agent = target = found.group(1), found.group(2)
+        if target not in self._owners:
+            return text
         if target in self._composed:
             return None
         entries = json.loads(_inbox_path(team, agent).read_text(encoding="utf-8"))
@@ -169,6 +183,7 @@ class Expander:
 
 
 async def _mark_read(team: str, agent: str, keys: set, hook_state) -> None:
+    from obs_agent.inbox_file import write_inbox_atomic
     from obs_agent.tools import _inbox_lock
 
     path = _inbox_path(team, agent)
@@ -181,7 +196,7 @@ async def _mark_read(team: str, agent: str, keys: set, hook_state) -> None:
                 item["read"] = True
                 changed = True
         if changed:
-            path.write_text(json.dumps(entries, ensure_ascii=True), encoding="utf-8")
+            write_inbox_atomic(path, entries)
         # ReadInbox's acknowledgement of a reset inbox (hooks.inbox_read_acknowledged).
         acknowledged = getattr(hook_state, "inbox_read_acknowledged", None)
         if acknowledged is not None and all(item.get("read") is True for item in entries):

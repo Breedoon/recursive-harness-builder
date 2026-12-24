@@ -369,8 +369,9 @@ class ConversationRunner:
         spark_night_role: str | None = None,
         record_submission=None,
         reconcile_submission=None,
+        inbox_owners=(),
     ) -> None:
-        self._notices = inbox_notice.Expander()  # obs-145
+        self._notices = inbox_notice.Expander(inbox_owners)  # obs-145
         self._direct_human = direct_human
         self._spark_night_role = spark_night_role
         self._record_submission = record_submission
@@ -924,10 +925,10 @@ class ConversationRunner:
                            "parent_tool_use_id": None, "session_id": "default", "uuid": row_id}
 
                 await self._client.query(envelope())
-                self._notices.sent()
+                self._notices.sent(prompt)
                 return
         await self._client.query(prompt)
-        self._notices.sent()
+        self._notices.sent(prompt)
 
     def _queue_delivery_enabled(self) -> bool:
         return self._hook_state.queue_delivery_enabled()
