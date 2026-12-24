@@ -12,7 +12,7 @@ from collections import namedtuple
 from types import SimpleNamespace
 
 import pytest
-from telegram.error import BadRequest, NetworkError, RetryAfter
+from telegram.error import BadRequest, InvalidToken, NetworkError, RetryAfter
 
 import obs_agent.telegram as tg
 import obs_agent.telegram_outbox as mod
@@ -43,7 +43,8 @@ class World:
         self.next_id = 2_000_000
         self.posts = []  # (time, sender, thread, silent)
         self.checks = 0
-        self.fail = None
+        self.fail = None  # every check
+        self.bad = {}  # sender -> error of its checks
         self.clock = Clock()
         self.bots = [Bot(self, 100 + i) for i in range(bots)]
 
@@ -61,6 +62,8 @@ class Bot:
         w.checks += refused
         if refused and w.fail:
             raise w.fail
+        if refused and self.id in w.bad:
+            raise w.bad[self.id]
         reply = kw.get('reply_parameters')
         if reply and not (reply.message_id == TOPIC and w.root_ok) and w.messages.get(reply.message_id) != self.id:
             raise BadRequest('Message to be replied not found')  # also for another bot's message
@@ -194,6 +197,77 @@ async def test_votes_need_time_between_them_and_expire(tmp_path, monkeypatch):
     assert await ob.topic_life(ROUTE) == 'gone' and ob.is_lost(ROUTE)
     world.messages[1000] = 101
     assert await ob.topic_life(ROUTE) == 'alive' and not ob.is_lost(ROUTE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bad', [InvalidToken('bad'), NetworkError('down'), 'flood'])
+async def test_one_bad_bot_does_not_stall_a_live_topic(tmp_path, monkeypatch, bad):
+    # Review of 4add11d, A.
+    world = World(5, plain_lands=TOPIC, messages={1008: 103})
+    ob, lost = make(tmp_path, monkeypatch, world, bindings=range(1000, 1010))
+    if bad == 'flood':
+        ob.root_unreachable.add(ROUTE)  # remembered, as the affected live topics are
+        ob.flood(100, 3000)
+    else:
+        world.bad[100] = bad
+    ob.put(ROUTE, 'x', None, False, None)
+    await run(ob, world, 600, lambda: not pending(ob))
+    assert not lost and [p[2:] for p in world.posts] == [(TOPIC, False)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bad,life', [(InvalidToken('bad'), 'unknown'), (NetworkError('down'), 'later')])
+async def test_a_bot_without_an_answer_prevents_a_vote(tmp_path, monkeypatch, bad, life):
+    world = World(5)
+    world.bad[104] = bad
+    ob, _ = make(tmp_path, monkeypatch, world, bindings=[1000])
+    assert await ob.topic_life(ROUTE) == life and ROUTE not in ob.gone_votes
+
+
+@pytest.mark.asyncio
+async def test_surviving_older_messages_or_a_departed_author_prevent_a_vote(tmp_path, monkeypatch):
+    # Review of 4add11d, C.
+    world = World(5, messages={1000: 102})
+    ob, _ = make(tmp_path, monkeypatch, world, bindings=range(1000, 1050))
+    assert await ob.topic_life(ROUTE) == 'alive'
+    (tmp_path / 'b').mkdir()
+    ob, _ = make(tmp_path / 'b', monkeypatch, World(5))
+    ob.db.execute('INSERT INTO telegram_outbox(chat,topic,created,sent,receipt_sender) VALUES(?,?,0,1000,999)',
+                  (CHAT, TOPIC))
+    assert await ob.topic_life(ROUTE) == 'unknown' and ROUTE not in ob.gone_votes
+
+
+@pytest.mark.asyncio
+async def test_a_slow_check_holds_neither_other_topics_nor_a_retired_row(tmp_path, monkeypatch):
+    # Review of 4add11d, B and the retired row.
+    world = World(1, plain_lands=TOPIC)
+    ob, _ = make(tmp_path, monkeypatch, world, bindings=[1000])
+    answer = asyncio.Event()
+
+    async def slow(route):
+        await answer.wait()
+        return 'alive'
+
+    ob.topic_life = slow
+    now = world.clock.t
+    ob.dead_anchors[ROUTE] = {100: {TOPIC: now - 5}}
+    ob.anchorless_since[ROUTE] = now - 200
+    ob.put(ROUTE, 'x', None, False, None)
+    ob._dispatch()
+    ob.wake.clear()
+    checking = ob.active[ROUTE]
+    await asyncio.sleep(0)
+    assert ob.wake.is_set() and not ob.dispatching
+    other = Route(CHAT, None)
+    ob.put(other, 'elsewhere', None, False, None)
+    ob._dispatch()
+    await ob.active[other]
+    assert len(world.posts) == 1
+    ob.retire(ROUTE)
+    world.clock.t += 60
+    answer.set()
+    await checking
+    assert len(world.posts) == 1
 
 
 def confirmed(ob, world, monkeypatch, lost):

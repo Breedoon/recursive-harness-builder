@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyParameters
-from telegram.error import BadRequest, Forbidden, RetryAfter
+from telegram.error import BadRequest, Forbidden, InvalidToken, RetryAfter
 
 logger = logging.getLogger(__name__)
 
@@ -46,8 +46,10 @@ class Outbox:
     GONE_VOTES = 2
     GONE_GAP = 10.0
     GONE_TTL = 1800.0
-    PROOF_TTL = 600.0  # a landing or a surviving message vouches for plain posts this long
-    KNOWN_MESSAGES = 6  # newest known messages asked for, over all bots
+    PROOF_TTL = 60.0  # a landing or a surviving message vouches for plain posts this long
+    UNSURE_TTL = 30.0  # an 'unknown' answer is reused this long
+    LONG_FLOOD = 60.0  # a bot flooded longer than this is not waited for
+    KNOWN_MESSAGES = 6  # newest known messages asked for, beside a few of the oldest and of the users'
     # Telegram resolves the reply target first and then refuses the button
     # (callback data over 64 bytes), so this send can never be delivered.
     REFUSED_KEYBOARD = InlineKeyboardMarkup([[InlineKeyboardButton('x', callback_data='x' * 200)]])
@@ -86,6 +88,7 @@ class Outbox:
         self.anchorless_since = {}  # route -> first round in which no sender had an anchor
         self.gone_votes = {}  # route -> times its known messages were all found gone
         self.proof = {}  # route -> last time the topic was seen alive
+        self.unsure = {}  # route -> last time topic_life could not tell
         self.next_report = 0
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS telegram_outbox (
@@ -362,6 +365,7 @@ class Outbox:
 
     def _alive(self, route):
         self.proof[route] = time.time()
+        self.unsure.pop(route, None)
         self.gone_votes.pop(route, None)
 
     def _gone(self, route):
@@ -376,36 +380,64 @@ class Outbox:
         return len(self.gone_votes.get(route, ())) >= self.GONE_VOTES
 
     def _known_messages(self, route):
-        """(message id, sending bot or None) of the newest messages known in the topic."""
-        known = dict(self.db.execute(
-            'SELECT message_id,NULL FROM message_binding WHERE route_key=? ORDER BY message_id DESC LIMIT ?',
-            (f'{route.chat_id}:{route.thread_id}', self.KNOWN_MESSAGES)))
+        """(message id, sending bot or None) of messages known in the topic.
+
+        The newest ones, a few of the oldest (the newest may have been deleted
+        one by one) and of the users' (any bot can see those, so they outlive
+        a change of the bot pool)."""
+        key, few = f'{route.chat_id}:{route.thread_id}', self.KNOWN_MESSAGES // 2
+        known = {}
+        for where, order, limit in (('', 'DESC', self.KNOWN_MESSAGES), ('', 'ASC', few), ("AND role='user'", 'DESC', few)):
+            known.update(self.db.execute(
+                f'SELECT message_id,NULL FROM message_binding WHERE route_key=? {where} '
+                f'ORDER BY message_id {order} LIMIT ?', (key, limit)))
         known.update(self.db.execute(
             'SELECT sent,receipt_sender FROM telegram_outbox WHERE chat=? AND topic=? AND sent IS NOT NULL '
             'ORDER BY sent DESC LIMIT ?', (route.chat_id, route.thread_id, self.KNOWN_MESSAGES)))
-        return sorted(known.items(), reverse=True)[:self.KNOWN_MESSAGES]
+        return sorted(known.items(), reverse=True)
 
     async def topic_life(self, route):
         """Before a plain post in a topic whose root no bot may reply to.
 
-        'alive': a known message of the topic still exists. 'gone': none does,
-        for any bot (a vote is recorded). 'unknown': nothing to ask about, or
-        a bot lacks access. 'later': a call did not get an answer. Posts nothing.
+        'alive': a known message of the topic still exists. 'gone': every bot
+        was asked and none does (a vote is recorded). 'later': a bot gave no
+        answer for now. 'unknown': nothing to ask about, or a bot that may own
+        the surviving messages cannot be asked. Posts nothing.
         """
-        if time.time() - self.proof.get(route, 0) < self.PROOF_TTL:
+        now = time.time()
+        if now - self.proof.get(route, 0) < self.PROOF_TTL:
             return 'alive'
+        if now - self.unsure.get(route, 0) < self.UNSURE_TTL:
+            return 'unknown'
+        verdict = await self._ask_known_messages(route)
+        if verdict == 'alive':
+            self._alive(route)
+        elif verdict == 'gone':
+            self._gone(route)
+        elif verdict == 'unknown':
+            self.unsure[route] = time.time()
+        return verdict
+
+    async def _ask_known_messages(self, route):
         known = self._known_messages(route)
-        bots = self.senders(route.chat_id)
+        bots = {self.sender_id(b): b for b in self.senders(route.chat_id)}
         if not known or not bots:
             return 'unknown'
-        verdict = 'gone'
+        waiting, barred = set(), set()  # bots without an answer for now, or for long
         for message_id, author in known:
-            for bot in sorted(bots, key=lambda b: self.sender_id(b) != author):
-                sender = self.sender_id(bot)
+            if author is not None and author not in bots:
+                barred.add(author)
+                continue
+            # Only its author can address a bot's message.
+            for sender in ([author] if author is not None else bots):
+                if sender in waiting or sender in barred:
+                    continue
+                bot = bots[sender]
                 try:
                     delay = self.available(sender, 0) - time.time()
                     if delay > 1:
-                        return 'later'  # flooded
+                        (barred if delay > self.LONG_FLOOD else waiting).add(sender)
+                        continue
                     if delay > 0:
                         await asyncio.sleep(delay)
                     self._slot(sender, 0, time.time() + 0.035)
@@ -415,35 +447,29 @@ class Outbox:
                         **self.reply_kwargs(route, message_id))
                 except RetryAfter as exc:
                     self.flood(sender, exc.retry_after)
-                    return 'later'
-                except (BadRequest, Forbidden) as exc:
+                    waiting.add(sender)
+                except (BadRequest, Forbidden, InvalidToken) as exc:
                     reason = str(exc).lower()
                     if 'button_data_invalid' in reason:
-                        self._alive(route)
                         return 'alive'
                     if 'replied not found' in reason or 'reply message not found' in reason:
                         continue
                     if any(t in reason for t in ('message thread not found', 'topic_deleted')):
-                        self._gone(route)
                         return 'gone'
                     logger.warning('outbox topic check refused route=%s sender=%d error=%s', route, sender, exc)
-                    verdict = 'unknown'  # this bot's own messages may be the surviving ones
+                    barred.add(sender)
                 except Exception as exc:
-                    logger.warning('outbox topic check failed route=%s error=%s', route, type(exc).__name__)
-                    return 'later'
+                    logger.warning('outbox topic check failed route=%s sender=%d error=%s',
+                                   route, sender, type(exc).__name__)
+                    waiting.add(sender)
                 else:
                     # Telegram accepted the button after all: remove the post.
                     logger.error('outbox topic check was delivered route=%s id=%s', route, sent.message_id)
                     key = sender, route.chat_id, sent.message_id
                     if self._save_retraction(key, route):
                         await self._retract(bot, key, 0)
-                    if sent.message_thread_id != route.thread_id:
-                        return 'unknown'
-                    self._alive(route)
-                    return 'alive'
-        if verdict == 'gone':
-            self._gone(route)
-        return verdict
+                    return 'alive' if sent.message_thread_id == route.thread_id else 'unknown'
+        return 'later' if waiting else 'unknown' if barred else 'gone'
 
     def _root_reachable(self, route, reachable):
         key = route.chat_id, route.thread_id
@@ -469,6 +495,7 @@ class Outbox:
         self.anchorless_since.pop(route, None)
         self.gone_votes.pop(route, None)
         self.proof.pop(route, None)
+        self.unsure.pop(route, None)
         self.finish(route)
         self.db.execute("UPDATE telegram_outbox SET failed='route retired' WHERE chat=? AND topic=? "
                         'AND sent IS NULL AND failed IS NULL', (route.chat_id, route.thread_id or 0))
@@ -899,7 +926,13 @@ class Outbox:
                 if anchor is None and route.thread_id is not None:
                     return
                 if anchor == self.UNANCHORED and route.thread_id is not None:
+                    # The check may take seconds: release this bot and let the
+                    # scheduler go on. The route itself stays active.
+                    self.dispatching.discard(sender)
+                    self.wake.set()
                     life = await self.topic_life(route)
+                    if self.db.execute('SELECT failed FROM telegram_outbox WHERE seq=?', (seq,)).fetchone()[0]:
+                        return  # retired meanwhile
                     if life in ('gone', 'later'):
                         lost = self.is_lost(route)
                         self.db.execute('UPDATE telegram_outbox SET due=? WHERE seq=?',
