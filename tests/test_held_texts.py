@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -22,7 +23,22 @@ def drop(tmp_path, monkeypatch):
     (tmp_path / "drop").mkdir()
     monkeypatch.setattr(held_texts, "STATE", tmp_path)
     monkeypatch.setattr(held_texts, "_used", {})
+    monkeypatch.setattr(held_texts, "CHECK", "/nowhere/try-first")
     return tmp_path / "drop"
+
+
+@pytest.fixture
+def check(drop, monkeypatch):
+    """A stand-in for the vault's command; returns (folder, what it does)."""
+    folder = drop.parent
+    script = folder / "try-first"
+    monkeypatch.setattr(held_texts, "CHECK", str(script))
+
+    def answers(body):
+        script.write_text(f"#!/bin/sh\ncat > {folder}/got; echo \"$@ $CLAUDE_CODE_AGENT_NAME\" > {folder}/args; {body}\n")
+        script.chmod(0o755)
+    answers("exit 0")
+    return folder, answers
 
 
 def refuse(folder, text, session="sid-1"):
@@ -116,3 +132,68 @@ def test_not_another_sessions_nor_an_old_one(drop):
 def test_anything_unexpected_sends(drop, content):
     refuse(drop, ASK).write_text(content)
     assert not held_texts.refused(ASK, "sid-1") and not held_texts.refused("broken \ud83d emoji", "sid-1") and not held_texts.refused("", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer,goes", [("exit 3", False), ("exit 0", True), ("exit 1", True), ("sleep 5", True)])
+async def test_a_text_before_a_tool_call_is_asked_about(config, check, monkeypatch, answer, goes):
+    monkeypatch.setattr(held_texts, "WAIT_SECONDS", 0.5)
+    check[1](answer)
+    sent = await sent_for(config, [*says(ASK, "u1"), *tool("u2"), *says("Done.", "u3"), DoneEvent()])
+    assert ("g.co" in sent) is goes and "Done." in sent and "Bash" in sent
+    assert (check[0] / "got").read_text() == ASK and "--session sid-1" in (check[0] / "args").read_text()
+
+
+@pytest.mark.asyncio
+async def test_the_last_text_is_not_asked_about(config, check):
+    check[1]("exit 3")
+    assert "g.co" in await sent_for(config, [*says(ASK, "u1"), DoneEvent()])
+    assert not (check[0] / "got").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,value", [("_r38_route_is_local", lambda self, route: True), ("_r38_mode", lambda self, route: "status"),
+                                        ("_state_inbox_projection", lambda self, state: None)])
+async def test_private_and_unknown_agents_are_not_asked_about(config, check, monkeypatch, name, value):
+    check[1]("exit 3")
+    monkeypatch.setattr(TelegramBot, name, value)
+    bot = TelegramBot(config, enable_background_poller=False)
+    assert await bot._may_send_before_tool(SimpleNamespace(session_id="sid-1", route=None), ASK)
+    assert not (check[0] / "got").exists()
+
+
+@pytest.mark.asyncio
+async def test_an_error_before_the_check_sends(config, check, monkeypatch):
+    def boom(self, state):
+        raise RuntimeError("store")
+    monkeypatch.setattr(TelegramBot, "_state_inbox_projection", boom)
+    bot = TelegramBot(config, enable_background_poller=False)
+    assert await bot._may_send_before_tool(SimpleNamespace(session_id="sid-1", route=None), ASK)
+
+
+@pytest.mark.asyncio
+async def test_a_run_cancelled_during_the_check_loses_nothing(config, check):
+    check[1]("sleep 5")
+    bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
+    out = []
+
+    async def flush(*, turn_items, **kwargs):
+        out.append(bot._render_turn_html(turn_items))
+    bot._flush_turn = flush
+    with patch("obs_agent.telegram.ConversationRunner") as runner:
+        async def run(msg):
+            _state(bot).session_manager.set_session_id("sid-1")
+            for event in [*says("Report.", "u1"), *tool("u2"), *says("End.", "u3"), DoneEvent()]:
+                yield event
+        runner.return_value.run = run
+        runner.return_value.remaining_pending = []
+        task = asyncio.create_task(bot._run_and_send(state=_state(bot), user_text="x", bot=_make_context().bot))
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            if (check[0] / "got").exists():
+                break
+        assert (check[0] / "got").exists()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert "Report." in "".join(out) and "Bash" in "".join(out)

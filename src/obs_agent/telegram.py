@@ -2942,6 +2942,20 @@ class TelegramBot:
             marked = True
         return f"<r38: {len(text)} chars withheld>" if marked else text[:limit]
 
+    async def _may_send_before_tool(self, state: TelegramSessionState, text: str) -> bool:
+        """Ask the vault's try-first check about a text a tool call follows. A local or recording agent's words go to
+        no other model (R38), and what cannot be placed is not checked: all of that is sent."""
+        try:
+            if not state.session_id or self._r38_route_is_local(state.route) or self._r38_mode(state.route) is not None:
+                return True
+            who = self._state_inbox_projection(state)
+            if who is None:
+                return True
+        except Exception:
+            logger.warning("[held_texts] not checked, sent route=%s", state.route, exc_info=True)
+            return True
+        return await held_texts.may_send(text, session_id=state.session_id, team=who[0], agent=who[1])
+
     def _r38_mark(self, route: TelegramRoute, mode: str, *, reason: str) -> None:
         store = self._r38_store()
         mode = store.mark(store.route_key(route.chat_id, route.thread_id), mode, reason=reason)
@@ -13792,17 +13806,24 @@ class TelegramBot:
             if tool_group_timer is None:
                 tool_group_timer = asyncio.create_task(_tool_group_timeout())
 
-        async def flush_candidate(final: bool) -> None:
-            nonlocal candidate, last_answer_alerted
+        async def flush_candidate(final: bool, ask: bool = False) -> None:
+            nonlocal candidate, last_answer_alerted, tool_group, tool_group_uuid
             await flush_tool_group()
             if candidate is None:
                 return
             items, mapped = candidate
             candidate = None
-            if not final and held_texts.refused(
-                "".join(item.text for item in items if isinstance(item, TextEvent)), state.session_id,
-            ):
-                logger.info("[run_and_send] a text the Stop hook refused stays unsent route=%s", state.route)
+            said = "".join(item.text for item in items if isinstance(item, TextEvent))
+            held = not final and held_texts.refused(said, state.session_id)
+            if ask and not held:
+                try:
+                    held = not await self._may_send_before_tool(state, said)
+                except asyncio.CancelledError:
+                    # The run ends here; its last flush sends the text and the tool line after it.
+                    tool_group, tool_group_uuid = [*items, *turn_items], mapped
+                    raise
+            if held:
+                logger.info("[run_and_send] a text the try-first check refused stays unsent route=%s", state.route)
                 items = [item for item in items if not isinstance(item, TextEvent)]
                 if not self._render_turn_html(items):
                     return
@@ -14020,7 +14041,10 @@ class TelegramBot:
 
                 if isinstance(event, TurnEndEvent):
                     if event.is_error or (candidate is not None and self._render_turn_html(turn_items)):
-                        await flush_candidate(final=False)
+                        # A text and the tool call after it are one reply, sent as two messages.
+                        await flush_candidate(final=False, ask=not event.is_error and any(
+                            isinstance(item, StatusEvent) and item.type in ("tool_use", "thinking") for item in turn_items
+                        ))
                     if event.is_error:
                         failed = True
                         visible_error_text = (event.error_text or "").strip()
