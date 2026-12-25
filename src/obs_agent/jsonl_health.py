@@ -19,6 +19,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from obs_agent.context_jsonl import find_session_jsonl
+from obs_agent.core_door import is_core_file
 
 LOADED_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -380,6 +381,16 @@ def analyze_jsonl_path(
                 _analysis_cache.move_to_end(key)
                 return cached
     health = _analyze_jsonl_path_uncached(path=path, session_id=session_id, branch_uuid=branch_uuid)
+    if is_core_file(path):
+        # The new core goes on from any row by itself (an open call gets a stand-in result), so
+        # nothing in its file is cut or recovered for it (obs-137).
+        health = replace(
+            health,
+            first_unsafe_tail_uuid=None,
+            first_poison_uuid=None,
+            unsafe_uuids=frozenset(),
+            complete_message_targets={uuid: uuid for uuid in health.uuid_line_numbers},
+        )
     if key is not None and _file_identity(path) == before:
         with _analysis_cache_lock:
             _analysis_cache[key] = health

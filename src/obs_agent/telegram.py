@@ -55,6 +55,7 @@ from obs_agent.config import (
 from obs_agent import event_tap as _event_tap
 from obs_agent.events import StatusEvent
 from obs_agent.hooks import HookState
+from obs_agent import core_door
 from obs_agent.context_jsonl import find_session_jsonl, session_jsonl_has_conversation
 from obs_agent.jsonl_health import (
     JsonlSessionHealth,
@@ -1173,6 +1174,7 @@ class TelegramBot:
         # /stop escalation (vault-u3b.65): kill a CLI that ignores the interrupt.
         self._stop_escalation_tasks: set[asyncio.Task] = set()
         self._background_delivery_tasks: dict[TelegramRoute, asyncio.Task] = {}
+        self._core_door_seen: dict[TelegramRoute, tuple[str, Path | None, frozenset[str]]] = {}
         # Auto-delivery retry backoff per route: (consecutive failures, next
         # attempt monotonic time). A run that fails the same way every time
         # (torn transcript, vault-qjit) must not retry every poll tick.
@@ -15268,6 +15270,7 @@ class TelegramBot:
         self._resume_limit_ended_routes_once()
         for state in list(self._states_by_route.values()):
             self._release_child_held_notices(state)
+            self._queue_core_door_wake(state)
             delivery = self._background_delivery_tasks.get(state.route)
             if delivery is not None and not delivery.done():
                 continue
@@ -15303,6 +15306,29 @@ class TelegramBot:
             task.add_done_callback(
                 lambda done, route=state.route: self._on_background_delivery_done(route, done)
             )
+
+    def _queue_core_door_wake(self, state: TelegramSessionState) -> None:
+        """A message left at the door of a resting agent of the new core starts a turn for it (obs-137)."""
+        session_id = state.session_id
+        if not session_id or state.busy or state.hook_state.stop_latched_at is not None:
+            return
+        seen = self._core_door_seen.get(state.route)
+        if seen is None or seen[0] != session_id:
+            path = find_session_jsonl(session_id=session_id, cwd=self._config.vault_path)
+            if path is None:
+                return
+            seen = (session_id, path if core_door.is_core_file(path) else None, frozenset())
+        path = seen[1]
+        if path is None:
+            self._core_door_seen[state.route] = seen
+            return
+        waiting = core_door.waiting(path)
+        if self._get_route_lock(state.route).locked():
+            return
+        # Once for each message: a turn that didn't take it isn't asked for again.
+        if waiting - seen[2] and not state.pending_messages:
+            state.pending_messages.append(QueuedMessage(text=core_door.WAKE_TEXT))
+        self._core_door_seen[state.route] = (session_id, path, waiting)
 
     @staticmethod
     def _runs_cli_tool_hooks(state: TelegramSessionState) -> bool:

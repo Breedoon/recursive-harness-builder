@@ -121,13 +121,13 @@ async def test_fork_and_child(lane):
     assert answer.end.get("session_id") not in (None, first.end.get("session_id"))
     _core_ran(lane, answer)
     await _say(lane, topic, f"Use the AgentTask tool of obs-agent with fork=true, display_name 'helper' and the prompt "
-               f"'You are the helper: launch nothing yourself. Reply with only the codeword, backwards'. After that reply LAUNCHED-{n} and end your turn.", f"LAUNCHED-{n}", 120)
+               f"'You are the helper. Reply with only the codeword, backwards'. After that reply LAUNCHED-{n} and end your turn.", f"LAUNCHED-{n}", 120)
     done = await lane.wait("telegram_send", after=mark, timeout=150,
                            match=lambda e: e.get("chat_id") == topic.chat_id
                            and e.get("topic_id") not in (None, topic.topic_id, int(child["topic_id"])))
     await _seen(lane, int(done["topic_id"]), n[::-1], 0, 150)
-    # A fork taken mid-turn must not do its parent's work again. (OBS cuts the unfinished launch out of the fork's history, so
-    # a small model that isn't told what it is launches the next helper, and so on: seven deep on 25 December.)
+    # A fork taken mid-turn must not do its parent's work again: it keeps the unfinished launch in its history, told that it
+    # ran elsewhere (obs-137.6; with the call cut out, a small model launched the next helper, seven deep).
     lane.assert_none("telegram_send", after=done, match=lambda e: e.get("chat_id") == topic.chat_id
                      and e.get("topic_id") not in (None, topic.topic_id, int(child["topic_id"]), int(done["topic_id"])))
 
@@ -233,3 +233,100 @@ async def test_memory(lane):
         await _say(lane, topic, f"Reply in two lines: the codeword, then this code: D-{n}", f"D-{n}")
     finally:
         await _hooks(lane)
+
+
+# The door (obs-137.6): S10 and S11.
+FIND = "import glob,os,sys; print(glob.glob(os.path.expanduser('~/.claude*/projects/*/'+sys.argv[1]+'.jsonl'))[0])"
+
+
+async def _door(lane, turn, *words: str) -> str:
+    """A command of the core's own, on the conversation of this turn's agent, run inside the lane."""
+    found = await lane.exec("python3", "-c", FIND, turn.end["session_id"])
+    path = (found.get("stdout") or "").strip()
+    assert path, found
+    done = await lane.exec(turn.end["cli_path"], words[0], path, *words[1:])
+    assert not (done.get("returncode") or done.get("code")), done
+    return done.get("stdout") or ""
+
+
+def _inputs(rows: list[dict], n: str) -> list[str]:
+    """The test's own messages among what the agent was given, in order."""
+    out = []
+    for row in rows:
+        content = (row.get("message") or {}).get("content")
+        texts = [content] if isinstance(content, str) else [b.get("text", "") for b in content or [] if isinstance(b, dict)]
+        for text in texts:
+            out += [word for word in text.split() if word.startswith(f"MSG-{n}-")] if row["type"] == "user" else []
+    return out
+
+
+async def test_a_message_midway_and_to_a_resting_agent(lane):
+    topic, n = await lane.new_topic(), _nonce()
+    first = await _say(lane, topic, f"Reply with exactly: READY-{n}", f"READY-{n}")
+    sent = await lane.send(topic, "Run `sleep 3; echo step` in Bash six times, one call at a time, each after the one before has "
+                           "answered. If a message from another agent asks for a word, say it in your final reply. End with FINISHED.")
+    start = await lane.wait("turn_start", match={"trigger_message_id": sent.message_id})
+    await _until_tool(lane, first.end["session_id"], float(start["ts"]))
+    await _door(lane, first, "send", "--from", "tester", "--team", "e2e", f"Please say the word MSG-{n}-0 in your final reply.")
+    await _seen(lane, topic, f"MSG-{n}-0", sent, 120)
+    rows = await _rows(lane, first.end["session_id"])
+    at = next(i for i, r in enumerate(rows) if r["type"] == "obs-input" and (r.get("from") or {}).get("agent") == "tester")
+    later_calls = [r for r in rows[at:] if r["type"] == "assistant"
+                   and any(b.get("type") == "tool_use" for b in r["message"]["content"] if isinstance(b, dict))]
+    assert later_calls, "the message only came at the end of the turn"
+    await _say(lane, topic, f"Reply with exactly: DONE-{n}", f"DONE-{n}")
+    # Now it rests.
+    mark = lane.events.mark()
+    for i in (1, 2, 3):
+        await _door(lane, first, "send", "--from", "tester", "--team", "e2e",
+                    f"MSG-{n}-{i} is one of three words. Once you have all three, reply with them on one line.")
+    end = await lane.wait("turn_end", after=mark, timeout=90)
+    assert end.get("session_id") == first.end["session_id"], end
+    await _seen(lane, topic, f"MSG-{n}-3", sent, 90)
+    got = _inputs(await _rows(lane, first.end["session_id"]), n)
+    assert got == [f"MSG-{n}-{i}" for i in range(4)], got
+
+
+async def test_stop_from_the_door(lane):
+    topic, n = await lane.new_topic(), _nonce()
+    first = await _say(lane, topic, f"Reply with exactly: READY-{n}", f"READY-{n}")
+    sent = await lane.send(topic, "Run `sleep 300` in Bash with a timeout of 400000. Then reply DONE.")
+    start = await lane.wait("turn_start", match={"trigger_message_id": sent.message_id})
+    await _until_tool(lane, first.end["session_id"], float(start["ts"]))
+    await _door(lane, first, "send", "--after", "--from", "tester", "--team", "e2e", f"Reply with exactly: MSG-{n}-KEPT")
+    stopped = await _door(lane, first, "stop")
+    began = asyncio.get_running_loop().time()
+    state = ""
+    while '"stopped"' not in state:
+        assert asyncio.get_running_loop().time() - began < 5, (stopped, state)
+        state = await _door(lane, first, "status")
+        await asyncio.sleep(0.2)  # obs-e2e-lint: allow (status has no event)
+    took = asyncio.get_running_loop().time() - began
+    assert took < 2, (took, state)
+    assert not [p for p in await lane.procs() if "sleep 300" in str(p.get("cmd") or p.get("argv") or p)]
+    # What waited survives the stop.
+    await _seen(lane, topic, f"MSG-{n}-KEPT", sent, 90)
+
+
+async def test_stop_tree(lane):
+    topic, n = await lane.new_topic(), _nonce()
+    first = await _say(lane, topic, f"Reply with exactly: READY-{n}", f"READY-{n}")
+    mark = lane.events.mark()
+    sent = await lane.send(topic, "Use the AgentTask tool of obs-agent with fork=false, display_name 'sleeper' and the prompt "
+                           "'Run `sleep 300` in Bash with a timeout of 400000, then reply DONE.' After that run `sleep 301` in Bash "
+                           "yourself with a timeout of 400000.")
+    child = await lane.wait("telegram_send", after=mark, timeout=120,
+                            match=lambda e: e.get("chat_id") == topic.chat_id and e.get("topic_id") not in (None, topic.topic_id))
+    for _ in range(120):
+        running = str(await lane.procs())
+        if "sleep 300" in running and "sleep 301" in running:
+            break
+        await asyncio.sleep(1)  # obs-e2e-lint: allow (a process start has no event)
+    else:
+        raise AssertionError("both commands never ran")
+    await lane.command(topic, "/stop_tree")
+    began = asyncio.get_running_loop().time()
+    while any(word in str(await lane.procs()) for word in ("sleep 300", "sleep 301")):
+        assert asyncio.get_running_loop().time() - began < 15, (sent, child)
+        await asyncio.sleep(0.2)  # obs-e2e-lint: allow (a process end has no event)
+    await _say(lane, topic, f"Reply with exactly: AFTER-{n}", f"AFTER-{n}", 120)

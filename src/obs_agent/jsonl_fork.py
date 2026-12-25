@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from obs_agent.context_jsonl import find_session_jsonl
+from obs_agent.core_door import is_core_file
 
 LOADED_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -168,6 +169,15 @@ def _adjacent_metadata(
 # messages and tool rounds verbatim; never select an in-flight text-only row.
 # A break is silent: no error, the API just re-bills the whole conversation.
 # Live check: scripts/cache_regression.py parallel_resume parallel_fork recovery_multi (docs/cache-proxy-safety.md).
+def _copy_up_to(source: Path, destination: Path, target_uuid: str) -> None:
+    lines = source.read_bytes().split(b"\n")
+    for number, line in enumerate(lines):
+        if target_uuid.encode() in line and json.loads(line).get("uuid") == target_uuid:
+            destination.write_bytes(b"\n".join(lines[: number + 1]) + b"\n")
+            return
+    raise KeyError(f"Fork target UUID not found in {source}: {target_uuid}")
+
+
 def fork_session_jsonl(
     *,
     session_id: str,
@@ -205,6 +215,15 @@ def fork_session_jsonl(
         raise KeyError(f"Fork target UUID not found in {source_path}: {target_uuid}")
     if resolved is None or resolved.target_uuid is None:
         raise ValueError("Fork has no confirmed complete history boundary")
+    if is_core_file(source_path):
+        # Everything up to the row asked for, also a call that is still open: the core tells the copy
+        # that it ran elsewhere. Cut off, the copy would not know it was made and would make it again.
+        fork_session_id = new_session_id or str(uuid.uuid4())
+        _copy_up_to(source_path, source_path.parent / f"{fork_session_id}.jsonl", resolved.target_uuid)
+        from obs_agent.cli_runtime import inherit_record
+
+        inherit_record(session_id, fork_session_id)
+        return fork_session_id
     target_health = resolved.branch_health or resolved.health
     requested_target_uuid = target_uuid
     target_uuid = resolved.target_uuid
