@@ -7,6 +7,7 @@ Run as: python obs137_core_driver.py <workdir>, with CORE_BIN (the binary) and O
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import time
@@ -23,8 +24,21 @@ from obs_agent.session import SessionManager  # noqa: E402
 tg, WORK = driver.tg, driver.WORK
 
 
-_log = driver.log
+_log, _request = driver.log, driver.do_request
 driver.log = lambda name, **row: _log(name, at=round(time.time(), 2), **row)
+
+
+async def do_request(self, url, method, request_data=None, *args, **kwargs):
+    """Topics for children too, and what's sent with its topic."""
+    params = dict(request_data.parameters) if request_data is not None else {}
+    if url.endswith("/createForumTopic"):
+        driver.log("topics.jsonl", title=params.get("name"))
+        number = 1000 + len((WORK / "topics.jsonl").read_text().splitlines())
+        return 200, json.dumps({"ok": True, "result": {
+            "message_thread_id": number, "name": params.get("name"), "icon_color": 1}}).encode()
+    if url.endswith("/sendMessage"):
+        driver.log("told.jsonl", topic=int(params.get("message_thread_id") or 0), text=str(params.get("text", "")))
+    return await _request(self, url, method, request_data, *args, **kwargs)
 
 
 def quick(module) -> None:
@@ -38,7 +52,7 @@ async def _nothing(*a, **k) -> None:
 
 async def main() -> None:
     quick(telegram_outbox)
-    driver.HTTPXRequest.do_request = driver.do_request
+    driver.HTTPXRequest.do_request = do_request
     SessionManager._apply_cli_runtime = lambda self, options: setattr(options, "cli_path", os.environ["CORE_BIN"])
     core_runner.core_of = lambda sessions: os.environ["CORE_BIN"]
     core_runner._known_core = lambda: os.environ["CORE_BIN"]

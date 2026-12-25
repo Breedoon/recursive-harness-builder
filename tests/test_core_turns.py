@@ -51,6 +51,10 @@ def model(q):
     """Names what it was told: `M7` is answered with `A7`. `SLOW` and `STUCK` run a command first."""
     text = fresh(q)
     marks = [m for m in re.findall(r"\bM(\d+)\b", text)]
+    if "LAUNCH" in text and "tool_use_id" not in json.dumps(q["body"]["messages"][-1]):
+        fork = "FORK" in text
+        return kit.say(kit.tool("mcp__obs-agent__AgentTask", display_name="Kid", fork=fork,
+                                prompt="CHILD " + text.split("LAUNCH", 1)[1].strip()))
     if "STUCK" in text:
         return kit.say(kit.bash("sleep 300"))
     if "SLOW" in text:
@@ -84,7 +88,7 @@ class Lane(base.Obs):
             with sqlite3.connect(f"file:{self.home / 'door.db'}?mode=ro", uri=True, timeout=10) as db:
                 db.row_factory = sqlite3.Row
                 return [dict(r) for r in db.execute(sql)]
-        except sqlite3.OperationalError:
+        except sqlite3.DatabaseError:
             return []
 
     def files(self) -> list[Path]:
@@ -132,12 +136,20 @@ class Lane(base.Obs):
                     pass
             time.sleep(0.03)
 
+    def topic(self, number: int) -> str:
+        path = self.work / "told.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return "\n".join(r["text"] for r in rows if r["topic"] == number)
+
     def answered(self, *marks: int, timeout: float = 40) -> None:
         self.until(lambda: all(re.search(rf"\bA{m}\b", self.told()) for m in marks), f"answers {marks}", timeout)
 
     def settled(self, timeout: float = 40) -> None:
         self.until(lambda: self.door("SELECT 1 FROM message") and not self.door(
             "SELECT 1 FROM message WHERE state <> 'over' OR (shown = 0 AND read = 1)"), "all over and shown", timeout)
+
+    def settled_but_one(self) -> None:
+        self.until(lambda: len(self.door("SELECT 1 FROM message WHERE state <> 'over'")) == 1, "only the child works")
 
     def exact(self) -> None:
         for file in self.files():
@@ -217,6 +229,87 @@ def test_planned_restart(lane):
     lane.answered(1)
     lane.settled()
     assert lane.read() == ["M1"] and lane.told().count("A1") == 1
+
+
+def test_damaged_database(lane):
+    """It's put aside, filled again from the files, and the next message gets through. Nothing starts by itself."""
+    lane.start()
+    lane.say("M1 hello")
+    lane.answered(1)
+    lane.settled()
+    with (lane.home / "door.db").open("r+b") as file:
+        file.write(b"rubbish " * 512)
+    lane.say("M2 after")
+    lane.answered(2)
+    lane.until(lambda: not (lane.home / "door.damaged").exists(), "mended")
+    assert len(list(lane.home.glob("door.db.damaged-*"))) == 1
+    assert lane.read() == ["M1", "M2"] and lane.told().count("A1") == lane.told().count("A2") == 1
+
+
+def test_a_time_of_its_own(lane):
+    """Its idle hooks want to be asked again: OBS starts the process, and nothing is shown for it."""
+    lane.start()
+    lane.say("M1 hello")
+    lane.answered(1)
+    lane.settled()
+    lane.until(lambda: not lane.cores(), "its process has ended")
+    time.sleep(1)
+    before = lane.told()
+    with sqlite3.connect(lane.home / "door.db", timeout=10) as db:
+        db.execute("UPDATE agent SET wake = '2026-01-01T00:00:00.000Z'")
+    lane.until(lambda: lane.door("SELECT 1 FROM agent WHERE wake IS NULL"), "the time was taken")
+    lane.until(lambda: not lane.cores(), "and it ended again")
+    time.sleep(1)
+    assert lane.told() == before and len(lane.server.asked) == 1
+
+
+def test_new_session_in_the_middle(lane):
+    """The conversation doesn't fit any more: the agent goes on in a new session, in the same topic."""
+    lane.start()
+    lane.say("M1 hello")
+    lane.answered(1)
+    lane.server.steps[:] = [kit.error(413, "too long"), *[model] * 1000]
+    lane.say("M2 next")
+    lane.answered(2)
+    lane.settled()
+    assert len(lane.files()) == 2
+    lane.kill()
+    lane.start()
+    lane.say("M3 after a restart")
+    lane.answered(3)
+    lane.settled()
+    assert [lane.told().count(f"A{n}") for n in (1, 2, 3)] == [1, 1, 1] and len(lane.files()) == 2
+
+
+@pytest.mark.parametrize("how", ["", "FORK "])
+@pytest.mark.parametrize("dies", [False, True])
+def test_a_child(lane, how, dies):
+    """A child answers in its topic, and its parent hears of it once, also when OBS dies in between."""
+    lane.start()
+    lane.say(f"M1 LAUNCH {how}M5 SLOW")
+    lane.until(lambda: "M5" in lane.read() and len(lane.door("SELECT 1 FROM agent")) == 2, "the child began")
+    if dies:
+        lane.kill()
+        lane.start()
+    lane.until(lambda: "A5" in lane.topic(1001), "the child's answer")
+    lane.until(lambda: any("child" in str(r["sender"]) for r in lane.door("SELECT sender FROM message")), "its report")
+    lane.settled()
+    time.sleep(1)
+    assert len(lane.door("SELECT 1 FROM message WHERE sender LIKE '%child%'")) == 1
+    assert lane.topic(1001).count("A5") == 1, lane.topic(1001)
+    assert "failed" not in lane.topic(1001) and "error" not in lane.topic(1001)
+
+
+def test_stop_tree(lane):
+    lane.start()
+    lane.say("M1 LAUNCH M5 STUCK")
+    lane.until(lambda: "M5" in lane.read(), "the child began")
+    lane.settled_but_one()
+    lane.say("/stop tree")
+    lane.until(lambda: lane.door("SELECT 1 FROM message WHERE how = 'stopped'"), "stopped", 5)
+    lane.settled()
+    time.sleep(2)
+    assert not lane.cores() and lane.read() == ["M1", "M5"]
 
 
 @pytest.mark.parametrize("seed", range(int(os.environ.get("ROUNDS", 3))))
