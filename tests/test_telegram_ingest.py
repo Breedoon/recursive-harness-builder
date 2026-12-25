@@ -171,8 +171,9 @@ class TestTelegramInboundNormalizer:
         assert normalized.user_warnings == []
 
     async def test_voice_transcription_reports_immediate_gpu_waiting(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setenv("OBS_TRANSCRIPTION_NORMALIZER_SLOT_LOCK", str(tmp_path / "gpu-slot.lock"))
         script = tmp_path / "transcribe.py"
         script.write_text(
             "#!/usr/bin/env python3\n"
@@ -218,7 +219,7 @@ class TestTelegramInboundNormalizer:
             transcription_progress=_report,
         )
 
-        assert progress == ["waiting for GPU"]
+        assert progress == ["Waiting for the GPU transcription queue."]
         assert normalized.user_warnings == []
         assert "Transcription correlation ID:" in normalized.agent_text
         assert "hello world" in normalized.agent_text
