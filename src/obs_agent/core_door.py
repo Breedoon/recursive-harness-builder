@@ -45,7 +45,9 @@ def is_core_file(path: Path) -> bool:
 
 
 def is_core_binary(cli_path: Any) -> bool:
-    return "obs-core" in Path(str(cli_path or "")).name
+    """OBS only takes releases called ``<commit>/obs-cli``; the core's folder begins with ``core-``."""
+    path = Path(str(cli_path or ""))
+    return path.name == "obs-core" or path.parent.name.startswith("core-")
 
 
 def message_id(*source: object) -> str:
