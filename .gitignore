@@ -54,3 +54,6 @@ env
 # JavaScript/vendor artifacts
 node_modules/
 spikes/**/node_modules/
+
+# Copied from obs-cli before a run
+tests/e2e/harness/suites/core_programs/

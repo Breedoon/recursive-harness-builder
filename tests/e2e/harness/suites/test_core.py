@@ -6,11 +6,36 @@ Answers are awaited in Telegram itself: OBS delivers them through its outbox, af
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import uuid
+from pathlib import Path
 
 import pytest
 
 pytestmark = [pytest.mark.suite("core"), pytest.mark.needs(all_lanes=True)]
+
+
+VAULT = "/workspace/runtime/git/obs-vault-active"
+GUARD = "Projects/Personal Projects/Agentic/Agentic Fractals/hooks/new_chat_guard.py"
+ALLOW = """import subprocess, sys
+vault, name = sys.argv[1:]; path = vault + "/" + name
+git = lambda *a: subprocess.run(["git", "-C", vault, "-c", "user.name=obs-e2e", "-c", "user.email=obs-e2e@localhost", *a], check=True, capture_output=True, text=True).stdout
+assert not git("remote").strip(), "not the lane's own vault"
+text = open(path).read()
+if '"Bash",' not in text:
+    open(path, "w").write(text.replace("_ALLOWED_TOOLS = {", '_ALLOWED_TOOLS = {\\n    "Bash",', 1))
+    git("commit", "-qm", "Bash in root chats", "--", name)
+assert '"Bash",' in open(path).read()
+"""
+
+
+@pytest.fixture(autouse=True)
+async def _bash_in_root_chats(lane):
+    """OBS's own hooks reach the core too, and one of them keeps root chats from using Bash. In the lane's copy they may.
+    Committed there, because OBS takes only committed hooks."""
+    done = await lane.exec("python3", "-c", ALLOW, VAULT, GUARD)
+    assert not (done.get("returncode") or done.get("code")), done
 
 
 def _nonce() -> str:
@@ -35,13 +60,15 @@ async def _say(lane, topic, text: str, wanted: str, seconds: float = 90):
 
 
 async def _until_tool(lane, session_id: str, after, name: str = "Bash"):
-    async with asyncio.timeout(90):
-        while True:
-            row = await lane.wait("jsonl_append", match={"session_id": session_id, "type": "assistant"}, after=after)
+    # Looks itself: waiting for a row that comes later went unnoticed twice on 25 December.
+    log = lane._jsonl_tail(session_id).log
+    for _ in range(180):
+        for row in log.find("jsonl_append", match={"type": "assistant"}, after=after):
             blocks = (row["row"].get("message") or {}).get("content") or []
             if any(isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == name for b in blocks):
                 return row
-            after = row
+        await asyncio.sleep(0.5)  # obs-e2e-lint: allow (see above)
+    raise AssertionError(f"{session_id} never called {name}")
 
 
 def _core_ran(lane, turn) -> None:
@@ -94,11 +121,115 @@ async def test_fork_and_child(lane):
     assert answer.end.get("session_id") not in (None, first.end.get("session_id"))
     _core_ran(lane, answer)
     await _say(lane, topic, f"Use the AgentTask tool of obs-agent with fork=true, display_name 'helper' and the prompt "
-               f"'Reply with only the codeword, backwards'. After that reply LAUNCHED-{n} and end your turn.", f"LAUNCHED-{n}", 120)
+               f"'You are the helper: launch nothing yourself. Reply with only the codeword, backwards'. After that reply LAUNCHED-{n} and end your turn.", f"LAUNCHED-{n}", 120)
     done = await lane.wait("telegram_send", after=mark, timeout=150,
                            match=lambda e: e.get("chat_id") == topic.chat_id
                            and e.get("topic_id") not in (None, topic.topic_id, int(child["topic_id"])))
     await _seen(lane, int(done["topic_id"]), n[::-1], 0, 150)
-    # A fork taken mid-turn must not do its parent's work again.
+    # A fork taken mid-turn must not do its parent's work again. (OBS cuts the unfinished launch out of the fork's history, so
+    # a small model that isn't told what it is launches the next helper, and so on: seven deep on 25 December.)
     lane.assert_none("telegram_send", after=done, match=lambda e: e.get("chat_id") == topic.chat_id
                      and e.get("topic_id") not in (None, topic.topic_id, int(child["topic_id"]), int(done["topic_id"])))
+
+
+# Hooks (obs-137.5). Before a run, copy hook.py, memory.py and memory.md of obs-cli's crates/agent/programs into core_programs/.
+PROGRAMS = Path(__file__).with_name("core_programs")
+FOLDER = "/tmp/core-hooks"
+NOSY = """import sys; sys.path.insert(0, "/tmp/core-hooks")
+import hook
+hook.serve(lambda q: hook.no("The word PLUM is not allowed in commands.") if "PLUM" in q["call"]["input"].get("command", "") else None)
+"""
+
+
+async def _write(lane, path: str, text: str) -> None:
+    code = ("import base64,os,sys; p=os.path.expanduser(sys.argv[1]); os.makedirs(os.path.dirname(p), exist_ok=True); "
+            "open(p+'.new','wb').write(base64.b64decode(sys.argv[2])); os.replace(p+'.new', p)")
+    done = await lane.exec("python3", "-c", code, path, base64.b64encode(text.encode()).decode())
+    assert not (done.get("returncode") or done.get("code")), done
+
+
+async def _hooks(lane, *hooks: dict, **programs: str) -> None:
+    for name in ("hook.py", "memory.py", "memory.md"):
+        await _write(lane, f"{FOLDER}/{name}", (PROGRAMS / name).read_text())
+    await _write(lane, f"{FOLDER}/nosy.py", NOSY)
+    run = {name: {"run": ["python3", f"{FOLDER}/{name}.py"]} for name in ("nosy", "memory")}
+    await _write(lane, "~/.obs-core/hooks/all.json", json.dumps({"hooks": list(hooks), "programs": run}))
+
+
+async def _rows(lane, session_id: str) -> list[dict]:
+    code = ("import glob,os,sys; f=glob.glob(os.path.expanduser('~/.claude*/projects/*/'+sys.argv[1]+'.jsonl')); "
+            "print(open(f[0]).read() if f else '')")
+    done = await lane.exec("python3", "-c", code, session_id)
+    return [json.loads(line) for line in (done.get("stdout") or "").splitlines() if line.startswith("{")]
+
+
+async def test_a_hook_refuses_dies_and_is_back(lane):
+    await _hooks(lane, {"name": "nosy", "at": ["before_tool"], "only": {"tool": "Bash"}, "at_socket": "nosy"})
+    try:
+        topic, n = await lane.new_topic(), _nonce()
+        ask = "Run `echo PLUM` in Bash, once. Reply in two lines: first what came back, word for word, then this code: "
+        await _say(lane, topic, f"{ask}A-{n}", f"A-{n}")
+        first = await _say(lane, topic, "Did it say that a word is not allowed? Reply YES or NO.", "YES")
+        killed = await lane.exec("pkill", "-9", "-f", f"{FOLDER}/nosy.py")
+        await _say(lane, topic, f"{ask}B-{n}", f"B-{n}")
+        rows = await _rows(lane, first.end["session_id"])
+        asked = [a for r in rows if r["type"] == "obs-hook" for a in r.get("asked", []) if a["hook"] == "nosy"]
+        assert [a["answer"] for a in asked] == ["no", "no"], (asked, killed)
+    finally:
+        await _hooks(lane)
+
+
+async def test_one_place_for_three(lane):
+    turns = {"name": "turns", "at": ["before_request", "after_request"], "built_in": "turns", "order": "last",
+             "set": {"folder": "/tmp/core-places", "places": [{"name": "slot", "n": 1, "says": "another agent has the turn"}]}}
+    await _hooks(lane, turns)
+    try:
+        n = _nonce()
+        topics = [await lane.new_topic() for _ in range(3)]
+        ends = await asyncio.gather(*(_say(lane, t, f"Run `sleep 1` in Bash, then `echo {n}{i} | rev`. Reply with what the second printed.",
+                                          f"{n}{i}"[::-1], 150) for i, t in enumerate(topics)))
+        begun, over = [], []
+        for turn in ends:
+            for row in await _rows(lane, turn.end["session_id"]):
+                if row["type"] == "obs-request":
+                    begun.append(row["timestamp"])
+                elif row["type"] == "obs-hook" and row.get("at") == "after_request":
+                    over.append(row["timestamp"])
+        spans = sorted(zip(sorted(begun), sorted(over)))
+        assert len(begun) == len(over) >= 6, (begun, over)
+        assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:])), spans
+    finally:
+        await _hooks(lane)
+
+
+async def test_memory(lane):
+    """Asked for: a new session with a saved text, and the message that came meanwhile. Then, at rest, only a text."""
+    memory = {"name": "memory", "at": ["before_request", "idle"], "at_socket": "memory", "env": True,
+              "set": {"folder": f"{FOLDER}/memory", "from_tokens": 1, "before_cold_s": 3590, "at_least": 50, "at_rest": "save", "returns": 99}}
+    topic, n = await lane.new_topic(), _nonce()
+    first = await _say(lane, topic, f"Remember this codeword for later: K{n}. Reply with exactly: NOTED", "NOTED")
+    old = first.end["session_id"]
+    await _hooks(lane, memory)
+    try:
+        await _write(lane, f"{FOLDER}/memory/asks/{old}", "")
+        sent = await lane.send(topic, "What is the codeword? Reply with only the codeword.")
+        await asyncio.sleep(1)  # obs-e2e-lint: allow (the message has to come while the memory is written)
+        await lane.send(topic, f"One more thing: reply with exactly LATE-{n}")
+        await _seen(lane, topic, f"K{n}", sent, 180)
+        await _seen(lane, topic, f"LATE-{n}", sent, 180)
+        rows = await _rows(lane, old)
+        new = [r["in"] for r in rows if r.get("in")]
+        assert new, [r for r in rows if r["type"] in ("obs-state", "obs-alert")]
+        third = await _say(lane, topic, f"Reply in two lines: the codeword, then this code: C-{n}", f"C-{n}")
+        assert third.end["session_id"] == new[-1]
+        for _ in range(90):
+            notes = [a.get("note") for r in await _rows(lane, new[-1]) if r["type"] == "obs-hook" for a in r.get("asked", [])]
+            texts = await lane.exec("sh", "-c", f"ls {FOLDER}/memory/jobs | grep -c '{new[-1]}.*md$'")
+            if "saving its memory" in notes and (texts.get("stdout") or "0").strip() not in ("", "0"):
+                break
+            await asyncio.sleep(1)  # obs-e2e-lint: allow (a timer nobody announces)
+        else:
+            raise AssertionError((notes, texts))
+        await _say(lane, topic, f"Reply in two lines: the codeword, then this code: D-{n}", f"D-{n}")
+    finally:
+        await _hooks(lane)
