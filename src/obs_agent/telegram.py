@@ -11542,7 +11542,7 @@ class TelegramBot:
             return
         token = str(self._config.telegram_primary_bot_token or "")
         self._update_table = _updates.UpdateTable(
-            self._state_dir() / "telegram-updates.sqlite3", token.split(":", 1)[0] or "bot",
+            _updates.door_path(), token.split(":", 1)[0] or "bot",
         )
 
     def record_updates(self, updates: list[dict]) -> None:
