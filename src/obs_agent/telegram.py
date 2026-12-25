@@ -22,7 +22,6 @@ import signal
 import random
 import re
 import shlex
-import sys
 import time
 import uuid
 import weakref
@@ -576,9 +575,6 @@ class TelegramSessionState:
     hook_state: HookState
     session_manager: SessionManager
     pending_messages: list[QueuedMessage] = field(default_factory=list)
-    # obs-145: message ids the running turn's backend has taken, and its trigger.
-    turn_updates: set[int] = field(default_factory=set)
-    turn_trigger_update: int | None = None
     # vault-b22t: after a stop, queued input is kept. A person's queued
     # message starts the next turn; teammate and system notices kept at the
     # stop wait for the next turn instead of starting one on their own. Only
@@ -1186,6 +1182,7 @@ class TelegramBot:
         self._claimed_updates: set[int] = set()
         self._repeated_updates: set[int] = set()
         self._replayed_updates: dict[int, Update] = {}
+        self._sent_again: set[int] = set()
         self._resume_brings: set[tuple[int, int]] = set()
         self._restart_kind: str | None = None
         # obs-121.5: who launched each task (wakes later re-point record.parent_route),
@@ -3521,7 +3518,6 @@ class TelegramBot:
             kept=kept,
         )
         path = _maint.write_marker(self._maintenance_marker_path(), marker)
-        self._updates_saved(marker)
         logger.warning(
             "[maintenance_restart] marker written path=%s source=%s routes=%d local=%d kept_routes=%d kept_items=%d",
             path,
@@ -4518,11 +4514,9 @@ class TelegramBot:
             # Replace in place: the previous checkpoint remains durable until
             # the refreshed checkpoint is successfully written and renamed.
             _maint.write_marker(self._shutdown_marker_path(), marker)
-            self._updates_saved(marker)
             self._maintenance_marker_path().unlink(missing_ok=True)
         else:
             _maint.discard_resume_markers(self._state_dir())
-            self._updates_not_resumed()
         self.discard_crash_snapshot_for_kill_switch()
         # The host recovery timer respects this latch. The wrapper clears it
         # on its next explicit start or boot autostart, not on stop.
@@ -4584,7 +4578,6 @@ class TelegramBot:
         if self._maintenance_restart_requested:
             return
         self._maintenance_restart_requested = True
-        self._updates_not_resumed()
         _maint.discard_resume_markers(self._state_dir())
         self.discard_crash_snapshot_for_kill_switch()
         logger.warning("[plain_restart] requested source=%s; nothing will be resumed", source)
@@ -11542,18 +11535,26 @@ class TelegramBot:
             return
         token = str(self._config.telegram_primary_bot_token or "")
         self._update_table = _updates.UpdateTable(
-            _updates.door_path(), token.split(":", 1)[0] or "bot",
+            _updates.door_path(), token.split(":", 1)[0] or "bot", self._update_table_trouble,
         )
 
     def record_updates(self, updates: list[dict]) -> None:
-        """getUpdates returned: write them all before the library sees, and so confirms, any."""
+        """getUpdates returned: write them all before the library sees, and so confirms, any.
+
+        Never raises: what cannot be written is handled all the same.
+        """
         if self._update_table is not None:
             self._repeated_updates |= self._update_table.put(updates)
 
     async def screen_update(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Runs before every handler: drop repeats; a command is done before it runs."""
-        if update.update_id in self._repeated_updates and id(update) not in self._replayed_updates:
-            self._repeated_updates.discard(update.update_id)
+        repeated = update.update_id in self._repeated_updates and id(update) not in self._replayed_updates
+        self._repeated_updates.discard(update.update_id)
+        # Dropped only when it is dealt with or already on its way: without the
+        # table Telegram's own redelivery would have been handled.
+        if repeated and self._update_table is not None and (
+            update.update_id in self._sent_again or self._update_table.is_done(update.update_id)
+        ):
             logger.info("[update_table] repeated update dropped id=%s", update.update_id)
             raise ApplicationHandlerStop
         message = update.message
@@ -11608,40 +11609,37 @@ class TelegramBot:
             note = f"<system-note>OBS {what}; you may have read this already.</system-note>"
         return before_stop, note
 
-    def _updates_turn_ended(self, state: TelegramSessionState, *, cancelled: bool) -> None:
-        """The turn that took these messages has ended, whichever way."""
-        taken = set(state.turn_updates)
-        # A turn cut off by the process going down never took an unsubmitted trigger.
-        if state.turn_trigger_update is not None and not self._maintenance_restart_requested and (
-            not cancelled or state.hook_state.stop_requested_at is not None
-        ):
-            taken.add(state.turn_trigger_update)
-        taken -= {item.telegram_message_id for item, _ in self._route_kept_items(state)}
-        state.turn_updates = set()
-        state.turn_trigger_update = None
-        self._updates_done(state.route.chat_id, taken, "turn_ended")
+    def _updates_begun(self, state: TelegramSessionState, message_ids: set[int]) -> None:
+        """A turn began with these: from here they belong to OBS's resume, not to the table.
 
-    def _updates_saved(self, marker: _maint.ResumeMarker) -> None:
-        """A planned restart saved what is running and waiting; the table must not send it too."""
-        for entry in [*marker.entries, *marker.kept]:
-            ids = {item.telegram_message_id for item in entry.queued}
-            state = self._get_state(TelegramRoute(entry.chat_id, entry.thread_id), create=False)
-            if state is not None:
-                ids |= state.turn_updates
-                if entry.inflight_prompt:  # no transcript yet: the request itself is saved
-                    ids.add(state.turn_trigger_update)
-            self._updates_done(entry.chat_id, ids, "saved_for_restart")
-
-    def _updates_not_resumed(self) -> None:
-        """A plain restart or shutdown resumes nothing: running turns are not sent again.
-
-        What no turn had taken yet stays new and comes back at the next start.
+        Runs one loop step after the backend took them, when they have left the
+        queue, so the snapshot written first holds the turn and not the queue.
         """
-        for route, state in list(self._states_by_route.items()):
-            self._updates_done(route.chat_id, state.turn_updates, "not_resumed")
+        self._snapshot_after_stop()
+        self._updates_done(state.route.chat_id, message_ids, "turn_began")
+
+    def _update_table_trouble(self, what: str) -> None:
+        """Tell the agents who look after OBS, at most once an hour."""
+        now = time.time()
+        if now - getattr(self, "_update_table_alarm_at", 0.0) < 3600:
+            return
+        routes = json.loads(Path(os.environ.get(
+            "OBS_ALERT_ROUTES", "/workspace/runtime/state/alert-routes.json")).read_text())
+        owner = routes.get("routes", {}).get("update-table") or routes["trunk"]
+        from obs_agent.tools import append_inbox_entry_once
+
+        task = asyncio.get_running_loop().create_task(append_inbox_entry_once(owner["team"], owner["agent"], {
+            "from": "OBS", "summary": "Telegram message table is failing",
+            "text": (f"OBS could not use its table of Telegram updates (door.db): {what}. Messages are still "
+                     "handled, but a hard crash may now lose one. Check the file and the disk."),
+            "timestamp": datetime.now(timezone.utc).isoformat(), "read": False,
+        }, delivery_id=f"update-table:{int(now // 3600)}"))
+        self._update_table_alarm_at = now
+        self._detached_wake_tasks.add(task)
+        task.add_done_callback(self._detached_wake_tasks.discard)
 
     def _snapshot_after_stop(self) -> None:
-        """A kill right after a /stop must not resume the stopped turn from an older snapshot."""
+        """Write the snapshot now: after a /stop, and when a turn has just begun."""
         if self._crash_snapshot_task is None or self._crash_snapshot_task.done():
             return
         try:
@@ -11695,29 +11693,47 @@ class TelegramBot:
         if table is None:
             return
         for row in table.open_rows():
-            raw = json.loads(row["raw"])
-            if row["state"] == "new" and _updates.command_of(raw["message"]) in _updates.STOP_COMMANDS:
-                try:
+            try:
+                raw = json.loads(row["raw"])
+                command = _updates.command_of(raw["message"])
+                if command is None:
+                    continue
+                if row["state"] == "new" and command in _updates.STOP_COMMANDS:
                     self._carry_out_saved_stop(row["id"], raw)
-                except Exception:
-                    logger.exception("[update_table] saved stop failed id=%s", row["id"])
+                    continue
+                table.done_update(row["id"], "command_not_run")
+                sender = (raw["message"].get("from") or {}).get("id")
+                if sender is not None and self._is_authorized(sender):
+                    self._tell(app.bot, TelegramRoute(row["chat"], row["topic"]), row["message"],
+                               f"OBS restarted before it could carry out /{command}. Send it again if you still want it.")
+            except Exception:
+                logger.exception("[update_table] saved command failed id=%s", row["id"])
         voice_root = self._normalizer.voice_root
         sent = 0
         for row in table.open_rows():
             chat, number = row["chat"], row["message"]
-            raw = json.loads(row["raw"])
-            if _updates.command_of(raw["message"]) is not None:
-                continue
-            if (chat, row["lead"]) in self._resume_brings:
-                continue  # the restart snapshot's queue already holds it
-            if voice_root is not None and (voice_root / str(chat) / str(number) / "pending.json").exists():
-                continue  # resume_pending_voice takes it up
             try:
-                if row["tries"] >= _updates.MAX_TRIES:
-                    table.done_update(row["id"], "gave_up")
-                    self._tell_gave_up(app.bot, TelegramRoute(chat, row["topic"]), number)
+                raw = json.loads(row["raw"])
+                if _updates.command_of(raw["message"]) is not None:
                     continue
-                table.count_try(row["id"])
+                if (chat, row["lead"]) in self._resume_brings or (
+                    voice_root is not None and (voice_root / str(chat) / str(number) / "pending.json").exists()
+                ):
+                    # The restart snapshot's queue or resume_pending_voice brings it.
+                    self._sent_again.add(row["id"])
+                    continue
+                # A message waiting at a /stop starts no turn, so its starts do not count.
+                if row["state"] == "new":
+                    if row["tries"] >= _updates.MAX_TRIES:
+                        table.done_update(row["id"], "gave_up")
+                        logger.error("[update_table] gave up on id=%s", row["id"])
+                        self._tell(app.bot, TelegramRoute(chat, row["topic"]), number,
+                                   f"OBS sent this message again at {_updates.MAX_TRIES} starts and it never got "
+                                   "through, so it has given up on it. Please send it again if it still matters.")
+                        continue
+                    if not table.count_try(row["id"]):
+                        continue  # a crash it causes could not be counted
+                self._sent_again.add(row["id"])
                 update = Update.de_json(raw, app.bot)
                 self._replayed_updates[id(update)] = update
                 app.update_queue.put_nowait(update)
@@ -11727,18 +11743,15 @@ class TelegramBot:
         if sent:
             logger.warning("[update_table] sending %d saved update(s) again", sent)
 
-    def _tell_gave_up(self, bot: Any, route: TelegramRoute, message_id: int) -> None:
+    def _tell(self, bot: Any, route: TelegramRoute, message_id: int, text: str) -> None:
         async def tell() -> None:
             try:
                 await self._send_system_message(
-                    route=route, bot=bot, reply_to_message_id=message_id, disable_notification=False,
-                    text=(f"OBS sent this message again at {_updates.MAX_TRIES} starts and it never got through, "
-                          "so it has given up on it. Please send it again if it still matters."),
+                    route=route, bot=bot, reply_to_message_id=message_id, disable_notification=False, text=text,
                 )
             except Exception:
-                logger.warning("[update_table] could not report a given-up message route=%s", route)
+                logger.warning("[update_table] could not tell route=%s", route)
 
-        logger.error("[update_table] gave up on message route=%s message_id=%s", route, message_id)
         task = asyncio.create_task(tell())
         self._detached_wake_tasks.add(task)
         task.add_done_callback(self._detached_wake_tasks.discard)
@@ -13916,15 +13929,14 @@ class TelegramBot:
             spark_night_role=self._spark_night_role(state),
         )
         state.active_runner = runner
-        # obs-145: what the backend has taken in this turn, for the update table.
-        state.turn_updates = set()
-        state.turn_trigger_update = trigger_message.telegram_message_id if trigger_message else None
-        turn_updates = state.turn_updates
-
+        # obs-145: once the backend has a message, the table is done with it.
         def _on_accepted(items) -> None:
-            turn_updates.update(item.telegram_message_id for item in items if item.telegram_message_id is not None)
-            if state.turn_trigger_update is not None:
-                turn_updates.add(state.turn_trigger_update)
+            ids = {item.telegram_message_id for item in items}
+            if trigger_message is not None:
+                ids.add(trigger_message.telegram_message_id)
+            ids.discard(None)
+            if ids:
+                asyncio.get_running_loop().call_soon(self._updates_begun, state, ids)
 
         runner.on_accepted = _on_accepted
 
@@ -14672,7 +14684,6 @@ class TelegramBot:
             turn_settled = True
 
         finally:
-            self._updates_turn_ended(state, cancelled=isinstance(sys.exc_info()[1], asyncio.CancelledError))
             # Held tool calls never cross into the next turn; normally already sent.
             if tool_group or tool_group_timer is not None:
                 try:
@@ -19898,7 +19909,6 @@ class _TelegramPollingRequest(HTTPXRequest):
                         self.record_updates(result)
                     except Exception as exc:
                         logger.error("[update_table] could not save updates error=%s", type(exc).__name__)
-                        raise NetworkError("could not save updates") from exc
             except BadRequest:
                 raise
             except (Conflict, NetworkError) as exc:

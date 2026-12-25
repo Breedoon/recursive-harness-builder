@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sqlite3
 import subprocess
@@ -33,21 +34,59 @@ def _states(bot) -> dict[int, str]:
     return dict(bot._update_table._conn.execute("SELECT id, state FROM telegram"))
 
 
-async def test_updates_that_cannot_be_saved_are_fetched_again_not_confirmed(monkeypatch):
+async def test_updates_that_cannot_be_saved_are_handled_all_the_same(monkeypatch):
     result = [_raw(1, 1)]
-    monkeypatch.setattr(HTTPXRequest, "post", AsyncMock(return_value=result))
-    monkeypatch.setattr(tg, "_TELEGRAM_POLL_RETRY_DELAYS", (0,))
+    post = AsyncMock(return_value=result)
+    monkeypatch.setattr(HTTPXRequest, "post", post)
     request = tg._TelegramPollingRequest()
-    saved: list = []
 
     def record(updates):
-        saved.append(updates)
-        if len(saved) == 1:
-            raise OSError("disk full")
+        raise OSError("disk full")
 
     request.record_updates = record
     assert await request.post("https://x/bot1/getUpdates") == result
-    assert len(saved) == 2, "the library got them only once they were on disk"
+    assert post.await_count == 1
+
+
+def test_a_full_table_raises_an_alarm_and_nothing_else(tmp_path):
+    alarms: list = []
+    table = UpdateTable(tmp_path / "door.db", "1", alarms.append)
+    table._conn.execute("PRAGMA max_page_count=1")
+    assert table.put([_raw(i, i, "x" * 5000) for i in range(1, 9)]) == set()
+    assert alarms and not list(tmp_path.glob("door.db.damaged-*"))
+
+
+def test_a_locked_table_is_not_put_aside(tmp_path):
+    alarms: list = []
+    table = UpdateTable(tmp_path / "door.db", "1", alarms.append)
+    other = sqlite3.connect(tmp_path / "door.db", isolation_level=None)
+    other.execute("BEGIN EXCLUSIVE")
+    assert table.put([_raw(1, 1)]) == set() and table.facts(CHAT, 1) == (False, None, 0)
+    other.execute("COMMIT")
+    table.put([_raw(2, 2)])
+    assert [row["id"] for row in table.open_rows()] == [2]
+    assert alarms and not list(tmp_path.glob("door.db.damaged-*"))
+
+
+def test_a_healthy_file_the_binary_just_made_is_not_moved(tmp_path):
+    table = UpdateTable(tmp_path / "door.db", "1")
+    table.put([_raw(1, 1)])
+    table._put_aside(sqlite3.DatabaseError("seen before the binary replaced it"))
+    assert not list(tmp_path.glob("door.db.damaged-*"))
+    assert len(table.open_rows()) == 1
+
+
+async def test_the_alarm_reaches_the_inbox_of_the_agents(config, tmp_path, monkeypatch):
+    routes = tmp_path / "routes.json"
+    routes.write_text('{"trunk": {"team": "t", "agent": "a"}}')
+    monkeypatch.setenv("OBS_ALERT_ROUTES", str(routes))
+    append = AsyncMock()
+    monkeypatch.setattr("obs_agent.tools.append_inbox_entry_once", append)
+    bot = _bot(config, tmp_path)
+    bot._update_table_trouble("full")
+    bot._update_table_trouble("full")
+    await asyncio.sleep(0)
+    assert append.call_count == 1 and append.call_args.args[:2] == ("t", "a")
 
 
 def test_the_table_is_written_before_the_position_moves(tmp_path):
@@ -126,27 +165,6 @@ def test_a_held_message_starts_no_turn(config, tmp_path):
     held = QueuedMessage("a", telegram_message_id=1, stopped=True)
     assert not tg.TelegramBot._is_wake_worthy(state, [held])
     assert tg.TelegramBot._is_wake_worthy(state, [held, QueuedMessage("b", telegram_message_id=2)])
-
-
-def test_plain_restart_drops_what_a_turn_took_and_nothing_else(config, tmp_path):
-    bot = _bot(config, tmp_path)
-    bot._update_table.put([_raw(1, 100), _raw(2, 101)])
-    bot._get_state(tg.TelegramRoute(CHAT, None)).turn_updates = {100}
-    bot._updates_not_resumed()
-    assert _states(bot) == {1: "done", 2: "new"}
-
-
-@pytest.mark.parametrize("cancelled, stopped, expected", [
-    (False, False, "done"), (True, False, "new"), (True, True, "done"),
-])
-def test_turn_end_and_a_trigger_the_backend_never_took(config, tmp_path, cancelled, stopped, expected):
-    bot = _bot(config, tmp_path)
-    bot._update_table.put([_raw(1, 100)])
-    state = bot._get_state(tg.TelegramRoute(CHAT, None))
-    state.turn_trigger_update = 100
-    state.hook_state.stop_requested_at = 1.0 if stopped else None
-    bot._updates_turn_ended(state, cancelled=cancelled)
-    assert _states(bot) == {1: expected}
 
 
 async def test_a_deleted_topic_leaves_nothing_to_resend(config, tmp_path):
