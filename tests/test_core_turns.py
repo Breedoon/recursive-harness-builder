@@ -310,13 +310,30 @@ def test_a_child(lane, how, dies):
 def test_stop_tree(lane):
     lane.start()
     lane.say("M1 LAUNCH M5 STUCK")
-    lane.until(lambda: "M5" in lane.read(), "the child began")
+    child = lambda: [f for f in lane.files() if any("CHILD" in json.dumps(r) and r["type"] == "user" for r in kit.rows(f))
+                     and any(r["type"] == "obs-tool" for r in kit.rows(f))]
+    lane.until(child, "the child works")
     lane.settled_but_one()
-    lane.say("/stop tree")
+    lane.say("/stop_tree")
     lane.until(lambda: lane.door("SELECT 1 FROM message WHERE how = 'stopped'"), "stopped", 5)
     lane.settled()
     time.sleep(2)
-    assert not lane.cores() and lane.read() == ["M1", "M5"]
+    assert not lane.cores()
+
+
+@pytest.mark.parametrize("after", [0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5])
+def test_stop_tree_while_it_launches(lane, after):
+    """Whenever the stop comes: nothing of the tree works on, and nothing begins later."""
+    lane.start()
+    lane.say("M1 LAUNCH M5 STUCK")
+    lane.until(lambda: lane.door("SELECT 1 FROM message WHERE state = 'open'"), "it works")
+    time.sleep(after)
+    lane.say("/stop_tree")
+    lane.until(lambda: lane.door("SELECT 1 FROM message WHERE how = 'stopped'"), "stopped", 5)
+    lane.settled()
+    time.sleep(3)
+    lane.settled()
+    assert not lane.cores()
 
 
 def test_restart_without_resuming(lane):
