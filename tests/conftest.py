@@ -22,7 +22,8 @@ import pytest
 # in this process. The isolated live-test lane sets its own environment and
 # proves it (attestation file), so it is left alone.
 # ---------------------------------------------------------------------------
-_LANE = any(os.environ.get(k) for k in ("OBS_TEST_ATTESTATION", "OBS_LIVE_TEST_ATTESTATION_FILE"))
+_LANE = any(os.environ.get(k) for k in ("OBS_TEST_ATTESTATION", "OBS_LIVE_TEST_ATTESTATION_FILE",
+                                       "OBS_E2E_RUN_ID"))  # an obs-e2e runner container
 _REAL_HOME = os.path.expanduser("~")
 _SCRATCH = tempfile.mkdtemp(prefix="obs-tests-")
 
