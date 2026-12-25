@@ -27,14 +27,13 @@ from typing import Any, Callable
 from obs_agent.context_jsonl import _projects_root
 
 PATIENCE_SECONDS = 30
-# Why something is over after damage, as in the core's base.rs.
-DAMAGED = "the door was damaged"
-UNKNOWN = "the door doesn't know it"
+# What the database itself says to whatever names a turn that was stopped (the triggers in the core's base.rs).
+STOPPED = "its turn was stopped, so nothing new begins from there"
 _IDS = uuid.UUID("0b5c0de0-137d-4000-8000-000000000001")
 
 
 class DoorClosed(RuntimeError):
-    """The database is being filled again after damage, or nobody can open it."""
+    """The database is damaged and waits for somebody to mend it, or nobody can open it."""
 
 
 def is_core_file(path: Path) -> bool:
@@ -94,16 +93,9 @@ def process_runs(pid: int, began: int | None) -> bool:
         return False
 
 
-def _in_use(file: Path) -> bool:
-    """Whether a process has this conversation open."""
-    try:
-        with file.open("rb") as stream:
-            fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            return False
-    except BlockingIOError:
-        return True
-    except OSError:
-        return False
+def _damage(exc: BaseException) -> bool:
+    return (getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB) or (
+        "no such table" in str(exc))
 
 
 def _full(exc: BaseException) -> bool:
@@ -146,12 +138,23 @@ class Door:
         return True
 
     def damaged(self) -> bool:
+        """Everything stands still then, until somebody mends it with ``obs-core mend FOLDER``."""
         return (self.home / "door.damaged").exists()
 
+    def _is_damaged(self, why: object) -> None:
+        """Says so for everybody, as ``is_damaged`` in the core's base.rs. Whoever was first knows best."""
+        try:
+            with open(self.home / "door.damaged", "x") as marker:
+                marker.write(f"{now()} {why}\n")
+        except OSError:
+            pass
+
     def make(self, core: str) -> None:
-        """Lets the core make the tables. If the database is damaged, it puts it aside and fills a new one."""
+        """Lets the core make the tables."""
         self.home.mkdir(parents=True, exist_ok=True)
-        subprocess.run([core, "door", str(self.home)], check=True, capture_output=True, timeout=60)
+        done = subprocess.run([core, "door", str(self.home)], capture_output=True, text=True, timeout=60)
+        if done.returncode:
+            raise DoorClosed(f"the door's database: {done.stderr.strip()[-300:]}")
 
     def _connect(self) -> sqlite3.Connection:
         path = self.home / "door.db"
@@ -172,7 +175,7 @@ class Door:
         """Whole or not at all. Blocks, so call it off the event loop."""
         with self._lock:
             if self.damaged():
-                raise DoorClosed("the door's database was damaged and is being filled again")
+                raise DoorClosed("the door's database is damaged; nothing goes on until somebody mends it")
             db = None
             try:
                 db = self._connect()
@@ -190,6 +193,10 @@ class Door:
                     return self.step(work)
                 if isinstance(exc, (sqlite3.Error, FileNotFoundError)):
                     self.close()
+                    if str(exc) == STOPPED:
+                        raise Refused(STOPPED) from exc
+                    if _damage(exc):
+                        self._is_damaged(exc)
                     raise DoorClosed(f"the door's database: {exc}") from exc
                 raise
 
@@ -223,28 +230,16 @@ class Door:
         return row["id"] if row else None
 
     def turn(self, agent: str) -> str | None:
-        """One of the messages the turn is for that runs now. ``None`` if none runs, or it's being stopped."""
+        """One of the messages of the turn that runs now, or of the last one if none runs."""
         row = self.step(lambda db: db.execute(
-            "SELECT id, max(stop IS NOT NULL) AS stopped FROM message WHERE agent = ? AND state = 'open' "
-            "AND goes <> 'work'", (agent,)).fetchone(), write=False)
-        return None if row["stopped"] else row["id"]
+            "SELECT id FROM message WHERE agent = ? AND state <> 'waiting' AND goes <> 'work' "
+            "ORDER BY state = 'open' DESC, ended DESC, n DESC LIMIT 1", (agent,)).fetchone(), write=False)
+        return row["id"] if row else None
 
     def refused(self, agent: str, turn: str | None) -> bool:
-        """Whether what this agent's turn wants to launch now is refused, because the turn was stopped. The
-        same as ``refused`` in the core's base.rs."""
-        return self.step(lambda db: self._refused(db, agent, turn), write=False)
-
-    @staticmethod
-    def _refused(db: sqlite3.Connection, agent: str, turn: str | None) -> bool:
-        if turn is not None:
-            there = db.execute("SELECT stop, how, why FROM message WHERE agent = ? AND id = ?", (agent, turn)).fetchone()
-            if there is None or there["how"] == "failed" and there["why"] in (DAMAGED, UNKNOWN):
-                return True  # after damage nobody knows whether it was stopped
-            return there["stop"] is not None and there["how"] != "failed"
-        # Nobody says which turn it is: is the last thing that happened there a stop?
-        last = db.execute("SELECT how, stop FROM message WHERE agent = ? AND goes <> 'work' AND state <> 'waiting' "
-                          "ORDER BY state = 'open' DESC, ended DESC, n DESC LIMIT 1", (agent,)).fetchone()
-        return last is not None and last["stop"] is not None and last["how"] in (None, "stopped")
+        """Whether nothing begins from this turn any more. ``ensure`` would refuse it in any case."""
+        return turn is not None and self.step(lambda db: db.execute(
+            "SELECT 1 FROM turn WHERE agent = ? AND id = ?", (agent, turn)).fetchone(), write=False) is None
 
     def ensure(self, path: str, turn: tuple[str, str | None] | None = None) -> str:
         """The agent of this conversation, started and shown by OBS from now on. What its file says
@@ -256,10 +251,9 @@ class Door:
             row = db.execute(_FIND, (path, session)).fetchone()
             agent = row["id"] if row else session
             if row is None:
-                if turn is not None and self._refused(db, *turn):
-                    raise Refused("the turn that launched it was stopped")
-                db.execute("INSERT INTO agent(id, path, parent) VALUES(?, ?, ?)",
-                           (session, path, turn and turn[0]))
+                parent, of = turn or (None, None)
+                db.execute("INSERT INTO agent(id, path, parent, of_agent, of_turn) VALUES(?, ?, ?, ?, ?)",
+                           (session, path, parent, of and parent, of))
             db.execute("UPDATE agent SET by = 'obs' WHERE id = ? AND by <> 'obs'", (agent,))
             if file.exists() and not db.execute("SELECT 1 FROM message WHERE agent = ?", (agent,)).fetchone():
                 db.execute("UPDATE agent SET shown_in = path, shown_to = ? WHERE id = ? AND shown_in IS NULL",
@@ -287,7 +281,7 @@ class Door:
                 # The same as `put` in the core's base.rs: one that only came back after damage waits again.
                 "INSERT INTO message(id, agent, sender, goes, content, first, came) VALUES(?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(agent, id) DO UPDATE SET state = 'waiting', how = NULL, why = NULL, ended = NULL, "
-                "shown = 0 WHERE state = 'over' AND read = 0 AND why = 'the door was damaged'",
+                "shown = 0, cut = 0 WHERE state = 'over' AND read = 0 AND why = 'the door was damaged'",
                 (m.id, agent, json.dumps(m.sender), m.goes, json.dumps(m.text),
                  json.dumps([{"type": "text", "text": m.first}]) if m.first else None, now()),
             )
@@ -328,9 +322,8 @@ class Door:
         def work(db: sqlite3.Connection) -> None:
             who, at = json.dumps(by), now()
             for agent in agents:
-                a = db.execute("SELECT path, running, began FROM agent WHERE id = ?", (agent,)).fetchone()
-                if a is None or not process_runs(a["running"], a["began"]) and _in_use(self.home / a["path"]):
-                    raise DoorClosed(f"{agent} runs, and isn't in the new database after damage yet")
+                if not db.execute("SELECT 1 FROM agent WHERE id = ?", (agent,)).fetchone():
+                    raise DoorClosed(f"{agent}: the door doesn't know this agent any more")
             for agent in agents:
                 self._put(db, agent, first.get(agent, []))
                 # The same as `stop` in the core's base.rs.
@@ -340,7 +333,9 @@ class Door:
                            (who, agent))
                 db.execute("UPDATE message SET state = 'over', how = 'stopped', stop = ?, ended = ? "
                            "WHERE agent = ? AND state = 'waiting' "
-                           "AND (NOT ? OR json_extract(sender, '$.person') IS NULL)", (who, at, agent, turn))
+                           "AND (NOT ? OR of_turn IS NOT NULL OR json_extract(sender, '$.person') IS NULL)",
+                           (who, at, agent, turn))
+                db.execute("UPDATE message SET cut = 1 WHERE agent = ? AND cut = 0 AND state <> 'waiting'", (agent,))
                 db.execute("UPDATE agent SET wake = NULL, go_on = NULL WHERE id = ?", (agent,))
             if also is not None:
                 also(db)

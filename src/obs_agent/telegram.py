@@ -1227,6 +1227,7 @@ class TelegramBot:
         # /stop escalation (vault-u3b.65): kill a CLI that ignores the interrupt.
         self._stop_escalation_tasks: set[asyncio.Task] = set()
         self._background_delivery_tasks: dict[TelegramRoute, asyncio.Task] = {}
+        self._door_damage = ""  # what agents have been told of already
         self._core_started = False  # obs-137.8: what OBS does once for the agents on the core
         # Auto-delivery retry backoff per route: (consecutive failures, next
         # attempt monotonic time). A run that fails the same way every time
@@ -16155,7 +16156,7 @@ class TelegramBot:
         door = core_runner.door()
         try:
             if door.damaged():
-                raise core_door.DoorClosed("the door's database was damaged and is being filled again")
+                raise core_door.DoorClosed("the door's database is damaged; nothing goes on until somebody mends it")
             if not door.exists():
                 return {}
             if not self._core_started:
@@ -16164,20 +16165,31 @@ class TelegramBot:
                         if s.session_id and (s.busy or s.route in self._pending_resume_entries)}
                 await asyncio.to_thread(core_runner.begins, _maint.max_age_from_env(), keep)
                 self._core_started = True
-            named = await asyncio.to_thread(core_runner.report_damage)
-            if named:
-                self._alert_agents(
-                    "The door's database was damaged; look at what was open or waiting",
-                    "The database that brings messages to agents on the new core (door.db) was damaged. It was put "
-                    "aside and filled again from the conversation files, and new messages get through. What was open or "
-                    f"waiting then doesn't go on by itself: {named} names it. Please see to it that whoever still "
-                    "needs an answer gets one, and find out how it was damaged (door.db.damaged-… beside it).",
-                    f"core-door:{named.name}")
             return await asyncio.to_thread(door.due)
         except core_door.DoorClosed as exc:
             logger.warning("[core] nothing is shown or started now: %s", exc)
-            await core_runner.mend()
+            self._door_is_damaged(door)
             return {}
+
+    def _door_is_damaged(self, door: core_door.Door) -> None:
+        """Agents hear of it once. Until one of them has mended it, everything on the core stands still."""
+        try:
+            why = (door.home / "door.damaged").read_text().strip()
+        except OSError:
+            return  # not damaged, only out of reach for a moment
+        if why == self._door_damage:
+            return
+        self._door_damage = why
+        logger.error("[core] ALERT: the door's database is damaged: %s", why)
+        self._alert_agents(
+            "The door's database is damaged, and everything on the new core stands still",
+            f"The database that brings messages to agents on the new core ({door.home}/door.db) is damaged: {why}. "
+            "Every agent on the core stands still, and new messages for them wait, until somebody mends it by hand: "
+            f"`obs-core mend '{door.home}'` (the binary is the one OBS runs, releases/core-…/obs-cli). It puts the "
+            "damaged one aside, fills a new one from the conversation files, and prints what was open or waiting. "
+            "Nothing of that goes on by itself: please see to it that whoever still needs an answer gets one, and "
+            "find out how it was damaged.",
+            f"core-door:{why}")
 
     def _start_core(self, state: TelegramSessionState) -> None:
         if state.hook_state.stop_latched_at is not None or core_runner.alive(state.session_manager):

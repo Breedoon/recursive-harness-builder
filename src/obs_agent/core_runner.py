@@ -14,7 +14,6 @@ import dataclasses
 import logging
 import os
 import subprocess
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
@@ -31,7 +30,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger("obs_agent.core_runner")
 
 LOOK_SECONDS = 0.1
-STOP_PATIENCE_SECONDS = 20
 MOST_STARTS = 4  # in a row without a new row; then Daniel sees why
 
 _doors: dict[Path, Door] = {}
@@ -122,18 +120,6 @@ def nothing_resumes() -> None:
         logger.exception("[core] turns couldn't be stopped before the restart")
 
 
-def report_damage() -> Path | None:
-    """The database was damaged and is filled again. What was open or waiting is named in a list, and
-    somebody has to look at it: nothing of it runs by itself. Gives the list's place, once."""
-    named = door().home / "door.mend.txt"
-    if named.exists() and not door().damaged():
-        aside = named.with_name(f"door.mend-{core_door.now().replace(':', '')}.txt")
-        named.rename(aside)
-        logger.error("[core] ALERT: the door's database was damaged. What was open or waiting then: %s", aside)
-        return aside
-    return None
-
-
 def back_to_today(session: str, state_db: Path | None = None) -> list[str]:
     """One conversation goes back to today's binary, for good. Gives back the texts that it never read.
     An agent that the canary file names has to be taken out of it first, or it's on the core again at once."""
@@ -171,22 +157,6 @@ async def may_launch(turn: tuple[str, str | None] | None) -> None:
         raise core_door.Refused("this turn was stopped, so it launches nothing any more")
 
 
-_mended = 0.0
-
-
-async def mend(core: str | None = None) -> None:
-    """The door is closed. The core knows what to do about a damaged database, if only somebody starts it."""
-    global _mended
-    core = core or await asyncio.to_thread(_known_core)
-    if core is None or time.monotonic() - _mended < 5:
-        return
-    _mended = time.monotonic()
-    try:
-        await asyncio.to_thread(door().make, core)
-    except (OSError, subprocess.SubprocessError) as exc:
-        logger.error("[core] the door can't be opened: %s %s", exc, getattr(exc, "stderr", None) or "")
-
-
 async def stop(states: list[Any], by: str = "Telegram") -> list[Any]:
     """Stops these routes' agents in one step. Gives back those that aren't on the core."""
     ours, first, others, taken, kept = [], {}, [], [], []
@@ -208,21 +178,15 @@ async def stop(states: list[Any], by: str = "Telegram") -> list[Any]:
         kept[-1] = state, items
         first[agent] = [as_message(m, state.route.chat_id) for m in items]
         taken += [(state.route.chat_id, m) for m in items]
-    until = time.monotonic() + STOP_PATIENCE_SECONDS
-    while ours:
+    if ours:
         try:
             await asyncio.to_thread(door().stop, ours, {"person": by}, first,
                                     _updates_done(states[0].session_manager, taken))
-            break
         except DoorClosed:
-            # It's carried out once the database is filled again. If that takes too long, whoever
-            # called ends the processes.
-            if time.monotonic() > until:
-                for state, items in kept:
-                    state.pending_messages = [*items, *state.pending_messages]
-                raise
-            await mend()
-            await asyncio.sleep(0.1)
+            # Whoever called ends the processes.
+            for state, items in kept:
+                state.pending_messages = [*items, *state.pending_messages]
+            raise
     return others
 
 
@@ -265,7 +229,6 @@ class CoreRunner:
                 logger.warning("[core] waiting session=%s: %s", self._sessions.session_id, exc)
                 if self._hooks.interrupt_requested:
                     raise
-                await mend(self._core)
                 await asyncio.sleep(2)
 
     async def _prepare(self) -> None:
@@ -324,7 +287,6 @@ class CoreRunner:
                     yield DoneEvent()
                     return
                 yield StatusEvent("status", f"waiting: {exc}")
-                await mend(self._core)
                 await asyncio.sleep(2)
         if self._hooks.interrupt_requested:
             # Pressed while the agent wasn't known yet.
@@ -347,12 +309,11 @@ class CoreRunner:
                     # It ended after we asked. The database knew it before the file.
                     now = await asyncio.to_thread(door().standing, self._agent)
             except DoorClosed as exc:
-                # Nothing is shown or started until it's filled again.
+                # Nothing is shown or started until somebody has mended it.
                 if waits != str(exc):
                     waits = str(exc)
                     logger.warning("[core] waiting agent=%s: %s", self._agent, exc)
                     yield StatusEvent("status", f"waiting: {exc}")
-                await mend(self._core)
                 await self._pause(2)
                 continue
             ended = {e["id"]: e for e in now.ended}

@@ -356,8 +356,10 @@ async def test_back_to_todays_binary(lane):
     _core_ran(lane, first)
     for _ in range(20):
         # Refused as long as its process is still ending.
-        done = await lane.exec("python3", "-m", "obs_agent.core_runner", "back", first.end["session_id"])
-        if not (done.get("returncode") or done.get("code")):
+        done = await lane.exec("/workspace/obs/.venv/bin/python", "-m", "obs_agent.core_runner", "back",
+                               first.end["session_id"], env={"PYTHONPATH": f"{lane.info['code_dir']}/src"},
+                               cwd=lane.info["code_dir"])
+        if done["rc"] == 0:
             break
         await asyncio.sleep(1)  # obs-e2e-lint: allow (a process end has no event)
     else:

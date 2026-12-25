@@ -239,24 +239,27 @@ def test_planned_restart(lane):
 
 
 def test_damaged_database(lane):
-    """It's put aside, filled again from the files, and the next message gets through. Nothing starts by itself,
-    and an agent is told."""
+    """Everything stands still, nothing is lost, and agents are told once. After somebody has mended it by hand
+    the message that came meanwhile gets through."""
     (lane.work / "alert-routes.json").write_text('{"trunk": {"team": "boss-team", "agent": "boss"}}')
     lane.start()
     lane.say("M1 hello")
     lane.answered(1)
     lane.settled()
+    lane.until(lambda: not lane.cores(), "its process has ended")
     with (lane.home / "door.db").open("r+b") as file:
         file.write(b"rubbish " * 512)
-    lane.say("M2 after")
-    lane.answered(2)
-    lane.until(lambda: not (lane.home / "door.damaged").exists(), "mended")
-    assert len(list(lane.home.glob("door.db.damaged-*"))) == 1
-    assert lane.read() == ["M1", "M2"] and lane.told().count("A1") == lane.told().count("A2") == 1
     inbox = lane.work / "home/.claude/teams/boss-team/inboxes/boss.json"
-    told = lambda: re.findall(r"(\S+/door\.mend-[\w.-]+\.txt)", inbox.read_text()) if inbox.exists() else []
+    told = lambda: inbox.read_text().count("stands still\"") if inbox.exists() else 0
+    lane.say("M2 after")
     lane.until(told, "somebody is told")
-    assert len(told()) == 1 and Path(told()[0]).exists()
+    time.sleep(5)
+    assert told() == 1 and "obs-core mend" in inbox.read_text()
+    assert "A2" not in lane.told() and (lane.home / "door.damaged").exists()
+    done = subprocess.run([os.environ["CORE_BIN"], "mend", str(lane.home)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    lane.answered(2)
+    assert lane.read() == ["M1", "M2"] and lane.told().count("A1") == lane.told().count("A2") == 1
 
 
 def test_full_disk(lane):
