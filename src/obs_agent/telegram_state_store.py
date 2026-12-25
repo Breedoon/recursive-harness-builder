@@ -1067,6 +1067,15 @@ class TelegramStateStore:
             ),
         )
 
+    def session_topic_effort(self, session_id: str) -> str | None:
+        """The /effort selection of the topic a session ran in, also after that topic moved on."""
+        row = self._require_conn().execute(
+            "SELECT r.effort_override FROM message_binding b JOIN route_state r ON r.route_key = b.route_key "
+            "WHERE b.session_id = ? ORDER BY b.updated_at DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        return str(row["effort_override"]) if row and row["effort_override"] else None
+
     def load_session_models(self) -> dict[str, str]:
         """The model each session runs on (SessionManager.effective_model keeps it for that session)."""
         conn = self._require_conn()

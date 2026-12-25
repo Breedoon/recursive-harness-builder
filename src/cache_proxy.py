@@ -959,9 +959,13 @@ MID_EFFORT_BETA = "mid-conversation-output-config-2026-07-01"
 MID_EFFORT_MODEL_PREFIXES = tuple(
     p.strip() for p in os.environ.get(
         "CACHE_PROXY_MID_EFFORT_MODELS",
-        "claude-opus-5,claude-fable-5-1,claude-mythos-5-1,claude-fable-5-2,claude-mythos-5-2",
+        "claude-opus-5,claude-sonnet-5,claude-fable-5-1,claude-mythos-5-1,claude-fable-5-2,claude-mythos-5-2",
     ).split(",") if p.strip()
 )
+# Added 2026-12-25 (obs-145; 5.5 and 5.6 probed live). Their running conversations
+# were cached with their own top-level effort, so one first seen mid-way keeps
+# what it sends as its base instead of the default.
+MID_EFFORT_KEEPS_FIRST_SEEN = ("claude-sonnet-5",)
 EFFORT_PIN_FILE = os.path.join(LOG_DIR, "effort-pins.json")
 EFFORT_PIN_TTL = 30 * 86400
 EFFORT_PIN_MAX = 200_000
@@ -1107,7 +1111,8 @@ def pin_effort(body: dict, store: EffortPinStore | None = None) -> dict:
             # A conversation first seen mid-way predates this proxy (or its
             # store): its history was cached with no top-level effort, which is
             # what the CLI sent for these models before effort was injected.
-            base = cur if len(msgs) == 1 else _DEFAULT
+            keep = len(msgs) == 1 or model.startswith(MID_EFFORT_KEEPS_FIRST_SEEN)
+            base = cur if keep else _DEFAULT
             store.bases[base_key] = [base, now]
             dirty = True
         else:
