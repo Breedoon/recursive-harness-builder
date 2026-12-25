@@ -295,17 +295,22 @@ async def test_stop_from_the_door(lane):
     sent = await lane.send(topic, "Run `sleep 300` in Bash with a timeout of 400000. Then reply DONE.")
     start = await lane.wait("turn_start", match={"trigger_message_id": sent.message_id})
     await _until_tool(lane, first.end["session_id"], float(start["ts"]))
-    await _door(lane, first, "send", "--after", "--from", "tester", "--team", "e2e", f"Reply with exactly: MSG-{n}-KEPT")
+    await _door(lane, first, "send", "--after", "--from", "tester", "--team", "e2e", f"The word for later is MSG-{n}-KEPT.")
     at = datetime.now(timezone.utc)
     await _door(lane, first, "stop")
-    # What waited gets its turn right after the stop, so the file is asked when it was stopped.
-    await _seen(lane, topic, f"MSG-{n}-KEPT", sent, 90)
-    rows = await _rows(lane, first.end["session_id"])
-    stopped = [r for r in rows if r["type"] == "obs-state" and r.get("state") == "stopped"]
-    assert stopped, rows[-6:]
-    took = (datetime.fromisoformat(stopped[-1]["timestamp"].replace("Z", "+00:00")) - at).total_seconds()
-    assert took < 2, (took, stopped)
+    # Both are over at once. The note is still unread, so it goes in with the next message and starts nothing by itself.
+    for _ in range(20):
+        over = [r for r in await _rows(lane, first.end["session_id"]) if r["type"] == "obs-turn" and r["how"] == "stopped"]
+        if over:
+            break
+        await asyncio.sleep(0.5)  # obs-e2e-lint: allow (a row nobody announces)
+    assert over, (await _rows(lane, first.end["session_id"]))[-6:]
+    took = (datetime.fromisoformat(over[-1]["timestamp"].replace("Z", "+00:00")) - at).total_seconds()
+    assert took < 2, (took, over)
     assert not [p for p in await lane.procs() if "sleep 300" in str(p.get("cmd") or p.get("argv") or p)]
+    await asyncio.sleep(5)  # obs-e2e-lint: allow (nothing may begin by itself)
+    assert not _inputs(await _rows(lane, first.end["session_id"]), n), "it began by itself"
+    await _say(lane, topic, "Which word was for later? Reply with only the word.", f"MSG-{n}-KEPT")
 
 
 async def test_stop_tree(lane):

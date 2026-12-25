@@ -113,8 +113,14 @@ class Lane(base.Obs):
         return "\n".join(json.loads(line)["text"] for line in path.read_text().splitlines()) if path.exists() else ""
 
     def cores(self) -> list[int]:
-        return [a["running"] for a in self.door("SELECT running FROM agent WHERE running > 0")
-                if "obs-core" in os.path.realpath(f"/proc/{a['running']}/exe")]
+        found = []
+        for agent in self.door("SELECT running FROM agent WHERE running > 0"):
+            try:
+                if "obs-core" in os.readlink(f"/proc/{agent['running']}/exe"):
+                    found.append(agent["running"])
+            except OSError:
+                pass  # it ended just now
+        return found
 
     def kill_core(self) -> None:
         for pid in self.cores():
@@ -158,6 +164,7 @@ class Lane(base.Obs):
 
 @pytest.fixture
 def lane(tmp_path):
+    (tmp_path / "mode").write_text("on\n")  # Telegram's table delivers again
     one = Lane(tmp_path)
     yield one
     one.stop()

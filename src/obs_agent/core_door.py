@@ -26,6 +26,9 @@ from typing import Any, Callable
 from obs_agent.context_jsonl import _projects_root
 
 PATIENCE_SECONDS = 30
+# Why something is over after damage, as in the core's base.rs.
+DAMAGED = "the door was damaged"
+UNKNOWN = "the door doesn't know it"
 _IDS = uuid.UUID("0b5c0de0-137d-4000-8000-000000000001")
 
 
@@ -81,7 +84,9 @@ def process_runs(pid: int, began: int | None) -> bool:
     """Whether this process still runs, and is the one that was meant: numbers are used again."""
     try:
         with open(f"/proc/{pid}/stat") as stat:
-            return bool(pid) and began is not None and int(stat.read().rsplit(")", 1)[1].split()[19]) == began
+            fields = stat.read().rsplit(")", 1)[1].split()
+            # Z: it has ended, and nobody has collected it yet.
+            return bool(pid) and began is not None and fields[0] not in "ZX" and int(fields[19]) == began
     except (OSError, ValueError, IndexError):
         return False
 
@@ -212,8 +217,10 @@ class Door:
     @staticmethod
     def _refused(db: sqlite3.Connection, agent: str, turn: str | None) -> bool:
         if turn is not None:
-            there = db.execute("SELECT stop, how FROM message WHERE agent = ? AND id = ?", (agent, turn)).fetchone()
-            return there is None or there["stop"] is not None and there["how"] != "failed"
+            there = db.execute("SELECT stop, how, why FROM message WHERE agent = ? AND id = ?", (agent, turn)).fetchone()
+            if there is None or there["how"] == "failed" and there["why"] in (DAMAGED, UNKNOWN):
+                return True  # after damage nobody knows whether it was stopped
+            return there["stop"] is not None and there["how"] != "failed"
         # Nobody says which turn it is: is the last thing that happened there a stop?
         last = db.execute("SELECT how, stop FROM message WHERE agent = ? AND goes <> 'work' AND state <> 'waiting' "
                           "ORDER BY state = 'open' DESC, ended DESC, n DESC LIMIT 1", (agent,)).fetchone()
