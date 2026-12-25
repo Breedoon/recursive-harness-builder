@@ -220,7 +220,8 @@ async def test_memory(lane):
         await _seen(lane, topic, f"LATE-{n}", sent, 180)
         rows = await _rows(lane, old)
         new = [r["in"] for r in rows if r.get("in")]
-        assert new, [r for r in rows if r["type"] in ("obs-state", "obs-alert")]
+        errors = await lane.exec("sh", "-c", f"cd {FOLDER}/memory/jobs && tail -n 5 *.err *.code *.out | head -c 3000")
+        assert new, (errors.get("stdout"), [r for r in rows if r["type"] in ("obs-state", "obs-alert")])
         third = await _say(lane, topic, f"Reply in two lines: the codeword, then this code: C-{n}", f"C-{n}")
         assert third.end["session_id"] == new[-1]
         for _ in range(90):
