@@ -1284,7 +1284,12 @@ class TelegramBot:
             self._load_schedule_retry_policy(self._settings_payload)
         )
         self._default_schedule_template = self._load_default_schedule_template(self._settings_payload)
-        self._default_new_chat_hooks = self._load_default_new_chat_hooks(self._settings_payload)
+        # OBS's own file first: Claude Code 2.1.304 rejects the whole settings.json
+        # when a hook event name appears outside its "hooks" key (ops-981.17).
+        self._default_new_chat_hooks = (
+            self._load_default_new_chat_hooks(self._load_settings_payload("obs-settings.json"))
+            or self._load_default_new_chat_hooks(self._settings_payload)
+        )
 
         self._enable_background_poller = enable_background_poller
         self._background_poll_seconds = background_poll_seconds
@@ -2051,8 +2056,8 @@ class TelegramBot:
         except (TypeError, ValueError):
             return int(default)
 
-    def _load_settings_payload(self) -> dict[str, Any] | None:
-        settings_path = self._config.claude_path / "settings.json"
+    def _load_settings_payload(self, name: str = "settings.json") -> dict[str, Any] | None:
+        settings_path = self._config.claude_path / name
         if not settings_path.exists():
             return None
         try:

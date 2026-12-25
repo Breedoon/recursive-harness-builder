@@ -3961,6 +3961,23 @@ class TestCommands:
         )
         assert json.loads(persisted.user_hooks_json or "null") == default_hooks
 
+    def test_default_hooks_come_from_obs_settings_before_settings_json(self, config):
+        def write(name, spec):
+            (config.vault_path / ".claude" / name).write_text(
+                json.dumps({"obs": {"sessions": {"defaults": {"hooks": {"PreToolUse": spec}}}}}),
+                encoding="utf-8",
+            )
+
+        def loaded():
+            bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
+            return bot._default_new_chat_hooks
+
+        write("settings.json", "old.py::check")
+        assert loaded() == {"PreToolUse": "old.py::check"}
+        write("obs-settings.json", "new.py::check")
+        assert loaded() == {"PreToolUse": "new.py::check"}
+
+    @pytest.mark.asyncio
     async def test_agenttask_child_does_not_receive_root_default_hooks(self, config):
         default_hooks = {
             "PreToolUse": "Projects/Personal Projects/Agentic/Agentic Fractals/hooks/new_chat_guard.py::check"
