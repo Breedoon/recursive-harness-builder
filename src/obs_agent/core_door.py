@@ -1,19 +1,34 @@
-"""What the new core's agents have at their door (obs-137).
+"""OBS's side of the door of the new core's agents (obs-137.8).
 
-Its conversation file begins with an ``obs-start`` row, and ``SESSION/door/`` next to it holds what
-others left for it. A message left there for a resting agent of OBS waits for OBS to start a turn:
-the core takes it along with that turn.
+The door is one small SQLite database for all agents, ``door.db`` in the folder ``projects``. Whoever has
+a message or a stop for an agent leaves it there in one step, and the core says there what became of it.
+The core makes the tables (``obs-core door FOLDER``) and explains them in ``crates/core/src/base.rs``;
+the design is ``Turns and the door.md`` in the vault. Nothing here asks a model, Telegram or the network
+while a step is open.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import sqlite3
+import subprocess
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Callable
 
 from obs_agent.context_jsonl import _encode_project_path, _projects_root
 
-WAKE_TEXT = "(System: what was left at your door follows.)"
+PATIENCE_SECONDS = 30
+_IDS = uuid.UUID("0b5c0de0-137d-4000-8000-000000000001")
+
+
+class DoorClosed(RuntimeError):
+    """The database is being filled again after damage, or nobody can open it."""
 
 
 def is_core_file(path: Path) -> bool:
@@ -24,32 +39,311 @@ def is_core_file(path: Path) -> bool:
         return False
 
 
-def doors(session_ids: list[str], cwd: Path) -> dict[str, Path]:
-    """The conversation files of those sessions for which something was ever left. One look each, no
-    search: OBS asks this for every agent it has, every few seconds, off its event loop."""
-    folder = _projects_root(None) / _encode_project_path(cwd)
-    base = str(folder)
-    return {
-        session: folder / f"{session}.jsonl"
-        for session in session_ids
-        if os.path.isdir(f"{base}/{session}/door")
-    }
+def is_core_binary(cli_path: Any) -> bool:
+    return "obs-core" in Path(str(cli_path or "")).name
 
 
-def waiting(path: Path) -> frozenset[str]:
-    """The names of what was left there that is a reason to start the agent of this conversation."""
-    names = set()
+def message_id(*source: object) -> str:
+    """The same message always gets the same id, so that it's never there twice."""
+    return str(uuid.uuid5(_IDS, ":".join(map(str, source))))
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+@dataclass
+class Message:
+    id: str
+    text: str
+    sender: dict[str, str]
+    first: str | None = None  # text it shares with other agents' first messages
+    goes: str = "next call"
+
+
+@dataclass
+class Standing:
+    """How an agent stands, read in one step."""
+
+    path: str
+    shown_in: str | None
+    shown_to: int
+    running: int
+    held: str | None
+    open: int  # messages that wait or are open, without the work after an answer
+    work: int
+    ended: list[dict] = field(default_factory=list)  # over, and OBS hasn't said so yet
+
+
+def process_runs(pid: int) -> bool:
     try:
-        files = list((path.with_suffix("") / "door").iterdir())
+        return bool(pid) and "obs-core" in os.readlink(f"/proc/{pid}/exe")
     except OSError:
-        return frozenset()
-    for file in files:
-        if file.suffix != ".json":
-            continue
+        return False
+
+
+_FIND = "SELECT id FROM agent WHERE path = ?1 OR id = ?2 ORDER BY path = ?1 DESC"
+
+
+class Door:
+    def __init__(self, home: Path | None = None) -> None:
+        self.home = home or _projects_root(None)
+        self._db: sqlite3.Connection | None = None
+        self._inode = 0
+        self._lock = threading.RLock()
+
+    def exists(self) -> bool:
+        return (self.home / "door.db").exists()
+
+    def make(self, core: str) -> None:
+        """Lets the core make the tables, or find out that the database is damaged."""
+        self.home.mkdir(parents=True, exist_ok=True)
+        subprocess.run([core, "door", str(self.home)], check=True, capture_output=True, timeout=60)
+
+    def _connect(self) -> sqlite3.Connection:
+        path = self.home / "door.db"
+        # Somebody may have put a damaged one aside.
+        inode = os.stat(path).st_ino
+        if self._db is None or inode != self._inode:
+            self.close()
+            db = sqlite3.connect(
+                f"{path.as_uri()}?mode=rw", uri=True, timeout=PATIENCE_SECONDS,
+                isolation_level=None, check_same_thread=False,
+            )
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA synchronous=FULL")
+            self._db, self._inode = db, inode
+        return self._db
+
+    def step(self, work: Callable[[sqlite3.Connection], Any], *, write: bool = True) -> Any:
+        """Whole or not at all. Blocks, so call it off the event loop."""
+        with self._lock:
+            if (self.home / "door.damaged").exists():
+                raise DoorClosed("the door's database was damaged and is being filled again")
+            db = None
+            try:
+                db = self._connect()
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                done = work(db)
+                db.execute("COMMIT")
+                return done
+            except BaseException as exc:
+                if db is not None and db.in_transaction:
+                    try:
+                        db.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                if isinstance(exc, (sqlite3.Error, FileNotFoundError)):
+                    self.close()
+                    raise DoorClosed(f"the door's database: {exc}") from exc
+                raise
+
+    def close(self) -> None:
+        with self._lock:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
+
+    # --- agents
+
+    @staticmethod
+    def path_of(cwd: Path, session: str) -> str:
+        return f"{_encode_project_path(cwd)}/{session}.jsonl"
+
+    def agent(self, path: str) -> str | None:
+        """The agent whose conversation this is, or whose first one it was."""
+        row = self.step(lambda db: db.execute(_FIND, (path, Path(path).stem)).fetchone(), write=False)
+        return row["id"] if row else None
+
+    def ensure(self, path: str) -> str:
+        """The agent of this conversation, started and shown by OBS from now on. What its file says
+        already isn't shown again: it's a copy, or a conversation from before."""
+        session, file = Path(path).stem, self.home / path
+
+        def work(db: sqlite3.Connection) -> str:
+            row = db.execute(_FIND, (path, session)).fetchone()
+            agent = row["id"] if row else session
+            if row is None:
+                db.execute("INSERT INTO agent(id, path) VALUES(?, ?)", (session, path))
+            db.execute("UPDATE agent SET by = 'obs' WHERE id = ? AND by <> 'obs'", (agent,))
+            if file.exists() and not db.execute("SELECT 1 FROM message WHERE agent = ?", (agent,)).fetchone():
+                db.execute("UPDATE agent SET shown_in = path, shown_to = ? WHERE id = ? AND shown_in IS NULL",
+                           (file.stat().st_size, agent))
+            return agent
+
+        return self.step(work)
+
+    # --- what goes in
+
+    def put(self, agent: str, messages: list[Message],
+            also: Callable[[sqlite3.Connection], None] | None = None) -> None:
+        """Leaves messages, all in one step. One that's there already isn't put again.
+        ``also`` belongs to the same step, such as Telegram's updates that are dealt with now."""
+        self._list(agent, messages)
+        self.step(lambda db: self._put(db, agent, messages, also))
+
+    @staticmethod
+    def _put(db: sqlite3.Connection, agent: str, messages: list[Message],
+             also: Callable[[sqlite3.Connection], None] | None = None) -> None:
+        for m in messages:
+            db.execute(
+                "INSERT OR IGNORE INTO message(id, agent, sender, goes, content, first, came) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (m.id, agent, json.dumps(m.sender), m.goes, json.dumps(m.text),
+                 json.dumps([{"type": "text", "text": m.first}]) if m.first else None, now()),
+            )
+        if also is not None:
+            also(db)
+
+    def _list(self, agent: str, messages: list[Message]) -> None:
+        """A line for each in a plain file first, in case the database is damaged one day."""
+        lines = "".join(
+            json.dumps({"id": m.id, "agent": agent, "sender": m.sender, "goes": m.goes, "content": m.text,
+                        "came": now(), **({"first": [{"type": "text", "text": m.first}]} if m.first else {})}) + "\n"
+            for m in messages
+        )
+        if not lines:
+            return
+        out = os.open(self.home / "door.txt", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            left = json.loads(file.read_bytes())
-        except (OSError, ValueError):
-            continue
-        if isinstance(left, dict) and left.get("do") in ("send", "continue") and not left.get("later"):
-            names.add(file.name)
-    return frozenset(names)
+            os.write(out, lines.encode())
+            os.fdatasync(out)
+        finally:
+            os.close(out)
+
+    def stop(self, agents: list[str], by: dict[str, str], first: dict[str, list[Message]] | None = None) -> None:
+        """Stops agents, a whole tree in one step. ``first``: messages OBS still had for them, which came
+        before the stop."""
+        first = first or {}
+        for agent, messages in first.items():
+            self._list(agent, messages)
+
+        def work(db: sqlite3.Connection) -> None:
+            who, at = json.dumps(by), now()
+            for agent in agents:
+                self._put(db, agent, first.get(agent, []))
+                # The same as `stop` in the core's base.rs.
+                turn = db.execute("SELECT 1 FROM message WHERE agent = ? AND state = 'open' AND goes <> 'work'",
+                                  (agent,)).fetchone() is not None
+                db.execute("UPDATE message SET stop = ? WHERE agent = ? AND state = 'open' AND stop IS NULL",
+                           (who, agent))
+                db.execute("UPDATE message SET state = 'over', how = 'stopped', stop = ?, ended = ? "
+                           "WHERE agent = ? AND state = 'waiting' "
+                           "AND (NOT ? OR json_extract(sender, '$.person') IS NULL)", (who, at, agent, turn))
+                db.execute("UPDATE agent SET wake = NULL, go_on = NULL WHERE id = ?", (agent,))
+
+        self.step(work)
+
+    def stop_old(self, seconds: float) -> list[str]:
+        """After a crash: turns of OBS's agents in which nothing happened for this long are stopped
+        instead of started again."""
+        def work(db: sqlite3.Connection) -> list[str]:
+            old = []
+            for row in db.execute("SELECT id, path, running FROM agent WHERE by = 'obs' AND id IN "
+                                  "(SELECT agent FROM message WHERE state <> 'over')").fetchall():
+                newest = db.execute("SELECT max(came) FROM message WHERE agent = ?", (row["id"],)).fetchone()[0]
+                at = datetime.fromisoformat(newest.replace("Z", "+00:00")).timestamp()
+                try:
+                    at = max(at, os.stat(self.home / row["path"]).st_mtime)
+                except OSError:
+                    pass
+                if time.time() - at > seconds and not process_runs(row["running"]):
+                    old.append(row["id"])
+            return old
+
+        old = self.step(work, write=False)
+        if old:
+            self.stop(old, {"obs": "nothing happened for too long before the restart"})
+        return old
+
+    # --- what comes out
+
+    def standing(self, agent: str) -> Standing:
+        def work(db: sqlite3.Connection) -> Standing:
+            a = db.execute("SELECT * FROM agent WHERE id = ?", (agent,)).fetchone()
+            if a is None:
+                raise DoorClosed(f"{agent}: the door doesn't know this agent any more")
+            turns, after = db.execute(
+                "SELECT count(*) FILTER (WHERE goes <> 'work'), count(*) FILTER (WHERE goes = 'work') "
+                "FROM message WHERE agent = ? AND state <> 'over'", (agent,)).fetchone()
+            ended = db.execute("SELECT id, how, why, answer, read, goes FROM message "
+                               "WHERE agent = ? AND state = 'over' AND shown = 0 ORDER BY n", (agent,)).fetchall()
+            return Standing(a["path"], a["shown_in"], a["shown_to"] or 0, a["running"], a["held"], turns, after,
+                            [dict(row) for row in ended])
+
+        return self.step(work, write=False)
+
+    def shown(self, agent: str, at: str, to: int, ids: list[str]) -> None:
+        """OBS's outbox has everything up to here, on disk."""
+        def work(db: sqlite3.Connection) -> None:
+            db.execute("UPDATE agent SET shown_in = ?, shown_to = ? WHERE id = ?", (at, to, agent))
+            db.executemany("UPDATE message SET shown = 1 WHERE agent = ? AND id = ?", [(agent, i) for i in ids])
+
+        self.step(work)
+
+    def due(self) -> dict[str, str]:
+        """What OBS has to do for its agents, by the session each is in: ``turn`` if there's something to
+        answer or to show, ``run`` if one only has to be started."""
+        if not self.exists() or (self.home / "door.damaged").exists():
+            return {}
+        rows = self.step(lambda db: db.execute(
+            "SELECT a.path, a.running, "
+            "EXISTS(SELECT 1 FROM message m WHERE m.agent = a.id AND m.goes <> 'work' "
+            "       AND (m.state <> 'over' OR (m.shown = 0 AND m.read = 1))) AS turn, "
+            "(EXISTS(SELECT 1 FROM message m WHERE m.agent = a.id AND m.goes = 'work' AND m.state <> 'over') "
+            " OR a.go_on IS NOT NULL OR a.wake <= ?) AS run "
+            "FROM agent a WHERE a.by = 'obs'", (now(),)).fetchall(), write=False)
+        out = {}
+        for row in rows:
+            if row["turn"]:
+                out[Path(row["path"]).stem] = "turn"
+            elif row["run"] and not process_runs(row["running"]):
+                out[Path(row["path"]).stem] = "run"
+        return out
+
+
+@dataclass
+class Rows:
+    """Rows of a conversation from a place on, across new sessions."""
+
+    rows: list[tuple[str, int, dict]]  # the file, where the row begins, the row
+    at: str
+    to: int
+
+
+def read_rows(home: Path, at: str, to: int) -> Rows:
+    """What's written since. The files are on disk when this returns, so that a place noted after it
+    can't be further than the file after a power cut."""
+    out: list[tuple[str, int, dict]] = []
+    while True:
+        try:
+            stream = open(home / at, "rb")
+        except FileNotFoundError:
+            return Rows(out, at, to)
+        with stream:
+            stream.seek(to)
+            whole = []
+            for line in stream.read().split(b"\n")[:-1]:
+                # Rows that belong together get their first brace last.
+                if not line.startswith(b"{"):
+                    break
+                whole.append(line)
+            if whole:
+                os.fdatasync(stream.fileno())
+        on, skip = None, 0
+        for line in whole:
+            row, start = json.loads(line), to
+            to += len(line) + 1
+            if row.get("type") == "obs-start":
+                # A new session begins with what was said and shown in the old one.
+                skip = int(row.get("copied") or 0)
+                continue
+            if skip:
+                skip -= 1
+                continue
+            if row.get("type") == "obs-state":
+                on = row.get("in") or on
+            out.append((at, start, row))
+        if not on:
+            return Rows(out, at, to)
+        at, to = str(Path(at).with_name(f"{on}.jsonl")), 0
