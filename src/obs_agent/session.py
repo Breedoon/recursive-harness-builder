@@ -646,8 +646,9 @@ class SessionManager:
         elapsed = time.time() - self.last_activity
         return elapsed < self.config.cache_window_seconds
 
-    def _build_options(self) -> ClaudeAgentOptions:
-        """Build the options, then apply the per-route CLI runtime selection."""
+    def _build_options(self, *, only_looks: bool = False) -> ClaudeAgentOptions:
+        """Build the options, then apply the per-route CLI runtime selection. ``only_looks``: no process
+        is started from them, so nobody is told about a build."""
         session = self._session_id
         options = self._build_base_options()
         before = options.cli_path
@@ -665,7 +666,7 @@ class SessionManager:
         if session and is_core_binary(options.cli_path):
             # The core knows an agent by its session, also before there's a word in its file (obs-137.8).
             self._session_id = options.resume = session
-        if _event_tap.enabled():
+        if _event_tap.enabled() and not only_looks:
             from obs_agent.config import is_claude_model, resolve_model_context
 
             # Observation only; retain the selected path when stop tears the client down.

@@ -103,7 +103,7 @@ async def test_stop(lane):
 async def test_restart_mid_turn(lane):
     topic, n = await lane.new_topic(), _nonce()
     first = await _say(lane, topic, f"Remember the word {n}. Reply with exactly: NOTED-{n}", f"NOTED-{n}")
-    sent = await lane.send(topic, f"Run `sleep 45; echo over` in Bash. When you know how it ended, reply with the word I told you to remember, written twice with a plus between.")
+    sent = await lane.send(topic, f"Run `sleep 45; echo over` in Bash. Whatever comes of it, also if nobody can tell whether it finished: don't run it again and don't ask me, just reply with the word I told you to remember, written twice with a plus between.")
     start = await lane.wait("turn_start", match={"trigger_message_id": sent.message_id})
     await _until_tool(lane, first.end["session_id"], float(start["ts"]))
     await lane.restart_obs("maintenance")

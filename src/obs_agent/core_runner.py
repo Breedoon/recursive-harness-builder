@@ -54,7 +54,7 @@ def core_of(sessions: SessionManager) -> str | None:
     paths = canary.cli_path, record and record.cli_path
     if not any(map(core_door.is_core_binary, paths)):
         return None  # today's OBS, without a second look
-    path = sessions.create_options().cli_path
+    path = sessions._build_options(only_looks=True).cli_path
     return str(path) if core_door.is_core_binary(path) else None
 
 
@@ -269,7 +269,7 @@ class CoreRunner:
             return
             yield
 
-        options = self._sessions.create_options()
+        options = self._sessions._build_options(only_looks=True)
         flags = SubprocessCLITransport(prompt=nothing(), options=options)._build_command()[1:]
         new = old.with_name(f"{message_id('taken over', old.stem)}.jsonl")
         if not new.exists():
