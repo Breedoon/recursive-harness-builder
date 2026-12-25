@@ -13876,6 +13876,8 @@ class TelegramBot:
             # including messages a caller drained into extra_pending (obs-52 V1:
             # an idle inbox wake lost them when this preflight raised).
             state.pending_messages = pending_messages
+            if trigger_message is not None:  # obs-145: the sender is told; not sent again at a later start
+                self._updates_done(state.route.chat_id, [trigger_message.telegram_message_id], "turn_failed")
             error = f"{type(exc).__name__}: {exc}"
             key = (state.session_id, error)
             if self._recovery_failure_notified.get(state.route) != key:
