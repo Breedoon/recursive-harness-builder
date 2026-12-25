@@ -79,6 +79,7 @@ MODEL_RESOLUTION: dict[str, str] = {
     # Helium (vault-2334.2); Hydrogen and Flash stay reachable by their own aliases.
     "gemini": "gemini-helium",
     "helium": "gemini-helium",
+    "neon": "gemini-4-neon",
     "hydrogen": "gemini-4-hydrogen",
     "gemini-4": "gemini-4-hydrogen",
     "gemini-pro": "gemini-3.1-pro-preview",

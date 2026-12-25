@@ -11,14 +11,20 @@ from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, Tex
 
 AGY_BINARY = "/workspace/runtime/antigravity-cli/antigravity"
 AGY_HOME = "/workspace/runtime/antigravity-cli/home"
+# Neon runs only on Daniel's second Google account, signed in under its own home (vault-2334.3).
+AGY_NEON_HOME = "/workspace/runtime/antigravity-cli/home-neon"
+NEON_MODEL = "gemini-4-neon"
 # Gemini 3.8 Flash runs reasoning-only through this headless adapter; Gemini 4 models run
 # with tools over ACP (obs_agent.acp_client). AgentTask accepts both sets.
 AGY_MODELS = {"gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high",
-              "gemini-4-hydrogen", "gemini-helium"}
+              "gemini-4-hydrogen", "gemini-helium", NEON_MODEL}
 
 
-def agy_home() -> Path:
-    """The Antigravity login home; ``OBS_AGY_HOME`` points an isolated test lane at its own copy."""
+def agy_home(model: str | None = None) -> Path:
+    """The Antigravity login home for ``model``; ``OBS_AGY_HOME`` (``OBS_AGY_NEON_HOME`` for Neon)
+    points an isolated test lane at its own copy."""
+    if model == NEON_MODEL:
+        return Path(os.environ.get("OBS_AGY_NEON_HOME") or AGY_NEON_HOME)
     return Path(os.environ.get("OBS_AGY_HOME") or AGY_HOME)
 
 

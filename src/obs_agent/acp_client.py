@@ -29,11 +29,11 @@ from typing import Any
 
 from claude_agent_sdk import AssistantMessage, SystemMessage, TextBlock
 
-from obs_agent.agy_client import AGY_BINARY, AgyError, AgyResultMessage, agy_home
+from obs_agent.agy_client import AGY_BINARY, NEON_MODEL, AgyError, AgyResultMessage, agy_home
 
 logger = logging.getLogger(__name__)
 
-ACP_MODELS = {"gemini-4-hydrogen", "gemini-helium"}
+ACP_MODELS = {"gemini-4-hydrogen", "gemini-helium", NEON_MODEL}
 # OBS tools an Antigravity agent gets through its tool server (obs_agent.agy_mcp). Forks stay out:
 # an Antigravity conversation cannot be forked.
 ACP_OBS_TOOLS = ("SendInboxMessage", "ReadInbox", "search_team", "session_lineage", "AgentTask",
@@ -88,7 +88,7 @@ class PermissionPolicy:
         self.vault = Path(vault)
         self.workspace = Path(workspace)
         self.guard = self.vault / _PRIVACY_GUARD
-        self.login = agy_home()
+        self.logins = (agy_home(), agy_home(NEON_MODEL))
         self.identity = identity or {}
 
     def decide(self, tool_call: dict[str, Any]) -> str | None:
@@ -99,7 +99,7 @@ class PermissionPolicy:
         if _is_obs_tool(tool_call):
             tool = name[len("mcp_obs_"):] if name.startswith("mcp_obs_") else name
             return self._hooks(f"mcp__obs-agent__{tool}", raw if isinstance(raw, dict) else {}, str(self.workspace))
-        if str(self.login) in text or any(marker in text for marker in _LOGIN_MARKERS) or text.rstrip('"').endswith("~"):
+        if any(str(login) in text for login in self.logins) or any(marker in text for marker in _LOGIN_MARKERS) or text.rstrip('"').endswith("~"):
             return "the Antigravity login is off limits (paths through ~, $HOME, .gemini or .config/antigravity are refused)"
         kind = str(tool_call.get("kind") or "")
         paths = [str(loc.get("path")) for loc in tool_call.get("locations") or [] if loc.get("path")]
@@ -225,7 +225,7 @@ class AcpAgyClient:
         self.workspace = Path(workspace)
         self.policy = PermissionPolicy(self.vault, self.workspace, identity={
             "team": (obs_tools or {}).get("team", ""), "agent": (obs_tools or {}).get("agent", "")})
-        self.env = {**os.environ, **env, "HOME": str(agy_home()), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+        self.env = {**os.environ, **env, "HOME": str(agy_home(self.model)), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
         for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH"):
             self.env.pop(name, None)
         self.resume_session_id = resume_session_id
