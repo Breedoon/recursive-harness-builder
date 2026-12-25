@@ -1026,6 +1026,63 @@ async def sc_volatile_flip(args):
     return [sid], meta
 
 
+async def sc_effort_switch(args):
+    """A Sonnet conversation at effort max whose next request asks for high (a
+    fork launched with another effort, or /effort; obs-145, 3 breaks in the week
+    to 2026-12-24). The history must hold real thinking blocks, so the probe
+    builds its own turns: max, max, then high. The third request must still read
+    the second one's whole prompt."""
+    import urllib.request
+    if args.provider != "anthropic":
+        raise RuntimeError("effort_switch is an Anthropic-route scenario")
+    creds = json.loads((Path.home() / ".claude" / ".credentials.json").read_text())
+    sid = str(uuid.uuid4())
+    headers = {"authorization": "Bearer " + creds["claudeAiOauth"]["accessToken"],
+               "content-type": "application/json", "anthropic-version": "2023-06-01",
+               "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14"}
+    pad = f"effort probe {sid}. " + "Padding so the cached prefix is large enough. " * 300
+
+    def question(text):
+        return {"role": "user", "content": [
+            {"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]}
+
+    def post(messages, effort):
+        body = {"model": "claude-sonnet-5-6", "max_tokens": 16000,
+                "thinking": {"type": "adaptive", "display": "summarized"},
+                "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+                "metadata": {"user_id": f"user_probe_account__session_{sid}"}, "messages": messages}
+        if effort:
+            body["output_config"] = {"effort": effort}
+        req = urllib.request.Request(args.base_url + "/v1/messages", data=json.dumps(body).encode(),
+                                     headers=headers)
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            out = json.loads(resp.read())
+        time.sleep(3)
+        return out
+
+    def without_marker(message):
+        return {"role": message["role"], "content": [
+            {k: v for k, v in block.items() if k != "cache_control"} for block in message["content"]]}
+
+    history, replies = [question(pad + "Think step by step: how many integers below 900 are divisible "
+                                 "by 7 or 11 but not both?")], []
+    for text in ("Think again: the same for 5 and 13.", "Think again: the same for 3 and 17."):
+        replies.append(post(history, "max"))
+        history = [without_marker(m) if m["role"] == "user" else m for m in history]
+        history += [{"role": "assistant", "content": replies[-1]["content"]}, question(text)]
+    before = replies[-1]["usage"]
+    prior = sum(before.get(k) or 0 for k in
+                ("cache_read_input_tokens", "cache_creation_input_tokens", "input_tokens"))
+    after = post(history, None)["usage"]  # None = the API default, high, as the CLI sends it
+    read = after.get("cache_read_input_tokens") or 0
+    ratio = read / prior if prior else 0.0
+    thought = any(b.get("type") == "thinking" for r in replies for b in r["content"])
+    ok = thought and ratio >= max(args.threshold, 0.98)
+    return [sid], {"direct_verdicts": [{
+        "a": "max", "b": "high", "class": "append" if thought else "no-thinking", "no_breakpoint": False,
+        "cache_read": read, "prior_prompt": prior, "ratio": round(ratio, 4), "ok": ok, "diff": ""}]}
+
+
 _TTL_PAD = "Padding so the conversation, not the system prompt, dominates the prompt. " * 120
 
 
@@ -1118,6 +1175,7 @@ SCENARIOS = {
     "resumed_poison": (sc_resumed_poison, "resumed turn chained to an injected API-error row; tail recovery keeps it, both routes (vault-1bc2)"),
     "ws_resume": (sc_ws_resume, "whitespace-edged tool output + spliced reminder, then new-process resume"),
     "volatile_flip": (sc_volatile_flip, "server flag flips system section/context_management mid-conversation (Anthropic)"),
+    "effort_switch": (sc_effort_switch, "Sonnet at max, next request at high keeps the cache (Anthropic, obs-145); expect FAIL on unfixed proxy"),
     "ttl_flip": (sc_ttl_flip, "CLI process at 5m inside a 1h conversation, then 1h again (Anthropic, vault-h6yt)"),
     "ttl_flip_down": (sc_ttl_flip_down, "warm 5m conversation whose next process asks for 1h (Anthropic, vault-h6yt)"),
     "image_cap": (sc_image_cap, "past the CLI's 100-image cap, live and resumed (Anthropic, obs-51); expect FAIL on unfixed proxy"),
@@ -1132,7 +1190,7 @@ def _provider_errors(log_dir, since):
 
 
 ANTHROPIC_ONLY = {"volatile_flip", "ws_resume", "recovered_poison", "ttl_flip", "ttl_flip_down",
-                  "image_cap"}
+                  "image_cap", "effort_switch"}
 
 
 def run(args, name):

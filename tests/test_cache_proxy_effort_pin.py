@@ -178,3 +178,22 @@ def test_add_beta():
     h2 = {}
     cp._add_beta(h2, cp.MID_EFFORT_BETA)
     assert h2 == {"anthropic-beta": cp.MID_EFFORT_BETA}
+
+
+SONNET = "claude-sonnet-5-6"
+
+
+def test_sonnet_fork_with_other_effort_keeps_parents_top_level(tmp_path):
+    s = store(tmp_path)
+    cp.pin_effort(body([user("a")], "max", model=SONNET), s)
+    fork = body([user("a"), asst("x"), user("b")], None, model=SONNET)
+    cp.pin_effort(fork, s)
+    assert fork["output_config"] == {"effort": "max"}
+    assert sys_msgs(fork) == [(2, "high")]
+
+
+def test_sonnet_first_seen_mid_way_is_not_rewritten(tmp_path):
+    # A conversation running since before Sonnet was pinned was cached at its own top-level effort.
+    b = body([user("a"), asst("x"), user("b")], "max", model=SONNET)
+    assert cp.pin_effort(b, store(tmp_path))["inserted"] == 0
+    assert b["output_config"] == {"effort": "max"}

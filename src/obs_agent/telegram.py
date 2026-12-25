@@ -5323,7 +5323,9 @@ class TelegramBot:
         )
         model = _fork_model.jsonl_model(jsonl_path)
         if model:
-            return _fork_model.SourceModel(model, None, "jsonl")
+            # The source's topic has moved to another session: carry that topic's effort (obs-145).
+            effort = self._state_store.session_topic_effort(source_session_id)
+            return _fork_model.SourceModel(model, effort, "jsonl")
         raise _fork_model.ForkModelError(
             f"cannot determine the model of session_source {source_session_id}: no live route owns "
             "it and its transcript has no model record. Pass model explicitly."
