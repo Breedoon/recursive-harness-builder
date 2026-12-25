@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import obs145_kill_driver as driver  # noqa: E402
 
-from obs_agent import core_runner, telegram_outbox  # noqa: E402
+from obs_agent import core_runner, telegram_outbox, update_table  # noqa: E402
 from obs_agent.config import OBSConfig  # noqa: E402
 from obs_agent.session import SessionManager  # noqa: E402
 
@@ -32,12 +32,18 @@ def quick(module) -> None:
     module.max = lambda *a, **k: 0.02 if a[1:] in ((3.01,), (1.01,)) else max(*a, **k)
 
 
+async def _nothing(*a, **k) -> None:
+    pass
+
+
 async def main() -> None:
     quick(telegram_outbox)
     driver.HTTPXRequest.do_request = driver.do_request
     SessionManager._apply_cli_runtime = lambda self, options: setattr(options, "cli_path", os.environ["CORE_BIN"])
     core_runner.core_of = lambda sessions: os.environ["CORE_BIN"]
     core_runner._known_core = lambda: os.environ["CORE_BIN"]
+    update_table.MAX_TRIES = 100  # OBS is killed many times within seconds here
+    tg.TelegramBot._maybe_finalize_joined_allowed_user = _nothing
     tg._start_orphan_cli_reaper = lambda *a, **k: None
     driver.telegram_ingest.TelegramInboundNormalizer.normalize_update = driver.normalize_update
     driver.telegram_ingest.TelegramInboundNormalizer.normalize_media_group = driver.normalize_media_group
