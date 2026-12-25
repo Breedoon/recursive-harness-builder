@@ -564,6 +564,8 @@ async def start(sessions: SessionManager, said: asyncio.Queue[str] | None = None
     await _gives_back(sessions, sessions._client)
     client = await sessions.get_client()
     sessions._entry_file_context_pending = False  # it's in the first message
+    # Already written down, because the session was known. Later it would undo ``back_to_today``.
+    sessions._pending_cli_runtime = None
 
     async def listens() -> None:
         # Only its tools and hooks go over this line, and the client answers those. Read it, so that it
