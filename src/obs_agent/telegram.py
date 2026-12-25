@@ -100,6 +100,7 @@ from obs_agent import freeze_guard as _freeze_guard
 from obs_agent import credit_limit as _credit_limit
 from obs_agent import fork_model as _fork_model
 from obs_agent import fleet_health as _fleet_health
+from obs_agent import held_texts
 from obs_agent import r38_gate as _r38
 from obs_agent import r38_title as _r38_title
 from obs_agent.telegram_ingest import (
@@ -2946,6 +2947,13 @@ class TelegramBot:
         except Exception:
             marked = True
         return f"<r38: {len(text)} chars withheld>" if marked else text[:limit]
+
+    async def _may_send_with_tool(self, state: TelegramSessionState, text: str) -> bool:
+        """A local agent's words go to no other model, so they are not checked here (R38)."""
+        if self._r38_route_is_local(state.route) or self._r38_mode(state.route) is not None:
+            return True
+        team, agent = self._state_inbox_projection(state) or ("", "")
+        return await held_texts.may_send(text, session_id=state.session_id, team=team, agent=agent)
 
     def _r38_mark(self, route: TelegramRoute, mode: str, *, reason: str) -> None:
         store = self._r38_store()
@@ -13779,6 +13787,9 @@ class TelegramBot:
 
         async def hold_or_flush(items: list[TextEvent | StatusEvent], mapped: str | None) -> None:
             nonlocal tool_group, tool_group_uuid, tool_group_timer
+            said = "".join(item.text for item in items if isinstance(item, TextEvent) and item.role == "assistant")
+            if said.strip() and not await self._may_send_with_tool(state, said):
+                items = [item for item in items if not isinstance(item, TextEvent)]
             if not self._render_turn_html(items):
                 # A tool result comes back as a turn end of its own with
                 # nothing to show; it must not close the group (review F1).
@@ -13806,6 +13817,9 @@ class TelegramBot:
                 return
             items, mapped = candidate
             candidate = None
+            if not final and held_texts.refused("".join(item.text for item in items if isinstance(item, TextEvent))):
+                logger.info("[run_and_send] a text the Stop hook refused stays unsent route=%s", state.route)
+                return
             if final:
                 alerted_tags.clear()
                 pending_tags.clear()
