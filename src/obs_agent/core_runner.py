@@ -14,10 +14,11 @@ import dataclasses
 import logging
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
-from obs_agent import core_door
+from obs_agent import core_door, update_table
 from obs_agent.prompt import build_entry_file_context_message
 from obs_agent.core_door import Door, DoorClosed, Message, message_id
 from obs_agent.events import StatusEvent, summarize_tool_use
@@ -56,7 +57,7 @@ def core_of(sessions: SessionManager) -> str | None:
     return str(path) if core_door.is_core_binary(path) else None
 
 
-def as_message(item: QueuedMessage, chat: int | None, *, timer: str | None = None) -> Message:
+def as_message(item: QueuedMessage, chat: int | None, *, timer: str | None = None, spare: str = "") -> Message:
     if item.telegram_message_id is not None and item.is_human:
         id = message_id("telegram", chat, item.telegram_message_id)
         sender = {"person": "Telegram"}
@@ -65,9 +66,21 @@ def as_message(item: QueuedMessage, chat: int | None, *, timer: str | None = Non
     elif item.inbox_key:
         id, sender = message_id("inbox", *item.inbox_key), {"obs": f"{item.inbox_key[1]}'s inbox"}
     else:
-        id = message_id("obs", os.urandom(16).hex())
+        id = message_id("obs", spare or os.urandom(16).hex())
         sender = {"person": "Telegram"} if item.direct_human else {"timer": timer} if timer else {"obs": "a notice"}
     return Message(id=id, text=item.text, sender=sender)
+
+
+def _updates_done(sessions: SessionManager, taken: list[tuple[int | None, QueuedMessage]]):
+    """Telegram's updates of these messages, by chat, are dealt with in the step that leaves them."""
+    bot = str(sessions.config.telegram_bot_token or "").split(":", 1)[0] or "bot"
+
+    def also(db: Any) -> None:
+        for chat, item in taken:
+            if chat is not None and item.telegram_message_id is not None:
+                update_table.mark_done(db, bot, chat, [item.telegram_message_id], "in_door")
+
+    return also
 
 
 def _known_core() -> str | None:
@@ -100,15 +113,31 @@ def report_damage() -> None:
     """The database was damaged and is filled again. What was open or waiting is named in a list, and
     somebody has to look at it: nothing of it runs by itself."""
     named = door().home / "door.mend.txt"
-    if named.exists() and not (door().home / "door.damaged").exists():
+    if named.exists() and not door().damaged():
         aside = named.with_name(f"door.mend-{core_door.now().replace(':', '')}.txt")
         named.rename(aside)
         logger.error("[core] ALERT: the door's database was damaged. What was open or waiting then: %s", aside)
 
 
+_mended = 0.0
+
+
+async def mend(core: str | None = None) -> None:
+    """The door is closed. The core knows what to do about a damaged database, if only somebody starts it."""
+    global _mended
+    core = core or await asyncio.to_thread(_known_core)
+    if core is None or time.monotonic() - _mended < 5:
+        return
+    _mended = time.monotonic()
+    try:
+        await asyncio.to_thread(door().make, core)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.error("[core] the door can't be opened: %s %s", exc, getattr(exc, "stderr", None) or "")
+
+
 async def stop(states: list[Any], by: str = "Telegram") -> list[Any]:
     """Stops these routes' agents in one step. Gives back those that aren't on the core."""
-    ours, first, others = [], {}, []
+    ours, first, others, taken = [], {}, [], []
     if not door().exists():
         return states
     for state in states:
@@ -122,9 +151,12 @@ async def stop(states: list[Any], by: str = "Telegram") -> list[Any]:
         # What OBS still had came before the stop.
         queue = list(state.pending_messages) + _drain_queue(state.hook_state.message_queue)
         state.pending_messages = []
-        first[agent] = [as_message(coerce_queued_message(m), state.route.chat_id) for m in queue]
+        items = [coerce_queued_message(m) for m in queue]
+        first[agent] = [as_message(m, state.route.chat_id) for m in items]
+        taken += [(state.route.chat_id, m) for m in items]
     if ours:
-        await asyncio.to_thread(door().stop, ours, {"person": by}, first)
+        await asyncio.to_thread(door().stop, ours, {"person": by}, first,
+                                _updates_done(states[0].session_manager, taken))
     return others
 
 
@@ -135,7 +167,7 @@ class CoreRunner:
 
     def __init__(self, session_manager: SessionManager, hook_state: Any, *, core: str, chat: int | None,
                  pending_messages: list[QueuedMessage | str] | None = None, trigger: QueuedMessage | None = None,
-                 timer: str | None = None, taken=None) -> None:
+                 timer: str | None = None) -> None:
         self._sessions = session_manager
         self._hooks = hook_state
         self._core = core
@@ -143,8 +175,8 @@ class CoreRunner:
         self._pending = [coerce_queued_message(m) for m in pending_messages or []]
         self._trigger = trigger
         self._timer = timer
-        self._taken = taken or (lambda ids: None)
         self._items: dict[str, QueuedMessage] = {}
+        self._spare: dict[int, str] = {}  # for messages without a source, the same when they're put again
         self._own: str | None = None
         self._agent = ""
         self._first: str | None = None
@@ -160,6 +192,17 @@ class CoreRunner:
 
     async def prepare(self) -> None:
         """Knows the agent before anything else: a new one gets its id here."""
+        while True:
+            try:
+                return await self._prepare()
+            except DoorClosed as exc:
+                logger.warning("[core] waiting session=%s: %s", self._sessions.session_id, exc)
+                if self._hooks.interrupt_requested:
+                    raise
+                await mend(self._core)
+                await asyncio.sleep(2)
+
+    async def _prepare(self) -> None:
         sessions, cwd = self._sessions, self._sessions.config.vault_path
         if not door().exists():
             await asyncio.to_thread(door().make, self._core)
@@ -202,7 +245,21 @@ class CoreRunner:
     async def run(self, text: str) -> AsyncIterator[Any]:
         """Leaves the messages and follows the agent until nothing waits or is open. Without a text of
         its own and without messages it only follows."""
-        await self._leave(text)
+        while True:
+            try:
+                await self._leave(text)
+                break
+            except DoorClosed as exc:
+                if self._hooks.interrupt_requested:
+                    # Nobody has read anything. What came stays with OBS, as after every stop.
+                    if text and self._trigger:
+                        self._pending.append(self._trigger)
+                    yield ResponseEndEvent()
+                    yield DoneEvent()
+                    return
+                yield StatusEvent("status", f"waiting: {exc}")
+                await mend(self._core)
+                await asyncio.sleep(2)
         if self._hooks.interrupt_requested:
             # Pressed while the agent wasn't known yet.
             await asyncio.to_thread(door().stop, [self._agent], {"person": "Telegram"})
@@ -229,6 +286,7 @@ class CoreRunner:
                     waits = str(exc)
                     logger.warning("[core] waiting agent=%s: %s", self._agent, exc)
                     yield StatusEvent("status", f"waiting: {exc}")
+                await mend(self._core)
                 await self._pause(2)
                 continue
             ended = {e["id"]: e for e in now.ended}
@@ -308,12 +366,14 @@ class CoreRunner:
             return
         messages = []
         for item in group:
-            message = as_message(item, self._chat, timer=self._timer)
+            spare = self._spare.setdefault(id(item), os.urandom(16).hex())
+            message = as_message(item, self._chat, timer=self._timer, spare=spare)
             self._items[message.id] = item
             messages.append(message)
         if text:
             own = self._trigger or QueuedMessage(text=text)
-            message = as_message(dataclasses.replace(own, text=text), self._chat, timer=self._timer)
+            message = as_message(dataclasses.replace(own, text=text), self._chat, timer=self._timer,
+                                 spare=self._spare.setdefault(0, os.urandom(16).hex()))
             self._own = message.id
             self._items[message.id] = own
             messages.append(message)
@@ -321,12 +381,11 @@ class CoreRunner:
             return
         if self.note and not text:
             messages[0].text = f"{self.note}\n\n{messages[0].text}"
-        self.note = ""
-        messages[0].first, self._first = self._first, None
-        await asyncio.to_thread(door().put, self._agent, messages)
-        self._pending = rest
-        self._taken([i.telegram_message_id for i in [*group, *([self._trigger] if text and self._trigger else [])]
-                     if i.telegram_message_id is not None])
+        messages[0].first = self._first
+        taken = [*group, *([self._trigger] if text and self._trigger else [])]
+        await asyncio.to_thread(door().put, self._agent, messages,
+                                _updates_done(self._sessions, [(self._chat, i) for i in taken]))
+        self._pending, self._first, self.note = rest, None, ""
 
     async def _pause(self, seconds: float) -> None:
         """Or until OBS gets another message for this agent."""

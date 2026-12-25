@@ -13933,7 +13933,6 @@ class TelegramBot:
         runner = core_runner.CoreRunner(
             state.session_manager, state.hook_state, core=core, chat=state.route.chat_id,
             pending_messages=pending_messages, trigger=trigger_message, timer=triggered_schedule_id,
-            taken=lambda ids: self._updates_done(state.route.chat_id, ids, "in_door"),
         ) if core else ConversationRunner(
             state.session_manager,
             state.hook_state,
@@ -16056,9 +16055,11 @@ class TelegramBot:
     async def _due_on_core(self) -> dict[str, str]:
         """What agents on the new core need from OBS, by session (obs-137.8). One look for all of them."""
         door = core_runner.door()
-        if not door.exists():
-            return {}
         try:
+            if door.damaged():
+                raise core_door.DoorClosed("the door's database was damaged and is being filled again")
+            if not door.exists():
+                return {}
             if not self._core_started:
                 # After a crash. A turn that OBS starts again itself, however old, isn't touched.
                 keep = {s.session_id for s in self._states_by_route.values()
@@ -16069,6 +16070,7 @@ class TelegramBot:
             return await asyncio.to_thread(door.due)
         except core_door.DoorClosed as exc:
             logger.warning("[core] nothing is shown or started now: %s", exc)
+            await core_runner.mend()
             return {}
 
     def _start_core(self, state: TelegramSessionState) -> None:

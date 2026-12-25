@@ -90,13 +90,33 @@ class Door:
         self.home = home or _projects_root(None)
         self._db: sqlite3.Connection | None = None
         self._inode = 0
+        self._made = 0
         self._lock = threading.RLock()
 
     def exists(self) -> bool:
-        return (self.home / "door.db").exists()
+        """Whether the core has made its tables. OBS keeps Telegram's updates in the same file, core or not."""
+        path = self.home / "door.db"
+        try:
+            inode = os.stat(path).st_ino
+        except OSError:
+            return False
+        if inode != self._made:
+            db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=PATIENCE_SECONDS)
+            try:
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'agent'").fetchone():
+                    return False
+            except sqlite3.Error as exc:
+                raise DoorClosed(f"the door's database: {exc}") from exc
+            finally:
+                db.close()
+            self._made = inode
+        return True
+
+    def damaged(self) -> bool:
+        return (self.home / "door.damaged").exists()
 
     def make(self, core: str) -> None:
-        """Lets the core make the tables, or find out that the database is damaged."""
+        """Lets the core make the tables. If the database is damaged, it puts it aside and fills a new one."""
         self.home.mkdir(parents=True, exist_ok=True)
         subprocess.run([core, "door", str(self.home)], check=True, capture_output=True, timeout=60)
 
@@ -118,7 +138,7 @@ class Door:
     def step(self, work: Callable[[sqlite3.Connection], Any], *, write: bool = True) -> Any:
         """Whole or not at all. Blocks, so call it off the event loop."""
         with self._lock:
-            if (self.home / "door.damaged").exists():
+            if self.damaged():
                 raise DoorClosed("the door's database was damaged and is being filled again")
             db = None
             try:
@@ -211,9 +231,10 @@ class Door:
         finally:
             os.close(out)
 
-    def stop(self, agents: list[str], by: dict[str, str], first: dict[str, list[Message]] | None = None) -> None:
+    def stop(self, agents: list[str], by: dict[str, str], first: dict[str, list[Message]] | None = None,
+             also: Callable[[sqlite3.Connection], None] | None = None) -> None:
         """Stops agents, a whole tree in one step. ``first``: messages OBS still had for them, which came
-        before the stop."""
+        before the stop. ``also`` as in ``put``."""
         first = first or {}
         for agent, messages in first.items():
             self._list(agent, messages)
@@ -231,6 +252,8 @@ class Door:
                            "WHERE agent = ? AND state = 'waiting' "
                            "AND (NOT ? OR json_extract(sender, '$.person') IS NULL)", (who, at, agent, turn))
                 db.execute("UPDATE agent SET wake = NULL, go_on = NULL WHERE id = ?", (agent,))
+            if also is not None:
+                also(db)
 
         self.step(work)
 
@@ -296,7 +319,7 @@ class Door:
     def due(self) -> dict[str, str]:
         """What OBS has to do for its agents, by the session each is in: ``turn`` if there's something to
         answer or to show, ``run`` if one only has to be started."""
-        if not self.exists() or (self.home / "door.damaged").exists():
+        if not self.exists() or self.damaged():
             return {}
         rows = self.step(lambda db: db.execute(
             "SELECT a.path, a.running, "
