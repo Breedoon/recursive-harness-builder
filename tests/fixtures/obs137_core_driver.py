@@ -9,20 +9,31 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
 import obs145_kill_driver as driver  # noqa: E402
 
-from obs_agent import core_runner  # noqa: E402
+from obs_agent import core_runner, telegram_outbox  # noqa: E402
 from obs_agent.config import OBSConfig  # noqa: E402
 from obs_agent.session import SessionManager  # noqa: E402
 
 tg, WORK = driver.tg, driver.WORK
 
 
+_log = driver.log
+driver.log = lambda name, **row: _log(name, at=round(time.time(), 2), **row)
+
+
+def quick(module) -> None:
+    """Telegram's waiting time between two messages of a chat isn't what's tested."""
+    module.max = lambda *a, **k: 0.02 if a[1:] in ((3.01,), (1.01,)) else max(*a, **k)
+
+
 async def main() -> None:
+    quick(telegram_outbox)
     driver.HTTPXRequest.do_request = driver.do_request
     SessionManager._apply_cli_runtime = lambda self, options: setattr(options, "cli_path", os.environ["CORE_BIN"])
     core_runner.core_of = lambda sessions: os.environ["CORE_BIN"]

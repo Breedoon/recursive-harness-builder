@@ -7,6 +7,7 @@ are killed in between.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import random
@@ -14,6 +15,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -60,6 +62,14 @@ class Lane(base.Obs):
     def __init__(self, work: Path) -> None:
         super().__init__(work)
         self.server = kit.Server(*[model] * 100000)
+        # Orphans come to this process, so that the guard in conftest knows them as its own.
+        ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)
+        self.over = False
+        threading.Thread(target=self.bury, daemon=True).start()
+        (self.home.parent).mkdir(parents=True, exist_ok=True)
+        (self.home.parent / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "made-up", "refreshToken": "made-up", "expiresAt": 9999999999999,
+            "scopes": ["user:inference", "user:profile"]}}))
 
     def start(self, **env) -> None:
         super().start(OBS_CORE_ADDRESS=f"http://127.0.0.1:{self.server.port}", OBS_CORE_SILENCE="5",
@@ -78,18 +88,18 @@ class Lane(base.Obs):
             return []
 
     def files(self) -> list[Path]:
-        return sorted((self.home / next(iter(os.listdir(self.home)))).glob("*.jsonl")) if self.home.exists() else []
+        return sorted(self.home.glob("*/*.jsonl"))
 
     def read(self) -> list[str]:
         """The messages in the conversations, in order."""
         out = []
         for agent in self.door("SELECT id, path FROM agent"):
             file = (self.home / agent["path"]).parent / f"{agent['id']}.jsonl"
-            while file:
+            while file and file.exists():
                 rows = kit.rows(file)
                 new = {r["id"] for r in rows if r["type"] == "obs-input"}
                 out += [m for r in rows if r["type"] == "user" and r["uuid"] in new
-                        for m in re.findall(r"\bM\d+\b", json.dumps(r["message"]["content"]))]
+                        for m in re.findall(r"\bM\d+\b", json.dumps(r["message"]["content"]).replace("\\n", " "))]
                 on = [r["in"] for r in rows if r.get("in")]
                 file = file.with_name(f"{on[-1]}.jsonl") if on else None
         return out
@@ -98,10 +108,29 @@ class Lane(base.Obs):
         path = self.work / "sent.jsonl"
         return "\n".join(json.loads(line)["text"] for line in path.read_text().splitlines()) if path.exists() else ""
 
+    def cores(self) -> list[int]:
+        return [a["running"] for a in self.door("SELECT running FROM agent WHERE running > 0")
+                if "obs-core" in os.path.realpath(f"/proc/{a['running']}/exe")]
+
     def kill_core(self) -> None:
-        subprocess.run(["pkill", "-9", "-f", f"{os.environ['OBS_CORE']}.*--output-format"], capture_output=True) \
-            if False else [os.kill(a["running"], 9) for a in self.door("SELECT running FROM agent WHERE running > 0")
-                           if "obs-core" in os.path.realpath(f"/proc/{a['running']}/exe")]
+        for pid in self.cores():
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+
+    def bury(self) -> None:
+        """A core whose OBS was killed is a child of this process then: wait for it as init would."""
+        seen = set()
+        while not self.over:
+            seen |= set(self.cores())
+            for pid in list(seen):
+                try:
+                    if os.waitpid(pid, os.WNOHANG)[0]:
+                        seen.discard(pid)
+                except ChildProcessError:
+                    pass
+            time.sleep(0.03)
 
     def answered(self, *marks: int, timeout: float = 40) -> None:
         self.until(lambda: all(re.search(rf"\bA{m}\b", self.told()) for m in marks), f"answers {marks}", timeout)
@@ -121,6 +150,7 @@ def lane(tmp_path):
     yield one
     one.stop()
     one.kill_core()
+    one.over = True
     one.server.close()
     for reserve in tmp_path.rglob(".obs-reserve"):
         reserve.unlink()
@@ -135,7 +165,7 @@ def test_talking(lane):
     lane.settled()
     assert lane.read() == ["M1", "M2"]
     assert lane.told().count("A1") == lane.told().count("A2") == 1
-    assert lane.told().count("finished") == 2, lane.told()
+    lane.until(lambda: lane.told().count("context:") == 2, "both turns ended in Telegram")
     lane.exact()
 
 
