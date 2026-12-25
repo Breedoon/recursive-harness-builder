@@ -1174,7 +1174,7 @@ class TelegramBot:
         # /stop escalation (vault-u3b.65): kill a CLI that ignores the interrupt.
         self._stop_escalation_tasks: set[asyncio.Task] = set()
         self._background_delivery_tasks: dict[TelegramRoute, asyncio.Task] = {}
-        self._core_door_seen: dict[TelegramRoute, tuple[str, Path | None, frozenset[str]]] = {}
+        self._core_door_seen: dict[TelegramRoute, tuple[Path, frozenset[str]]] = {}
         # Auto-delivery retry backoff per route: (consecutive failures, next
         # attempt monotonic time). A run that fails the same way every time
         # (torn transcript, vault-qjit) must not retry every poll tick.
@@ -15312,23 +15312,24 @@ class TelegramBot:
         session_id = state.session_id
         if not session_id or state.busy or state.hook_state.stop_latched_at is not None:
             return
+        path = core_door.has_door(session_id, self._config.vault_path)
+        if path is None or self._get_route_lock(state.route).locked():
+            return
         seen = self._core_door_seen.get(state.route)
-        if seen is None or seen[0] != session_id:
-            path = find_session_jsonl(session_id=session_id, cwd=self._config.vault_path)
-            if path is None:
+        if seen is None or seen[0] != path:
+            if not core_door.is_core_file(path):
                 return
-            seen = (session_id, path if core_door.is_core_file(path) else None, frozenset())
-        path = seen[1]
-        if path is None:
-            self._core_door_seen[state.route] = seen
-            return
+            seen = (path, frozenset())
         waiting = core_door.waiting(path)
-        if self._get_route_lock(state.route).locked():
-            return
-        # Once for each message: a turn that didn't take it isn't asked for again.
-        if waiting - seen[2] and not state.pending_messages:
-            state.pending_messages.append(QueuedMessage(text=core_door.WAKE_TEXT))
-        self._core_door_seen[state.route] = (session_id, path, waiting)
+        if waiting - seen[1]:
+            if state.pending_messages:
+                # What's queued already begins a turn, unless it's only notices that are held back.
+                if not self._has_wake_worthy_queue(state):
+                    return
+            else:
+                # Once for each message: a turn that didn't take it isn't asked for again.
+                state.pending_messages.append(QueuedMessage(text=core_door.WAKE_TEXT))
+        self._core_door_seen[state.route] = (path, waiting)
 
     @staticmethod
     def _runs_cli_tool_hooks(state: TelegramSessionState) -> bool:

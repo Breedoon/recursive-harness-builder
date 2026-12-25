@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-WAKE_TEXT = "(System: new messages for you follow.)"
+from obs_agent.context_jsonl import _encode_project_path, _projects_root
+
+WAKE_TEXT = "(System: what was left at your door follows.)"
 
 
 def is_core_file(path: Path) -> bool:
@@ -21,8 +23,15 @@ def is_core_file(path: Path) -> bool:
         return False
 
 
+def has_door(session_id: str, cwd: Path) -> Path | None:
+    """The conversation file of this session if something was ever left for it. One look, no search:
+    OBS asks this for every agent it has, every few seconds."""
+    path = _projects_root(None) / _encode_project_path(cwd) / f"{session_id}.jsonl"
+    return path if (path.with_suffix("") / "door").is_dir() else None
+
+
 def waiting(path: Path) -> frozenset[str]:
-    """The names of the messages that are a reason to start the agent of this conversation."""
+    """The names of what was left there that is a reason to start the agent of this conversation."""
     names = set()
     try:
         files = list((path.with_suffix("") / "door").iterdir())
@@ -35,6 +44,6 @@ def waiting(path: Path) -> frozenset[str]:
             left = json.loads(file.read_bytes())
         except (OSError, ValueError):
             continue
-        if isinstance(left, dict) and left.get("do") == "send" and not left.get("later"):
+        if isinstance(left, dict) and left.get("do") in ("send", "continue") and not left.get("later"):
             names.add(file.name)
     return frozenset(names)
