@@ -1,7 +1,10 @@
 """What the vault's try-first check holds back stays unsent, and nothing else does (vault-2792)."""
 import asyncio
 import hashlib
+import json
+import os
 import re
+import time
 from unittest.mock import patch
 
 import pytest
@@ -15,21 +18,17 @@ ASK = "Please open\nhttps://g.co/verify/x on your iPhone."
 
 
 @pytest.fixture
-def check(tmp_path, monkeypatch):
+def drop(tmp_path, monkeypatch):
     (tmp_path / "drop").mkdir()
-    script = tmp_path / "try-first"
     monkeypatch.setattr(held_texts, "STATE", tmp_path)
-    monkeypatch.setattr(held_texts, "CHECK", str(script))
-
-    def answers(body):
-        script.write_text(f"#!/bin/sh\ncat > {tmp_path}/got; echo \"$@ $CLAUDE_CODE_AGENT_NAME\" > {tmp_path}/args; {body}\n")
-        script.chmod(0o755)
-    answers("exit 0")
-    return tmp_path, answers
+    monkeypatch.setattr(held_texts, "_used", {})
+    return tmp_path / "drop"
 
 
-def refuse(folder, text):
-    (folder / "drop" / hashlib.sha256(re.sub(r"\s+", "", text).encode()).hexdigest()).write_text("1")
+def refuse(folder, text, session="sid-1"):
+    path = folder / hashlib.sha256(re.sub(r"\s+", "", text).encode()).hexdigest()
+    path.write_text(json.dumps({"at": 1, "session": session}))
+    return path
 
 
 async def sent_for(config, events):
@@ -60,47 +59,60 @@ def says(text, uuid, *more):
     return [TextEvent(text=text, role="assistant"), *more, TurnEndEvent(jsonl_uuid=uuid, message_role="assistant", has_text=True)]
 
 
-def tool():
-    return StatusEvent(type="tool_use", summary="Bash: do it")
+def tool(uuid):
+    """The CLI sends a reply's text and its tool call as two messages."""
+    return [StatusEvent(type="tool_use", summary="Bash: do it"), TurnEndEvent(jsonl_uuid=uuid, message_role="assistant", has_text=False)]
 
 
 @pytest.mark.asyncio
-async def test_a_text_the_stop_hook_refused_is_not_sent(config, check):
-    refuse(check[0], ASK)
-    sent = await sent_for(config, [*says(ASK, "u1"), *says("Done it myself.", "u2"), DoneEvent()])
-    assert "g.co" not in sent and "Done it myself." in sent
+async def test_a_text_the_stop_hook_refused_is_not_sent(config, drop):
+    refuse(drop, ASK)
+    sent = await sent_for(config, [*says(ASK, "u1"), *tool("u2"), *says("Done it myself.", "u3"), DoneEvent()])
+    assert "g.co" not in sent and "Done it myself." in sent and "Bash" in sent
 
 
 @pytest.mark.asyncio
-async def test_other_intermediate_texts_are_sent(config, check):
-    sent = await sent_for(config, [*says("First part.", "u1"), *says("Second part.", "u2"), DoneEvent()])
+async def test_the_same_words_after_a_try_are_sent(config, drop):
+    refuse(drop, ASK)
+    sent = await sent_for(config, [*says(ASK, "u1"), *tool("u2"), *says(ASK, "u3"), *tool("u4"), *says("Rest.", "u5"), DoneEvent()])
+    assert sent.count("g.co") == 1 and "Rest." in sent
+
+
+@pytest.mark.asyncio
+async def test_what_came_beside_a_refused_text_is_sent(config, drop):
+    refuse(drop, ASK)
+    note = StatusEvent(type="notification", summary="notification: X", messages=["DISK FULL"])
+    sent = await sent_for(config, [*says(ASK, "u1", note), *says("Rest.", "u2"), DoneEvent()])
+    assert "g.co" not in sent and "DISK FULL" in sent and "Rest." in sent
+
+
+@pytest.mark.asyncio
+async def test_other_intermediate_texts_are_sent(config, drop):
+    sent = await sent_for(config, [*says("First part.", "u1"), *tool("u2"), *says("Second part.", "u3"), DoneEvent()])
     assert "First part." in sent and "Second part." in sent
 
 
 @pytest.mark.asyncio
-async def test_the_last_text_is_always_sent(config, check):
-    refuse(check[0], ASK)
+async def test_the_last_text_is_always_sent(config, drop):
+    refuse(drop, ASK)
     assert "g.co" in await sent_for(config, [*says(ASK, "u1"), DoneEvent()])
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("answer,goes", [("exit 3", False), ("exit 0", True), ("exit 1", True), ("sleep 5", True)])
-async def test_a_text_with_a_tool_call_is_asked_about(config, check, monkeypatch, answer, goes):
-    monkeypatch.setattr(held_texts, "WAIT_SECONDS", 0.5)
-    check[1](answer)
-    sent = await sent_for(config, [*says(ASK, "u1", tool()), *says("Done.", "u2"), DoneEvent()])
-    assert ("g.co" in sent) is goes and "Done." in sent and "Bash" in sent
-    assert (check[0] / "got").read_text() == ASK and "--session sid-1" in (check[0] / "args").read_text()
+def test_one_refusal_one_text(drop):
+    path = refuse(drop, ASK)
+    assert held_texts.refused(ASK + " ", "sid-1") and not held_texts.refused(ASK, "sid-1")
+    os.utime(path, ns=(time.time_ns(), time.time_ns()))      # refused again
+    assert held_texts.refused(ASK, None)
 
 
-@pytest.mark.asyncio
-async def test_a_local_agents_text_is_not_asked_about(config, check, monkeypatch):
-    check[1]("exit 3")
-    monkeypatch.setattr(TelegramBot, "_r38_route_is_local", lambda self, route: True)
-    assert "g.co" in await sent_for(config, [*says(ASK, "u1", tool()), DoneEvent()])
+def test_not_another_sessions_nor_an_old_one(drop):
+    path = refuse(drop, ASK)
+    assert not held_texts.refused(ASK, "sid-2")
+    os.utime(path, (time.time() - 3600,) * 2)
+    assert not held_texts.refused(ASK, "sid-1")
 
 
-@pytest.mark.asyncio
-async def test_without_the_check_everything_is_sent(config, check, monkeypatch):
-    monkeypatch.setattr(held_texts, "CHECK", "/nowhere/try-first")
-    assert "g.co" in await sent_for(config, [*says(ASK, "u1", tool()), DoneEvent()])
+@pytest.mark.parametrize("content", ["", "1", "{", "[]"])
+def test_anything_unexpected_sends(drop, content):
+    refuse(drop, ASK).write_text(content)
+    assert not held_texts.refused(ASK, "sid-1") and not held_texts.refused("broken \ud83d emoji", "sid-1") and not held_texts.refused("", None)
