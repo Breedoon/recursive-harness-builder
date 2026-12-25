@@ -36,6 +36,7 @@ class Obs:
         (self.work / "ready").unlink(missing_ok=True)
         clean = {**os.environ, "OBS_SHUTDOWN_SENTINEL": str(self.work / "shutdown-sentinel"),
                  "HOME": str(self.work / "home"), **env}
+        clean.pop("CLAUDE_CONFIG_DIR", None)
         with (self.work / "obs.log").open("a") as out:
             self.process = subprocess.Popen(
                 [sys.executable, str(DRIVER), str(self.work)], env=clean, stdout=out, stderr=out,
@@ -81,7 +82,7 @@ class Obs:
         return path.exists() and path.read_text() != "" and int(path.read_text()) > update_id
 
     def rows(self) -> dict[int, str]:
-        path = self.work / "state" / "telegram-updates.sqlite3"
+        path = self.work / "home" / ".claude" / "projects" / "door.db"
         with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as conn:
             return dict(conn.execute("SELECT id, state FROM telegram"))
 
@@ -198,7 +199,7 @@ def test_stop_that_was_saved_but_not_carried_out_comes_first(obs):
 
     obs.say("/stop")
     raw = json.loads((obs.work / "feed" / "11.json").read_text())
-    UpdateTable(obs.work / "state" / "telegram-updates.sqlite3", "111").put([raw])
+    UpdateTable(obs.work / "home" / ".claude" / "projects" / "door.db", "111").put([raw])
     obs.start()
     time.sleep(4)
     assert obs.received() == []
