@@ -271,7 +271,7 @@ async def test_a_message_midway_and_to_a_resting_agent(lane):
     await _door(lane, first, "send", "--from", "tester", "--team", "e2e", f"Please say the word MSG-{n}-0 in your final reply.")
     await _seen(lane, topic, f"MSG-{n}-0", sent, 120)
     rows = await _rows(lane, first.end["session_id"])
-    at = next(i for i, r in enumerate(rows) if r["type"] == "obs-input" and (r.get("from") or {}).get("agent") == "tester")
+    at = next(i for i, r in enumerate(rows) if r["type"] == "obs-input" and isinstance(r.get("from"), dict) and r["from"].get("agent") == "tester")
     later_calls = [r for r in rows[at:] if r["type"] == "assistant"
                    and any(b.get("type") == "tool_use" for b in r["message"]["content"] if isinstance(b, dict))]
     assert later_calls, "the message only came at the end of the turn"
