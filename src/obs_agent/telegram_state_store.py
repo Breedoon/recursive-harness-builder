@@ -189,21 +189,27 @@ class TelegramStateStore:
         return self._conn
 
     @contextmanager
-    def transaction(self) -> Iterator[None]:
+    def transaction(self, *, on_disk: bool = False) -> Iterator[None]:
         """Group writes into one commit (ops-1028.3: restore wrote ~50k rows one
-        autocommit at a time). Nested use joins the outer transaction."""
+        autocommit at a time). Nested use joins the outer transaction.
+        ``on_disk``: it outlives a power cut too when this returns (obs-137.8)."""
         conn = self._require_conn()
         if conn.in_transaction:
             yield
             return
-        conn.execute("BEGIN")
+        if on_disk:
+            conn.execute("PRAGMA synchronous=FULL")
         try:
+            conn.execute("BEGIN")
             yield
             conn.execute("COMMIT")
         except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
+        finally:
+            if on_disk:
+                conn.execute("PRAGMA synchronous=NORMAL")
 
     @staticmethod
     def _decode_lineage_json(raw: object) -> tuple[str, ...] | None:

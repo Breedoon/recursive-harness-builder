@@ -63,7 +63,7 @@ from obs_agent.config import (
 from obs_agent import event_tap as _event_tap
 from obs_agent.events import StatusEvent
 from obs_agent.hooks import HookState
-from obs_agent import core_door
+from obs_agent import core_door, core_runner
 from obs_agent.context_jsonl import find_session_jsonl, session_jsonl_has_conversation
 from obs_agent.jsonl_health import (
     JsonlSessionHealth,
@@ -1230,7 +1230,7 @@ class TelegramBot:
         # /stop escalation (vault-u3b.65): kill a CLI that ignores the interrupt.
         self._stop_escalation_tasks: set[asyncio.Task] = set()
         self._background_delivery_tasks: dict[TelegramRoute, asyncio.Task] = {}
-        self._core_door_seen: dict[TelegramRoute, tuple[Path, frozenset[str]]] = {}
+        self._core_started = False  # obs-137.8: what OBS does once for the agents on the core
         # Auto-delivery retry backoff per route: (consecutive failures, next
         # attempt monotonic time). A run that fails the same way every time
         # (torn transcript, vault-qjit) must not retry every poll tick.
@@ -4152,7 +4152,9 @@ class TelegramBot:
         try:
             if entry.session_id and state.session_id != entry.session_id:
                 await self._activate_route_session(state, entry.session_id)
-            if entry.inflight_prompt and state.session_id and not self._session_resumable(state.session_id):
+            if entry.inflight_prompt and state.session_id and not self._session_resumable(state.session_id) and not (
+                await asyncio.to_thread(core_runner.knows, state.session_manager)
+            ):
                 # vault-1i53: the first turn was cut off after the CLI reported its
                 # session id but before it wrote the turn's first rows, so there is
                 # no transcript to --resume. A fresh session gets the original request.
@@ -8386,6 +8388,7 @@ class TelegramBot:
     ) -> dict[str, int]:
         counts = {"interrupted": 0, "already_inactive": 0, "failed": 0}
         seen_routes: set[TelegramRoute] = set()
+        await self._stop_on_core(states)  # a tree in one step, before anything is asked one by one
         for state in states:
             if state.route in seen_routes:
                 continue
@@ -8511,8 +8514,19 @@ class TelegramBot:
         state.hook_state.stop_latched_at = None
         logger.info("[task_stop] latch cleared route=%s reason=%s", state.route, reason)
 
+    @staticmethod
+    async def _stop_on_core(states: list[TelegramSessionState]) -> list[TelegramSessionState]:
+        """Stops the agents on the new core among these, and gives back the others (obs-137.8)."""
+        try:
+            return await core_runner.stop(states)
+        except core_door.DoorClosed:
+            logger.exception("[core] the door is closed; a stop falls back to ending the process")
+            return states
+
     async def _interrupt_live_client(self, state: TelegramSessionState) -> None:
         """Interrupt the route's running CLI without starting one for an idle route."""
+        if not await self._stop_on_core([state]):
+            return
         session_mgr = state.session_manager
         client = session_mgr._client
         if client is None or not session_mgr._connected:
@@ -8577,12 +8591,15 @@ class TelegramBot:
 
     async def _request_route_interrupt(self, state: TelegramSessionState) -> bool:
         """Set interrupt intent and attempt SDK interrupt for one route."""
+        on_core = not await self._stop_on_core([state])
         state.hook_state.interrupt_flag = True
         state.hook_state.interrupt_requested = bool(
             state.busy or state.hook_state.execution_active
         )
         state.hook_state.interrupt_notice_pending = True
         self._mark_stop_requested(state)
+        if on_core:
+            return state.hook_state.interrupt_requested
         session_mgr = state.session_manager
         if session_mgr._client is None or not session_mgr._connected:
             return False
@@ -13619,6 +13636,7 @@ class TelegramBot:
         origin_markers: tuple[str, str] | None = None,
         system: bool = False,
         binding: tuple[str, str, str] | None = None,
+        key: str | None = None,
     ) -> list:
         text = html_text.strip() if html_text.strip() else "(no response)"
         chunks = pack_html(text, origin_markers)
@@ -13681,8 +13699,9 @@ class TelegramBot:
         for chunk in chunks:
             await send_chunk(chunk, ParseMode.HTML, reply_to_message_id if not prepared else None)
         # Do not yield between parts, or commit a partial turn if storage fills.
-        with self._state_store.transaction():
-            tickets = [self._outbox.put(route, *part, system=system, binding=binding) for part in prepared]
+        with self._state_store.transaction(on_disk=key is not None):
+            tickets = [self._outbox.put(route, *part, system=system, binding=binding,
+                                        key=f"{key}:{n}" if key else None) for n, part in enumerate(prepared)]
         if tickets:
             self._ensure_typing(route.chat_id)
         return tickets
@@ -13732,6 +13751,9 @@ class TelegramBot:
                 turn_items = compact
                 html_text = self._render_turn_html(turn_items)
         binding = (state.session_id, jsonl_uuid, 'assistant') if state.session_id and jsonl_uuid else None
+        # A row of an agent on the core has one place in the outbox, also when it's read again (obs-137.8).
+        key = f"{state.route.chat_id}:{state.route.thread_id}:{jsonl_uuid}" if (
+            jsonl_uuid and getattr(state.active_runner, "core", False)) else None
         logger.info(
             "[flush_turn] enqueue %d chars (%d items) route=%s",
             len(html_text), len(turn_items), state.route,
@@ -13774,6 +13796,7 @@ class TelegramBot:
                     notify_tag=chunk_mentions if assistant_item and notify_tag else None,
                     tag_sent=(lambda _starts: tag_sent(False)) if assistant_item and tag_sent else None,
                     force_first_notification=force_pending and assistant_item, binding=binding,
+                    key=f"{key}.{turn_items.index(item)}" if key else None,
                 ))
                 if assistant_item:
                     force_pending = False
@@ -13787,7 +13810,7 @@ class TelegramBot:
                 notify_tag=chunk_mentions if notify_tag else None,
                 tag_sent=tag_sent,
                 force_first_notification=force_first_notification,
-                origin_markers=markers, binding=binding,
+                origin_markers=markers, binding=binding, key=key,
             )
             if binding:
                 return
@@ -13906,7 +13929,12 @@ class TelegramBot:
         if takeover:
             self._restore_rechecks(takeover, saved_queue)
         state.pending_messages = []
-        runner = ConversationRunner(
+        core = core_runner.core_of(state.session_manager)
+        runner = core_runner.CoreRunner(
+            state.session_manager, state.hook_state, core=core, chat=state.route.chat_id,
+            pending_messages=pending_messages, trigger=trigger_message, timer=triggered_schedule_id,
+            taken=lambda ids: self._updates_done(state.route.chat_id, ids, "in_door"),
+        ) if core else ConversationRunner(
             state.session_manager,
             state.hook_state,
             self._config,
@@ -13988,7 +14016,8 @@ class TelegramBot:
             logger.warning("[maintenance_restart] pending resume cleared: a turn started route=%s", state.route)
             # Part of this turn's own input, so it is in the transcript (and in
             # any later snapshot) exactly like the turn's trigger.
-            user_text = self._superseded_resume_text(superseded) + "\n\n" + user_text
+            if not core:
+                user_text = self._superseded_resume_text(superseded) + "\n\n" + user_text
         state.last_bot = bot
         state.hook_state.interrupt_flag = False
         state.hook_state.interrupt_requested = False
@@ -14183,7 +14212,10 @@ class TelegramBot:
             # human message must not wait on the live-CLI cap (P0 2026-12-03).
             state.session_manager.turn_direct_human = bool(direct_human)
             await self._wait_member_projection(self._route_inbox_target_keys_by_route.get(state.route))
-            await state.session_manager.get_client()
+            if core:
+                await runner.prepare()
+            else:
+                await state.session_manager.get_client()
             self._bind_state_session(state)
             latest_session_bootstrap = None
             if state.pending_obs_bootstrap:
@@ -14236,6 +14268,12 @@ class TelegramBot:
                 if remember:
                     run_user_text = f"{remember}\n\n{run_user_text}"
             run_user_text = f"<system-note>\nTime: {_now_str}{_ctx_line}\n</system-note>\n\n{run_user_text}"
+
+            if core and (not user_text or user_text == _AUTO_DELIVERY_PROMPT or _maint.is_resume_note(user_text)):
+                # No message of its own: the agent goes on, or answers what waits (obs-137.8).
+                runner.again = _maint.is_resume_note(user_text)
+                runner.note = run_user_text.removesuffix(user_text).strip() if user_text else run_user_text.strip()
+                run_user_text = ""
 
             # A restarted turn can still be in the same stalled episode. Keep
             # its marker until transcript progress rather than posting another.
@@ -15971,11 +16009,9 @@ class TelegramBot:
             task.add_done_callback(self._on_detached_wake_done)
         self._replay_parent_owed_wakes_once()
         self._resume_limit_ended_routes_once()
-        sessions = [s.session_id for s in self._states_by_route.values() if s.session_id]
-        doors = await asyncio.to_thread(core_door.doors, sessions, self._config.vault_path)
+        due = await self._due_on_core()
         for state in list(self._states_by_route.values()):
             self._release_child_held_notices(state)
-            self._queue_core_door_wake(state, doors)
             delivery = self._background_delivery_tasks.get(state.route)
             if delivery is not None and not delivery.done():
                 continue
@@ -15993,11 +16029,16 @@ class TelegramBot:
             pending_depth = state.hook_state.message_queue.qsize() + len(
                 state.pending_messages
             )
-            if pending_depth == 0:
+            wanted = due.get(state.session_id or "")
+            if (pending_depth == 0 and not wanted) or state.route in self._pending_resume_entries:
                 continue
             if self._get_route_lock(state.route).locked():
                 continue
-            if not self._has_wake_worthy_queue(state):
+            if wanted == "run" and not pending_depth:
+                # A time of its own has come, or work after its answer: nothing to show for it.
+                self._start_core(state)
+                continue
+            if not wanted and not self._has_wake_worthy_queue(state):
                 continue
             claim = self._inbox_claims.get(self._route_inbox_target_keys_by_route.get(state.route))
             if claim is not None and claim.locked():
@@ -16005,36 +16046,38 @@ class TelegramBot:
             backoff = self._auto_delivery_backoff.get(state.route)
             if backoff is not None and time.monotonic() < backoff[1]:
                 continue
-            task = asyncio.create_task(self._deliver_background_queue(state))
+            task = asyncio.create_task(self._deliver_background_queue(state, on_core=wanted == "turn"))
             self._background_delivery_tasks[state.route] = task
             self._detached_wake_tasks.add(task)
             task.add_done_callback(
                 lambda done, route=state.route: self._on_background_delivery_done(route, done)
             )
 
-    def _queue_core_door_wake(self, state: TelegramSessionState, doors: dict[str, Path]) -> None:
-        """A message left at the door of a resting agent of the new core starts a turn for it (obs-137)."""
-        session_id = state.session_id
-        if not session_id or state.busy or state.hook_state.stop_latched_at is not None:
+    async def _due_on_core(self) -> dict[str, str]:
+        """What agents on the new core need from OBS, by session (obs-137.8). One look for all of them."""
+        door = core_runner.door()
+        if not door.exists():
+            return {}
+        try:
+            if not self._core_started:
+                # After a crash. A turn that OBS starts again itself, however old, isn't touched.
+                keep = {s.session_id for s in self._states_by_route.values()
+                        if s.session_id and (s.busy or s.route in self._pending_resume_entries)}
+                await asyncio.to_thread(core_runner.begins, _maint.max_age_from_env(), keep)
+                self._core_started = True
+            await asyncio.to_thread(core_runner.report_damage)
+            return await asyncio.to_thread(door.due)
+        except core_door.DoorClosed as exc:
+            logger.warning("[core] nothing is shown or started now: %s", exc)
+            return {}
+
+    def _start_core(self, state: TelegramSessionState) -> None:
+        if state.hook_state.stop_latched_at is not None or core_runner.alive(state.session_manager):
             return
-        path = doors.get(session_id)
-        if path is None or self._get_route_lock(state.route).locked():
-            return
-        seen = self._core_door_seen.get(state.route)
-        if seen is None or seen[0] != path:
-            if not core_door.is_core_file(path):
-                return
-            seen = (path, frozenset())
-        waiting = core_door.waiting(path)
-        if waiting - seen[1]:
-            if state.pending_messages:
-                # What's queued already begins a turn, unless it's only notices that are held back.
-                if not self._has_wake_worthy_queue(state):
-                    return
-            else:
-                # Once for each message: a turn that didn't take it isn't asked for again.
-                state.pending_messages.append(QueuedMessage(text=core_door.WAKE_TEXT))
-        self._core_door_seen[state.route] = (path, waiting)
+        task = asyncio.create_task(core_runner.start(state.session_manager))
+        self._background_delivery_tasks[state.route] = task
+        self._detached_wake_tasks.add(task)
+        task.add_done_callback(lambda done, route=state.route: self._on_background_delivery_done(route, done))
 
     @staticmethod
     def _runs_cli_tool_hooks(state: TelegramSessionState) -> bool:
@@ -16073,7 +16116,7 @@ class TelegramBot:
             self._background_delivery_tasks.pop(route, None)
         self._on_detached_wake_done(task)
 
-    async def _deliver_background_queue(self, state: TelegramSessionState) -> None:
+    async def _deliver_background_queue(self, state: TelegramSessionState, *, on_core: bool = False) -> None:
         lock = self._get_route_lock(state.route)
         if lock.locked():
             return
@@ -16087,9 +16130,9 @@ class TelegramBot:
             ):
                 return
             queued = _drain_queue(state.hook_state.message_queue)
-            if not queued and not state.pending_messages:
+            if not queued and not state.pending_messages and not on_core:
                 return
-            if not self._is_wake_worthy(state, [*state.pending_messages, *queued]):
+            if not on_core and not self._is_wake_worthy(state, [*state.pending_messages, *queued]):
                 state.pending_messages.extend(queued)
                 return
             logger.info(
@@ -16098,7 +16141,7 @@ class TelegramBot:
             )
             state.pending_messages.extend(queued)
             first, _ = first_routing_group(state.pending_messages)
-            trigger_message = first[-1]
+            trigger_message = first[-1] if first else None
             # Reserve this route before asynchronous session/transport startup.
             state.busy = True
             prior_failures = self._auto_delivery_backoff.get(state.route, (0, 0.0))[0]

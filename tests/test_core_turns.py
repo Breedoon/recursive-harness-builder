@@ -1,0 +1,217 @@
+"""obs-137.8: agents on the new core inside the real OBS runtime, with a fake Telegram and a scripted model.
+
+Needs CORE_BIN (the binary) and CORE_STRESS (obs-cli's crates/agent/stress, for its model server).
+Every message has to be read once, in order, and answered once in Telegram, also when OBS, the core or both
+are killed in between.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+if not os.environ.get("CORE_BIN") or not os.environ.get("CORE_STRESS"):
+    pytest.skip("needs CORE_BIN and CORE_STRESS", allow_module_level=True)
+sys.path.insert(0, os.environ["CORE_STRESS"])
+
+os.environ.setdefault("OBS_CORE", os.environ["CORE_BIN"])
+import kit  # noqa: E402
+
+from tests import test_update_table_kill as base  # noqa: E402
+
+base.DRIVER = Path(__file__).parent / "fixtures" / "obs137_core_driver.py"
+
+
+def fresh(q) -> str:
+    """What the agent was told since its last answer."""
+    out = []
+    for message in reversed(q["body"]["messages"]):
+        if message["role"] == "assistant":
+            break
+        content = message["content"]
+        for block in reversed(content if isinstance(content, list) else [{"type": "text", "text": content}]):
+            if block["type"] == "tool_result":
+                block = {"text": json.dumps(block["content"])}
+            out.append(block.get("text", ""))
+    return "\n".join(reversed(out))
+
+
+def model(q):
+    """Names what it was told: `M7` is answered with `A7`. `SLOW` and `STUCK` run a command first."""
+    text = fresh(q)
+    marks = [m for m in re.findall(r"\bM(\d+)\b", text)]
+    if "STUCK" in text:
+        return kit.say(kit.bash("sleep 300"))
+    if "SLOW" in text:
+        return kit.say(kit.bash("sleep 0.7; echo " + " ".join(f"M{m}" for m in marks)))
+    return kit.say(kit.text("Answer: " + " ".join(f"A{m}" for m in marks)), slow=0.01)
+
+
+class Lane(base.Obs):
+    def __init__(self, work: Path) -> None:
+        super().__init__(work)
+        self.server = kit.Server(*[model] * 100000)
+
+    def start(self, **env) -> None:
+        super().start(OBS_CORE_ADDRESS=f"http://127.0.0.1:{self.server.port}", OBS_CORE_SILENCE="5",
+                      OBS_CORE_HOOKS=str(self.work / "no-hooks"), OBS_CRASH_RESUME_SNAPSHOT_SECONDS="0.2", **env)
+
+    @property
+    def home(self) -> Path:
+        return self.work / "home" / ".claude" / "projects"
+
+    def door(self, sql: str) -> list[dict]:
+        try:
+            with sqlite3.connect(f"file:{self.home / 'door.db'}?mode=ro", uri=True, timeout=10) as db:
+                db.row_factory = sqlite3.Row
+                return [dict(r) for r in db.execute(sql)]
+        except sqlite3.OperationalError:
+            return []
+
+    def files(self) -> list[Path]:
+        return sorted((self.home / next(iter(os.listdir(self.home)))).glob("*.jsonl")) if self.home.exists() else []
+
+    def read(self) -> list[str]:
+        """The messages in the conversations, in order."""
+        out = []
+        for agent in self.door("SELECT id, path FROM agent"):
+            file = (self.home / agent["path"]).parent / f"{agent['id']}.jsonl"
+            while file:
+                rows = kit.rows(file)
+                new = {r["id"] for r in rows if r["type"] == "obs-input"}
+                out += [m for r in rows if r["type"] == "user" and r["uuid"] in new
+                        for m in re.findall(r"\bM\d+\b", json.dumps(r["message"]["content"]))]
+                on = [r["in"] for r in rows if r.get("in")]
+                file = file.with_name(f"{on[-1]}.jsonl") if on else None
+        return out
+
+    def told(self) -> str:
+        path = self.work / "sent.jsonl"
+        return "\n".join(json.loads(line)["text"] for line in path.read_text().splitlines()) if path.exists() else ""
+
+    def kill_core(self) -> None:
+        subprocess.run(["pkill", "-9", "-f", f"{os.environ['OBS_CORE']}.*--output-format"], capture_output=True) \
+            if False else [os.kill(a["running"], 9) for a in self.door("SELECT running FROM agent WHERE running > 0")
+                           if "obs-core" in os.path.realpath(f"/proc/{a['running']}/exe")]
+
+    def answered(self, *marks: int, timeout: float = 40) -> None:
+        self.until(lambda: all(re.search(rf"\bA{m}\b", self.told()) for m in marks), f"answers {marks}", timeout)
+
+    def settled(self, timeout: float = 40) -> None:
+        self.until(lambda: self.door("SELECT 1 FROM message") and not self.door(
+            "SELECT 1 FROM message WHERE state <> 'over' OR (shown = 0 AND read = 1)"), "all over and shown", timeout)
+
+    def exact(self) -> None:
+        for file in self.files():
+            assert not subprocess.run([os.environ["CORE_BIN"], "rebuild", str(file)], capture_output=True).returncode
+
+
+@pytest.fixture
+def lane(tmp_path):
+    one = Lane(tmp_path)
+    yield one
+    one.stop()
+    one.kill_core()
+    one.server.close()
+    for reserve in tmp_path.rglob(".obs-reserve"):
+        reserve.unlink()
+
+
+def test_talking(lane):
+    lane.start()
+    lane.say("M1 hello")
+    lane.answered(1)
+    lane.say("M2 SLOW")
+    lane.answered(2)
+    lane.settled()
+    assert lane.read() == ["M1", "M2"]
+    assert lane.told().count("A1") == lane.told().count("A2") == 1
+    assert lane.told().count("finished") == 2, lane.told()
+    lane.exact()
+
+
+def test_messages_while_it_works(lane):
+    lane.start()
+    lane.say("M1 SLOW")
+    lane.until(lambda: "M1" in lane.read(), "it began")
+    lane.say("M2 more")
+    lane.say("M3 and more")
+    lane.answered(1, 2, 3)
+    lane.settled()
+    assert lane.read() == ["M1", "M2", "M3"]
+
+
+def test_stop(lane):
+    lane.start()
+    lane.say("M1 STUCK")
+    lane.until(lambda: any(r["type"] == "obs-tool" for f in lane.files() for r in kit.rows(f)), "it works")
+    began = time.time()
+    lane.say("/stop")
+    lane.until(lambda: lane.door("SELECT 1 FROM message WHERE how = 'stopped'"), "stopped", 5)
+    assert time.time() - began < 4
+    lane.settled()
+    time.sleep(1)
+    asked = len(lane.server.asked)
+    lane.say("M2 next")
+    lane.answered(2)
+    lane.settled()
+    assert lane.read() == ["M1", "M2"] and len(lane.server.asked) == asked + 1
+
+
+def test_somebody_else_leaves_a_message(lane):
+    lane.start()
+    lane.say("M1 hello")
+    lane.answered(1)
+    lane.settled()
+    subprocess.run([os.environ["CORE_BIN"], "send", str(lane.files()[0]), "--from", "helper", "M2 from outside"],
+                   check=True, env={**os.environ, "HOME": str(lane.work / "home")})
+    lane.answered(2)
+    lane.settled()
+
+
+def test_planned_restart(lane):
+    lane.start()
+    lane.say("M1 SLOW")
+    lane.until(lambda: "M1" in lane.read(), "it began")
+    lane.kill()
+    lane.start()
+    lane.answered(1)
+    lane.settled()
+    assert lane.read() == ["M1"] and lane.told().count("A1") == 1
+
+
+@pytest.mark.parametrize("seed", range(int(os.environ.get("ROUNDS", 3))))
+def test_killed_at_any_moment(lane, seed):
+    """OBS, the core or both die while messages and stops come. Each message once, in order; each answer once."""
+    random.seed(seed)
+    lane.start()
+    marks = list(range(1, 13))
+    for mark in marks:
+        lane.say(f"M{mark}" + random.choice(["", " SLOW", ""]))
+        time.sleep(random.random() * 0.8)
+        dice = random.random()
+        if dice < 0.35:
+            lane.kill()
+        if dice < 0.15 or dice > 0.85:
+            lane.kill_core()
+        if dice < 0.35:
+            time.sleep(random.random() * 0.5)
+            lane.start()
+    lane.until(lambda: set(lane.read()) == {f"M{m}" for m in marks}, "all read", 60)
+    lane.settled(60)
+    assert lane.read() == [f"M{m}" for m in marks]
+    lane.answered(*marks)
+    time.sleep(1)
+    told = lane.told()
+    twice = [m for m in marks if len(re.findall(rf"\bA{m}\b", told)) > 1]
+    assert len(twice) <= 1, (twice, told)  # Telegram had it, and OBS died before it heard so
+    lane.exact()

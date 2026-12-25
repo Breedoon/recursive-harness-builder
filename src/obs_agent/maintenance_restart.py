@@ -458,6 +458,13 @@ def split_resume_order(entries: list[ResumeEntry]) -> tuple[list[ResumeEntry], l
 # survive a restart only because they live in effort-pins.json and are derived
 # from the conversation itself. A break is silent: no error, the API just re-bills the whole conversation.
 # Live check: scripts/cache_regression.py resume_new_proc queued_resume ws_resume (docs/cache-proxy-safety.md).
+def is_resume_note(text: str) -> bool:
+    """A resume note without a request in it. Agents on the new core aren't told of restarts: they go on
+    where their file ends (obs-137.8)."""
+    return text.startswith(("(System: OBS restarted unexpectedly", "(System: OBS was shut down with auto-resume",
+                            "(System: OBS was restarted for maintenance")) and "The original request" not in text
+
+
 def build_resume_prompt(
     *,
     requested_at: float,

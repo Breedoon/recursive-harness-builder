@@ -132,6 +132,9 @@ class Outbox:
         # messages. Store the author with the original durable receipt.
         if "receipt_sender" not in {r[1] for r in self.db.execute("PRAGMA table_info(telegram_outbox)")}:
             self.db.execute("ALTER TABLE telegram_outbox ADD COLUMN receipt_sender INTEGER")
+        if "key" not in {r[1] for r in self.db.execute("PRAGMA table_info(telegram_outbox)")}:
+            self.db.execute("ALTER TABLE telegram_outbox ADD COLUMN key TEXT")
+        self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS telegram_key ON telegram_outbox(key) WHERE key IS NOT NULL")
         # Legacy urgent=1 remains ahead of background rows. A new input gets
         # a higher generation. Re-entering its runner must not refresh its rank.
         self.generation = self.db.execute(
@@ -224,13 +227,19 @@ class Outbox:
                     retries=row[2] or 0, projecting=row[3] or 0, failed=failed,
                     retract_pending=cleanup + len(self.unsaved_retractions), retract_failed=rejected)
 
-    def put(self, route, body, mode, silent, reply, *, system=False, binding=None):
+    REFUSED = '(Telegram refused this part of the answer. The agent still has it in its conversation.)'
+
+    def put(self, route, body, mode, silent, reply, *, system=False, binding=None, key=None):
+        """``key``: what this is made from, for an agent on the new core. It stays after sending, so that
+        what OBS reads again after a crash isn't sent again (obs-137.8)."""
         session, uuid, role = binding or (None, None, None)
+        if key and (there := self.db.execute('SELECT seq FROM telegram_outbox WHERE key=?', (key,)).fetchone()):
+            return Ticket(-there[0])
         result = self.db.execute('''INSERT INTO telegram_outbox
-            (chat,topic,created,body,mode,silent,reply,urgent,system,session,uuid,role)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
+            (chat,topic,created,body,mode,silent,reply,urgent,system,session,uuid,role,key)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''',
             (route.chat_id, route.thread_id or 0, time.time(), body, mode, silent, reply,
-             self.focus.get(route, 0), system, session, uuid, role))
+             self.focus.get(route, 0), system, session, uuid, role, key))
         self.wake.set()
         return Ticket(-result.lastrowid)
 
@@ -1056,6 +1065,11 @@ class Outbox:
                 due = time.time() + self.MISSING_PEER_GRACE if defer else 0
                 self.db.execute("UPDATE telegram_outbox SET tried=tried||?||',',due=? WHERE seq=?",
                                 (str(sender), due, seq))
+            elif row['key'] and (row['mode'] or row['body'] != self.REFUSED):
+                # Part of an answer: "finished" must not appear without it (obs-137.8).
+                plain = html.unescape(re.sub(r'<[^>]+>', '', row['body'])) if row['mode'] else self.REFUSED
+                self.db.execute('UPDATE telegram_outbox SET mode=NULL,body=? WHERE seq=?', (plain, seq))
+                logger.error('outbox rejected part of an answer seq=%d route=%s error=%s', seq, route, exc)
             else:
                 self.db.execute('UPDATE telegram_outbox SET failed=? WHERE seq=?', (type(exc).__name__, seq))
                 logger.error('outbox rejected seq=%d route=%s error=%s', seq, route, type(exc).__name__)

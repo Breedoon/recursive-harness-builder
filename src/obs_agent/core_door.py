@@ -234,13 +234,19 @@ class Door:
 
         self.step(work)
 
-    def stop_old(self, seconds: float) -> list[str]:
+    def has_messages(self, agent: str) -> bool:
+        return self.step(lambda db: db.execute("SELECT 1 FROM message WHERE agent = ?", (agent,)).fetchone(),
+                         write=False) is not None
+
+    def stop_old(self, seconds: float, keep: set[str | None]) -> list[str]:
         """After a crash: turns of OBS's agents in which nothing happened for this long are stopped
         instead of started again."""
         def work(db: sqlite3.Connection) -> list[str]:
             old = []
             for row in db.execute("SELECT id, path, running FROM agent WHERE by = 'obs' AND id IN "
-                                  "(SELECT agent FROM message WHERE state <> 'over')").fetchall():
+                                  "(SELECT agent FROM message WHERE state = 'open')").fetchall():
+                if Path(row["path"]).stem in keep:
+                    continue
                 newest = db.execute("SELECT max(came) FROM message WHERE agent = ?", (row["id"],)).fetchone()[0]
                 at = datetime.fromisoformat(newest.replace("Z", "+00:00")).timestamp()
                 try:
@@ -272,6 +278,12 @@ class Door:
                             [dict(row) for row in ended])
 
         return self.step(work, write=False)
+
+    def last_answer(self, agent: str) -> str | None:
+        row = self.step(lambda db: db.execute(
+            "SELECT answer FROM message WHERE agent = ? AND state = 'over' AND goes <> 'work' ORDER BY ended DESC "
+            "LIMIT 1", (agent,)).fetchone(), write=False)
+        return row["answer"] if row else None
 
     def shown(self, agent: str, at: str, to: int, ids: list[str]) -> None:
         """OBS's outbox has everything up to here, on disk."""

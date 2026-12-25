@@ -648,6 +648,7 @@ class SessionManager:
 
     def _build_options(self) -> ClaudeAgentOptions:
         """Build the options, then apply the per-route CLI runtime selection."""
+        session = self._session_id
         options = self._build_base_options()
         before = options.cli_path
         try:
@@ -659,6 +660,11 @@ class SessionManager:
             self._pending_cli_runtime = None
             self.cli_runtime = cli_runtime.BUNDLED_RUNTIME
             cli_runtime.warn_fallback(exc)
+        from obs_agent.core_door import is_core_binary
+
+        if session and is_core_binary(options.cli_path):
+            # The core knows an agent by its session, also before there's a word in its file (obs-137.8).
+            self._session_id = options.resume = session
         if _event_tap.enabled():
             from obs_agent.config import is_claude_model, resolve_model_context
 

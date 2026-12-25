@@ -1,0 +1,465 @@
+"""Turns of an agent on the new core (obs-137.8).
+
+``ConversationRunner`` is for today's binary. An agent on the core gets this one: it leaves messages in
+the door's database, starts the process if none runs, and gives the rows of the conversation file as the
+same events. A turn is over when the database says that its messages are. Nothing here guesses, repeats a
+prompt or asks an agent to go on: the core goes on where the file ends.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import dataclasses
+import logging
+import os
+import subprocess
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, AsyncIterator
+
+from obs_agent import core_door
+from obs_agent.prompt import build_entry_file_context_message
+from obs_agent.core_door import Door, DoorClosed, Message, message_id
+from obs_agent.events import StatusEvent, summarize_tool_use
+from obs_agent.queueing import QueuedMessage, coerce_queued_message, first_routing_group, queued_texts
+from obs_agent.runner import DoneEvent, ResponseEndEvent, TextEvent, TurnEndEvent, _drain_queue
+
+if TYPE_CHECKING:
+    from obs_agent.session import SessionManager
+
+logger = logging.getLogger("obs_agent.core_runner")
+
+LOOK_SECONDS = 0.1
+MOST_STARTS = 4  # in a row without a new row; then Daniel sees why
+
+_doors: dict[Path, Door] = {}
+
+
+def door() -> Door:
+    home = core_door._projects_root(None)
+    if home not in _doors:
+        _doors[home] = Door(home)
+    return _doors[home]
+
+
+def core_of(sessions: SessionManager) -> str | None:
+    """The binary of the core, if this agent's next process is one."""
+    from obs_agent import cli_runtime
+
+    state_db = sessions.config.telegram_state_db_path
+    canary = cli_runtime.load_canary(cli_runtime.canary_path(state_db))
+    record = cli_runtime.get_record(cli_runtime.runtime_db_path(state_db), sessions.session_id)
+    paths = canary.cli_path, record and record.cli_path
+    if not any(map(core_door.is_core_binary, paths)):
+        return None  # today's OBS, without a second look
+    path = sessions.create_options().cli_path
+    return str(path) if core_door.is_core_binary(path) else None
+
+
+def as_message(item: QueuedMessage, chat: int | None, *, timer: str | None = None) -> Message:
+    if item.telegram_message_id is not None and item.is_human:
+        id = message_id("telegram", chat, item.telegram_message_id)
+        sender = {"person": "Telegram"}
+    elif item.callback_id:
+        id, sender = message_id("callback", item.callback_id), {"obs": "a child's task"}
+    elif item.inbox_key:
+        id, sender = message_id("inbox", *item.inbox_key), {"obs": f"{item.inbox_key[1]}'s inbox"}
+    else:
+        id = message_id("obs", os.urandom(16).hex())
+        sender = {"person": "Telegram"} if item.direct_human else {"timer": timer} if timer else {"obs": "a notice"}
+    return Message(id=id, text=item.text, sender=sender)
+
+
+def _known_core() -> str | None:
+    from obs_agent import cli_runtime
+
+    return next((str(p) for p in cli_runtime.known_cli_paths() if core_door.is_core_binary(p)), None)
+
+
+def knows(sessions: SessionManager) -> bool:
+    """Whether the door has this agent's messages, also if its file has no word yet."""
+    if not sessions.session_id or not door().exists():
+        return False
+    agent = door().agent(Door.path_of(sessions.config.vault_path, sessions.session_id))
+    return agent is not None and door().has_messages(agent)
+
+
+def begins(seconds: float, keep: set[str | None]) -> None:
+    """Once when OBS starts: old turns are stopped, and somebody watches the times of the agents that
+    aren't OBS's."""
+    old = door().stop_old(seconds, keep)
+    if old:
+        logger.warning("[core] stopped turns from before the restart that were too old: %s", old)
+    core = _known_core()
+    if core:
+        subprocess.Popen([core, "wake", str(door().home)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def report_damage() -> None:
+    """The database was damaged and is filled again. What was open or waiting is named in a list, and
+    somebody has to look at it: nothing of it runs by itself."""
+    named = door().home / "door.mend.txt"
+    if named.exists() and not (door().home / "door.damaged").exists():
+        aside = named.with_name(f"door.mend-{core_door.now().replace(':', '')}.txt")
+        named.rename(aside)
+        logger.error("[core] ALERT: the door's database was damaged. What was open or waiting then: %s", aside)
+
+
+async def stop(states: list[Any], by: str = "Telegram") -> list[Any]:
+    """Stops these routes' agents in one step. Gives back those that aren't on the core."""
+    ours, first, others = [], {}, []
+    if not door().exists():
+        return states
+    for state in states:
+        session = state.session_id
+        path = Door.path_of(state.session_manager.config.vault_path, session) if session else ""
+        agent = await asyncio.to_thread(door().agent, path) if session else None
+        if agent is None:
+            others.append(state)
+            continue
+        ours.append(agent)
+        # What OBS still had came before the stop.
+        queue = list(state.pending_messages) + _drain_queue(state.hook_state.message_queue)
+        state.pending_messages = []
+        first[agent] = [as_message(coerce_queued_message(m), state.route.chat_id) for m in queue]
+    if ours:
+        await asyncio.to_thread(door().stop, ours, {"person": by}, first)
+    return others
+
+
+class CoreRunner:
+    """The same face as ConversationRunner."""
+
+    core = True
+
+    def __init__(self, session_manager: SessionManager, hook_state: Any, *, core: str, chat: int | None,
+                 pending_messages: list[QueuedMessage | str] | None = None, trigger: QueuedMessage | None = None,
+                 timer: str | None = None, taken=None) -> None:
+        self._sessions = session_manager
+        self._hooks = hook_state
+        self._core = core
+        self._chat = chat
+        self._pending = [coerce_queued_message(m) for m in pending_messages or []]
+        self._trigger = trigger
+        self._timer = timer
+        self._taken = taken or (lambda ids: None)
+        self._items: dict[str, QueuedMessage] = {}
+        self._own: str | None = None
+        self._agent = ""
+        self._first: str | None = None
+        self._said: asyncio.Queue[str] = asyncio.Queue()  # what the process says that isn't in the file
+        self._starts = 0
+        self._seq = 0
+        self.again = False  # a run that OBS's restart cut off
+        self.note = ""  # goes in front of the first message if there's no text of its own
+
+    @property
+    def remaining_pending(self) -> list[QueuedMessage]:
+        return self._pending
+
+    async def prepare(self) -> None:
+        """Knows the agent before anything else: a new one gets its id here."""
+        sessions, cwd = self._sessions, self._sessions.config.vault_path
+        if not door().exists():
+            await asyncio.to_thread(door().make, self._core)
+        if not sessions.session_id:
+            sessions.set_session_id(message_id("session", os.urandom(16).hex()))
+        path = Door.path_of(cwd, sessions.session_id)
+        file = door().home / path
+        if file.exists() and not core_door.is_core_file(file):
+            path = await asyncio.to_thread(self._take_over, file)
+            sessions.set_session_id(Path(path).stem)
+        self._agent = await asyncio.to_thread(door().ensure, path)
+        if not file.exists() and sessions._should_inject_entry_file_context(sessions.session_id):
+            self._first = build_entry_file_context_message(sessions.config)
+
+    def _take_over(self, old: Path) -> str:
+        """A conversation of today's binary becomes one of the core's: a new session, the old file stays."""
+        from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+        from obs_agent.cli_runtime import inherit_record
+
+        async def nothing():
+            return
+            yield
+
+        options = self._sessions.create_options()
+        flags = SubprocessCLITransport(prompt=nothing(), options=options)._build_command()[1:]
+        new = old.with_name(f"{message_id('taken over', old.stem)}.jsonl")
+        if not new.exists():
+            done = subprocess.run([self._core, "take-over", str(old), str(new), *flags],
+                                  cwd=options.cwd, env={**os.environ, **(options.env or {})},
+                                  capture_output=True, text=True, timeout=300)
+            if done.returncode:
+                raise RuntimeError(f"the core can't take over {old.stem}: {done.stderr[-300:]}")
+        inherit_record(old.stem, new.stem)
+        logger.info("[core] took over session=%s as %s", old.stem, new.stem)
+        return f"{old.parent.name}/{new.name}"
+
+    # --- a run
+
+    async def run(self, text: str) -> AsyncIterator[Any]:
+        """Leaves the messages and follows the agent until nothing waits or is open. Without a text of
+        its own and without messages it only follows."""
+        await self._leave(text)
+        if self._hooks.interrupt_requested:
+            # Pressed while the agent wasn't known yet.
+            await asyncio.to_thread(door().stop, [self._agent], {"person": "Telegram"})
+        at: str | None = None
+        to, noted, held, waits = 0, None, None, None
+        late: dict[str, int] = {}
+        while True:
+            try:
+                await self._leave()
+                now = await asyncio.to_thread(door().standing, self._agent)
+                if at is None:
+                    at, to = now.shown_in or self._begins(now.path), now.shown_to
+                    if self.again and not now.open and not now.ended:
+                        async for event in self._last_answer(now.path):
+                            yield event
+                new = await asyncio.to_thread(core_door.read_rows, door().home, at, to)
+                if {i for _, _, r in new.rows if r.get("type") == "obs-turn" for i in r["ids"]} - {
+                        e["id"] for e in now.ended}:
+                    # It ended after we asked. The database knew it before the file.
+                    now = await asyncio.to_thread(door().standing, self._agent)
+            except DoorClosed as exc:
+                # Nothing is shown or started until it's filled again.
+                if waits != str(exc):
+                    waits = str(exc)
+                    logger.warning("[core] waiting agent=%s: %s", self._agent, exc)
+                    yield StatusEvent("status", f"waiting: {exc}")
+                await self._pause(2)
+                continue
+            ended = {e["id"]: e for e in now.ended}
+            over: list[str] = []
+            for file, start, row in new.rows:
+                self._starts = 0
+                if Path(file).stem != self._sessions.session_id:
+                    self._moves(Path(file).stem)
+                kind = row.get("type")
+                if kind == "obs-turn":
+                    held = None
+                    ids = [i for i in row["ids"] if i in ended]
+                    over += ids
+                    async for event in self._ends([ended.pop(i) for i in ids]):
+                        yield event
+                    continue
+                if kind == "assistant" and any(b.get("type") == "text" for b in self._blocks(row)):
+                    # Telegram's side keeps a text back until it knows whether it's the answer.
+                    held = (file, start)
+                async for event in self._shows(kind, row):
+                    yield event
+            at, to = new.at, new.to
+            for id, one in ended.items():
+                # Over, and the file doesn't say so: it was stopped before anybody read it, or the
+                # process died just then.
+                late[id] = late.get(id, 0) + 1
+                if one["goes"] == "work" or not one["read"]:
+                    over.append(id)
+                    if one["how"] == "stopped" and one["goes"] != "work":
+                        self._hooks.interrupt_requested = True
+                elif late[id] > 5 and not core_door.process_runs(now.running):
+                    held = None
+                    over.append(id)
+                    async for event in self._ends([one]):
+                        yield event
+            done = not now.open and not new.rows and len(over) == len(ended)
+            if done and held:
+                held = None
+                yield ResponseEndEvent()
+            if over or (held or (at, to)) != noted:
+                # Whoever got the events has put them into the outbox by now.
+                noted = held or (at, to)
+                await asyncio.to_thread(door().shown, self._agent, *noted, over)
+            while not self._said.empty():
+                yield StatusEvent("status", self._said.get_nowait())
+            if done:
+                break
+            if not new.rows:
+                if now.open:
+                    async for event in self._runs(now):
+                        yield event
+                await self._pause(LOOK_SECONDS)
+        self._sessions.touch()
+        yield DoneEvent()
+
+    def _begins(self, path: str) -> str:
+        return f"{Path(path).parent}/{self._agent}.jsonl"
+
+    async def _last_answer(self, path: str) -> AsyncIterator[Any]:
+        """It was over before OBS died, and whoever waits for this run hasn't heard. What's in the
+        outbox already isn't sent again."""
+        answer = await asyncio.to_thread(door().last_answer, self._agent)
+        rows = await asyncio.to_thread(core_door.read_rows, door().home, path, 0) if answer else None
+        for _, _, row in rows.rows if rows else []:
+            if row.get("uuid") == answer:
+                async for event in self._shows(row.get("type"), row):
+                    yield event
+                yield ResponseEndEvent()
+
+    async def _leave(self, text: str | None = None) -> None:
+        """Puts what OBS has for this agent into the database."""
+        items = _drain_queue(self._hooks.message_queue)
+        self._pending += [coerce_queued_message(m) for m in items]
+        group, rest = first_routing_group(self._pending)
+        if text is None and self._pending and self._pending[0].reply_to_message_id is not None:
+            # A reply may go on from an earlier place. Whoever calls us decides that, after this run.
+            return
+        messages = []
+        for item in group:
+            message = as_message(item, self._chat, timer=self._timer)
+            self._items[message.id] = item
+            messages.append(message)
+        if text:
+            own = self._trigger or QueuedMessage(text=text)
+            message = as_message(dataclasses.replace(own, text=text), self._chat, timer=self._timer)
+            self._own = message.id
+            self._items[message.id] = own
+            messages.append(message)
+        if not messages:
+            return
+        if self.note and not text:
+            messages[0].text = f"{self.note}\n\n{messages[0].text}"
+        self.note = ""
+        messages[0].first, self._first = self._first, None
+        await asyncio.to_thread(door().put, self._agent, messages)
+        self._pending = rest
+        self._taken([i.telegram_message_id for i in [*group, *([self._trigger] if text and self._trigger else [])]
+                     if i.telegram_message_id is not None])
+
+    async def _pause(self, seconds: float) -> None:
+        """Or until OBS gets another message for this agent."""
+        if self._hooks.message_queue.empty():
+            self._hooks.inbound_queued.clear()
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._hooks.inbound_queued.wait(), seconds)
+
+    # --- its process
+
+    async def _runs(self, now: core_door.Standing) -> AsyncIterator[Any]:
+        if alive(self._sessions):
+            return
+        if core_door.process_runs(now.running):
+            # Left over from an OBS that died. It ends after its running call, and the next one goes on.
+            if self._starts == 0:
+                self._starts = 1
+                yield StatusEvent("status", "waiting: an earlier process is finishing")
+            return
+        if self._starts:
+            await asyncio.sleep(min(2 ** (self._starts - 1), 8))
+        if self._starts >= MOST_STARTS:
+            raise RuntimeError(f"the core ended {self._starts} times without doing anything; its log is in OBS's")
+        self._starts += 1
+        await start(self._sessions, self._said)
+
+    def _moves(self, session: str) -> None:
+        """The agent goes on in a new session."""
+        from obs_agent.cli_runtime import inherit_record
+
+        old = self._sessions.session_id
+        inherit_record(old, session)
+        self._sessions.set_session_id(session)
+        logger.info("[core] agent=%s goes on in a new session %s after %s", self._agent, session, old)
+
+    # --- rows as events
+
+    @staticmethod
+    def _blocks(row: dict) -> list[dict]:
+        content = (row.get("message") or {}).get("content")
+        return content if isinstance(content, list) else [{"type": "text", "text": content}] if content else []
+
+    async def _shows(self, kind: str | None, row: dict) -> AsyncIterator[Any]:
+        if kind == "obs-input":
+            item = self._items.pop(row.get("id") or "", None)
+            if row.get("id") == self._own:
+                return
+            items = [item] if item else []
+            yield StatusEvent(
+                "queue_delivered", "queued message delivered", count=1, messages=queued_texts(items),
+                direct_human="person" in (row.get("from") or {}) if isinstance(row.get("from"), dict) else False,
+                teammates=tuple(i.teammate for i in items if i.teammate is not None),
+                callback_ids=tuple(i.callback_id for i in items if i.callback_id),
+            )
+        elif kind == "assistant":
+            message = row["message"]
+            usage = message.get("usage")
+            if isinstance(usage, dict):
+                self._hooks.last_result_data = {
+                    "session_id": self._sessions.session_id, "num_turns": None, "total_cost_usd": None,
+                    "duration_ms": None,
+                    "usage": {k: usage.get(k) for k in ("input_tokens", "output_tokens",
+                                                        "cache_creation_input_tokens", "cache_read_input_tokens")},
+                }
+            self._seq += 1
+            said = False
+            for block in self._blocks(row):
+                if block.get("type") == "tool_use":
+                    yield StatusEvent("tool_use", summarize_tool_use(block.get("name", ""), block.get("input") or {}))
+                elif block.get("type") == "thinking":
+                    yield StatusEvent("thinking", (block.get("thinking") or "").strip() or "thinking...")
+                elif block.get("type") == "text":
+                    said = True
+                    yield TextEvent(text=block["text"], role="assistant", msg_seq=self._seq)
+            yield TurnEndEvent(jsonl_uuid=row.get("uuid"), message_role="assistant", has_text=said)
+        elif kind == "user":
+            yield TurnEndEvent(jsonl_uuid=row.get("uuid"), message_role="user", has_text=False)
+        elif kind == "obs-state" and row.get("state") == "waiting":
+            yield StatusEvent("status", f"waiting: {row.get('why') or 'no reason given'}")
+        elif kind == "obs-alert":
+            logger.warning("[core] agent=%s says: %s", self._agent, row.get("what"))
+
+    async def _ends(self, ended: list[dict]) -> AsyncIterator[Any]:
+        hows = {e["how"] for e in ended if e["goes"] != "work"}
+        why = next((e["why"] for e in ended if e["why"]), None)
+        if "failed" in hows:
+            yield TurnEndEvent(jsonl_uuid=None, message_role=None, has_text=False, is_error=True,
+                               error_text=f"error: {why or 'the turn failed'}")
+        if "stopped" in hows:
+            self._hooks.interrupt_requested = True
+        if "nothing" in hows:
+            yield StatusEvent("status", "it ended without a text")
+        if "dropped" in hows:
+            yield StatusEvent("status", f"a message was held back: {why or 'by a hook'}")
+        if hows - {"dropped"}:
+            yield ResponseEndEvent()
+
+
+def alive(sessions: SessionManager) -> bool:
+    process = getattr(getattr(sessions._client, "_transport", None), "_process", None)
+    return process is not None and process.returncode is None
+
+
+async def start(sessions: SessionManager, said: asyncio.Queue[str] | None = None) -> None:
+    """Starts the process of an agent of the core. It ends by itself when nothing is left to do."""
+    if alive(sessions):
+        return
+    await _gives_back(sessions, sessions._client)
+    client = await sessions.get_client()
+    sessions._entry_file_context_pending = False  # it's in the first message
+
+    async def listens() -> None:
+        # Only its tools and hooks go over this line, and the client answers those. Read it, so that it
+        # never fills up, and give back the client's place when the process has ended.
+        try:
+            async for message in client.receive_messages():
+                data = getattr(message, "data", None) or {}
+                if said is not None and data.get("status") == "waiting":
+                    said.put_nowait(f"waiting: {data.get('summary')}")
+        except Exception as exc:
+            logger.warning("[core] process of session=%s ended: %s", sessions.session_id, exc)
+        await _gives_back(sessions, client)
+
+    task = asyncio.create_task(listens())
+    _listening.add(task)
+    task.add_done_callback(_listening.discard)
+
+
+async def _gives_back(sessions: SessionManager, client: Any) -> None:
+    """Closes our side of a process that has ended, unless there's a new one already."""
+    async with sessions._lock:
+        if client is not None and sessions._client is client:
+            await sessions._disconnect_unlocked()
+
+
+_listening: set[asyncio.Task] = set()

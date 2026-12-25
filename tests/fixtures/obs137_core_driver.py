@@ -1,0 +1,46 @@
+"""obs-137.8: the runtime of obs145_kill_driver.py with an agent on the new core instead of a fake runner.
+
+Real besides what's real there: the core's process, its database, the runner and the outbox.
+Run as: python obs137_core_driver.py <workdir>, with CORE_BIN (the binary) and OBS_CORE_ADDRESS (the model).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import obs145_kill_driver as driver  # noqa: E402
+
+from obs_agent import core_runner  # noqa: E402
+from obs_agent.config import OBSConfig  # noqa: E402
+from obs_agent.session import SessionManager  # noqa: E402
+
+tg, WORK = driver.tg, driver.WORK
+
+
+async def main() -> None:
+    driver.HTTPXRequest.do_request = driver.do_request
+    SessionManager._apply_cli_runtime = lambda self, options: setattr(options, "cli_path", os.environ["CORE_BIN"])
+    core_runner.core_of = lambda sessions: os.environ["CORE_BIN"]
+    core_runner._known_core = lambda: os.environ["CORE_BIN"]
+    tg._start_orphan_cli_reaper = lambda *a, **k: None
+    driver.telegram_ingest.TelegramInboundNormalizer.normalize_update = driver.normalize_update
+    driver.telegram_ingest.TelegramInboundNormalizer.normalize_media_group = driver.normalize_media_group
+    vault = WORK / "vault"
+    (vault / ".claude").mkdir(parents=True, exist_ok=True)
+    (vault / "CLAUDE.md").write_text("A vault for tests.\n")
+    config = OBSConfig(
+        vault_path=vault, model="opus", telegram_allowed_user_ids=[1000], telegram_bot_token="111:test",
+        telegram_state_db_path=WORK / "state" / "telegram-state.sqlite3", telegram_temp_root=WORK / "tmp",
+        new_session_effort_level=None,
+    )
+    (WORK / "ready").write_text(str(os.getpid()))
+    await tg._run_telegram_bot_once(config)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
