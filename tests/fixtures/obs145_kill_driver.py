@@ -84,6 +84,10 @@ class Runner:
         texts = [item.text for item in batch] + [user_message]
         if os.environ.get("CRASH_ON") and os.environ["CRASH_ON"] in "\n".join(texts):
             os.kill(os.getpid(), signal.SIGKILL)
+        if os.environ.get("SLOW_START"):  # the CLI is still connecting
+            await asyncio.sleep(3600)
+        if "M-FAILS" in user_message:
+            raise RuntimeError("the turn fails before the backend has it")
         self.give(texts, batch)
         del self.pending[: len(batch)]
         if "SLOW" in user_message and "crashed" not in user_message and "restart" not in user_message.split("<telegram")[0]:
