@@ -1048,7 +1048,7 @@ async def sc_effort_switch(args):
 
     def post(messages, effort):
         body = {"model": "claude-sonnet-5-6", "max_tokens": 16000,
-                "thinking": {"type": "adaptive", "display": "summarized"},
+                "thinking": {"type": "enabled", "budget_tokens": 8000},
                 "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
                 "metadata": {"user_id": f"user_probe_account__session_{sid}"}, "messages": messages}
         if effort:

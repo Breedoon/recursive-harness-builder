@@ -959,13 +959,13 @@ MID_EFFORT_BETA = "mid-conversation-output-config-2026-07-01"
 MID_EFFORT_MODEL_PREFIXES = tuple(
     p.strip() for p in os.environ.get(
         "CACHE_PROXY_MID_EFFORT_MODELS",
-        "claude-opus-5,claude-sonnet-5,claude-fable-5-1,claude-mythos-5-1,claude-fable-5-2,claude-mythos-5-2",
+        "claude-opus-5,claude-sonnet-5-5,claude-sonnet-5-6,claude-fable-5-1,claude-mythos-5-1,claude-fable-5-2,claude-mythos-5-2",
     ).split(",") if p.strip()
 )
-# Added 2026-12-25 (obs-145; 5.5 and 5.6 probed live). Their running conversations
+# Added 2026-12-25 (obs-145; probed live). Their running conversations
 # were cached with their own top-level effort, so one first seen mid-way keeps
 # what it sends as its base instead of the default.
-MID_EFFORT_KEEPS_FIRST_SEEN = ("claude-sonnet-5",)
+MID_EFFORT_KEEPS_FIRST_SEEN = ("claude-sonnet-5-5", "claude-sonnet-5-6")  # 5.0 answers 400
 EFFORT_PIN_FILE = os.path.join(LOG_DIR, "effort-pins.json")
 EFFORT_PIN_TTL = 30 * 86400
 EFFORT_PIN_MAX = 200_000
