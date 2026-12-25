@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sys
 import time
@@ -32,6 +33,7 @@ async def do_request(self, url, method, request_data=None, *args, **kwargs):
     """Topics for children too, and what's sent with its topic."""
     params = dict(request_data.parameters) if request_data is not None else {}
     if url.endswith("/createForumTopic"):
+        await asyncio.sleep(float(os.environ.get("SLOW_TOPICS", 0)))
         driver.log("topics.jsonl", title=params.get("name"))
         number = 1000 + len((WORK / "topics.jsonl").read_text().splitlines())
         return 200, json.dumps({"ok": True, "result": {
@@ -52,6 +54,7 @@ async def _nothing(*a, **k) -> None:
 
 async def main() -> None:
     quick(telegram_outbox)
+    logging.basicConfig(level=os.environ.get("CORE_LOG", "WARNING"), format="%(asctime)s %(message)s")
     driver.HTTPXRequest.do_request = do_request
     SessionManager._apply_cli_runtime = lambda self, options: setattr(options, "cli_path", os.environ["CORE_BIN"])
     core_runner.core_of = lambda sessions: os.environ["CORE_BIN"]

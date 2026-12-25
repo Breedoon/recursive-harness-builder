@@ -3685,6 +3685,13 @@ class TelegramBot:
             crash, crash_reason = _maint.consume_marker(self._crash_snapshot_path(), max_age_seconds=max_age)
             if crash is None and crash_reason != "no_marker":
                 logger.warning("[crash_resume] snapshot ignored reason=%s", crash_reason)
+        resumed = marker or crash
+        core_entries = self._core_begins(resumed.entries if resumed is not None else [], None if killswitch else max_age)
+        if core_entries:
+            if resumed is None:
+                resumed = crash = _maint.ResumeMarker(requested_at=time.time(), source="core", entries=[],
+                                                      reset_sequence=self._reset_sequence())
+            resumed.entries.extend(core_entries)
         if marker is not None:
             if crash is not None:
                 logger.warning(
@@ -4526,6 +4533,7 @@ class TelegramBot:
             self._maintenance_marker_path().unlink(missing_ok=True)
         else:
             _maint.discard_resume_markers(self._state_dir())
+            core_runner.nothing_resumes()
         self.discard_crash_snapshot_for_kill_switch()
         # The host recovery timer respects this latch. The wrapper clears it
         # on its next explicit start or boot autostart, not on stop.
@@ -4589,6 +4597,7 @@ class TelegramBot:
         self._maintenance_restart_requested = True
         _maint.discard_resume_markers(self._state_dir())
         self.discard_crash_snapshot_for_kill_switch()
+        await asyncio.to_thread(core_runner.nothing_resumes)
         logger.warning("[plain_restart] requested source=%s; nothing will be resumed", source)
         try:
             await self._send_before_exit(
@@ -16119,6 +16128,28 @@ class TelegramBot:
                 lambda done, route=state.route: self._on_background_delivery_done(route, done)
             )
 
+    def _core_begins(self, entries: list[_maint.ResumeEntry], seconds: float | None) -> list[_maint.ResumeEntry]:
+        """obs-137.8: once at OBS's start. Old turns on the core are stopped, and the others go on whatever
+        the snapshot says. So a child that OBS had just launched isn't one that was cut off."""
+        door = core_runner.door()
+        try:
+            if door.damaged() or not door.exists():
+                return []
+            core_runner.begins(seconds, {e.session_id for e in entries})
+            self._core_started = True
+            due = door.due()
+        except core_door.DoorClosed as exc:
+            logger.warning("[core] nothing is resumed yet: %s", exc)
+            return []
+        there = {(e.chat_id, e.thread_id) for e in entries}
+        return [
+            _maint.ResumeEntry(r.child_route.chat_id, r.child_route.thread_id, r.child_session_id, task_id=r.task_id,
+                               team_name=r.team_name, agent_name=r.agent_name)
+            for r in self._fork_tasks_by_id.values()
+            if r.callback_owed and r.error == _RESTART_INTERRUPTED_ERROR and due.get(r.child_session_id or "") == "turn"
+            and (r.child_route.chat_id, r.child_route.thread_id) not in there
+        ]
+
     async def _due_on_core(self) -> dict[str, str]:
         """What agents on the new core need from OBS, by session (obs-137.8). One look for all of them."""
         door = core_runner.door()
@@ -19021,6 +19052,7 @@ class TelegramBot:
             prompt_file=prompt_file,
             prompt_file_content=prompt_file_content,
         )
+        launched_by = await core_runner.launches(state.session_manager)  # obs-137.8
         created = await self._create_child_fork_topic(
             parent_state=state,
             bot=state.last_bot,
@@ -19056,6 +19088,8 @@ class TelegramBot:
                 f"child topic {child_route.thread_id} was lost during launch "
                 "(Telegram reported it missing); nothing was started, launch again"
             )
+        await core_runner.may_launch(launched_by)
+        self._get_state(child_route, create=False).session_manager.launched_by = launched_by
         child_service_message_id: int | None = created["child_service_message_id"]
         child_link: str | None = created["child_link"]
         team_name = str(created.get("team_name") or team_name or "").strip() or None

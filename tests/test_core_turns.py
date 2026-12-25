@@ -312,6 +312,37 @@ def test_stop_tree(lane):
     assert not lane.cores() and lane.read() == ["M1", "M5"]
 
 
+def test_restart_without_resuming(lane):
+    lane.start()
+    lane.say("M1 STUCK")
+    lane.until(lambda: any(r["type"] == "obs-tool" for f in lane.files() for r in kit.rows(f)), "it works")
+    lane.say("/restart plain")
+    lane.process.wait(20)
+    lane.start()
+    lane.settled()
+    time.sleep(2)
+    assert [r["how"] for r in lane.door("SELECT how FROM message WHERE goes <> 'work'")] == ["stopped"]
+    asked = len(lane.server.asked)
+    lane.say("M2 next")
+    lane.answered(2)
+    assert len(lane.server.asked) == asked + 1
+
+
+def test_launch_after_a_stop(lane):
+    """The topic for the child takes a while, and the turn is stopped meanwhile: no child, not even when the
+    next message is being worked on by then."""
+    lane.start(SLOW_TOPICS="3")
+    lane.say("M1 LAUNCH M5 child")
+    lane.until(lambda: any(r["type"] == "obs-tool" for f in lane.files() for r in kit.rows(f)), "it launches")
+    time.sleep(0.5)
+    lane.say("/stop")
+    lane.until(lambda: lane.door("SELECT 1 FROM message WHERE how = 'stopped'"), "stopped", 5)
+    lane.say("M2 SLOW")
+    lane.answered(2)
+    time.sleep(4)
+    assert lane.read() == ["M1", "M5", "M2"] and len(lane.door("SELECT 1 FROM agent")) == 1
+
+
 @pytest.mark.parametrize("seed", range(int(os.environ.get("ROUNDS", 3))))
 def test_killed_at_any_moment(lane, seed):
     """OBS, the core or both die while messages and stops come. Each message once, in order; each answer once."""

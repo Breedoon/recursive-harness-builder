@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("obs_agent.core_runner")
 
 LOOK_SECONDS = 0.1
+STOP_PATIENCE_SECONDS = 20
 MOST_STARTS = 4  # in a row without a new row; then Daniel sees why
 
 _doors: dict[Path, Door] = {}
@@ -97,7 +98,7 @@ def knows(sessions: SessionManager) -> bool:
     return agent is not None and door().has_messages(agent)
 
 
-def begins(seconds: float, keep: set[str | None]) -> None:
+def begins(seconds: float | None, keep: set[str | None]) -> None:
     """Once when OBS starts: old turns are stopped, and somebody watches the times of the agents that
     aren't OBS's."""
     old = door().stop_old(seconds, keep)
@@ -109,6 +110,15 @@ def begins(seconds: float, keep: set[str | None]) -> None:
                          stderr=subprocess.DEVNULL, start_new_session=True)
 
 
+def nothing_resumes() -> None:
+    """OBS goes down and nothing is to go on at its next start."""
+    try:
+        if door().exists():
+            door().stop_old(None, set())
+    except DoorClosed:
+        logger.exception("[core] turns couldn't be stopped before the restart")
+
+
 def report_damage() -> None:
     """The database was damaged and is filled again. What was open or waiting is named in a list, and
     somebody has to look at it: nothing of it runs by itself."""
@@ -117,6 +127,24 @@ def report_damage() -> None:
         aside = named.with_name(f"door.mend-{core_door.now().replace(':', '')}.txt")
         named.rename(aside)
         logger.error("[core] ALERT: the door's database was damaged. What was open or waiting then: %s", aside)
+
+
+async def launches(sessions: SessionManager) -> tuple[str, str | None] | None:
+    """Which turn of an agent on the core wants to launch a child now. Refused if it was stopped."""
+    if not sessions.session_id or not door().exists():
+        return None
+    agent = await asyncio.to_thread(door().agent, Door.path_of(sessions.config.vault_path, sessions.session_id))
+    if agent is None:
+        return None
+    turn = agent, await asyncio.to_thread(door().turn, agent)
+    await may_launch(turn)
+    return turn
+
+
+async def may_launch(turn: tuple[str, str | None] | None) -> None:
+    """A stop holds for everything its turn has set off, however late it comes."""
+    if turn is not None and await asyncio.to_thread(door().refused, *turn):
+        raise core_door.Refused("this turn was stopped, so it launches nothing any more")
 
 
 _mended = 0.0
@@ -137,7 +165,7 @@ async def mend(core: str | None = None) -> None:
 
 async def stop(states: list[Any], by: str = "Telegram") -> list[Any]:
     """Stops these routes' agents in one step. Gives back those that aren't on the core."""
-    ours, first, others, taken = [], {}, [], []
+    ours, first, others, taken, kept = [], {}, [], [], []
     if not door().exists():
         return states
     for state in states:
@@ -148,15 +176,29 @@ async def stop(states: list[Any], by: str = "Telegram") -> list[Any]:
             others.append(state)
             continue
         ours.append(agent)
+        kept.append((state, []))
         # What OBS still had came before the stop.
         queue = list(state.pending_messages) + _drain_queue(state.hook_state.message_queue)
         state.pending_messages = []
         items = [coerce_queued_message(m) for m in queue]
+        kept[-1] = state, items
         first[agent] = [as_message(m, state.route.chat_id) for m in items]
         taken += [(state.route.chat_id, m) for m in items]
-    if ours:
-        await asyncio.to_thread(door().stop, ours, {"person": by}, first,
-                                _updates_done(states[0].session_manager, taken))
+    until = time.monotonic() + STOP_PATIENCE_SECONDS
+    while ours:
+        try:
+            await asyncio.to_thread(door().stop, ours, {"person": by}, first,
+                                    _updates_done(states[0].session_manager, taken))
+            break
+        except DoorClosed:
+            # It's carried out once the database is filled again. If that takes too long, whoever
+            # called ends the processes.
+            if time.monotonic() > until:
+                for state, items in kept:
+                    state.pending_messages = [*items, *state.pending_messages]
+                raise
+            await mend()
+            await asyncio.sleep(0.1)
     return others
 
 
@@ -213,7 +255,7 @@ class CoreRunner:
         if file.exists() and not core_door.is_core_file(file):
             path = await asyncio.to_thread(self._take_over, file)
             sessions.set_session_id(Path(path).stem)
-        self._agent = await asyncio.to_thread(door().ensure, path)
+        self._agent = await asyncio.to_thread(door().ensure, path, getattr(sessions, "launched_by", None))
         if not file.exists() and sessions._should_inject_entry_file_context(sessions.session_id):
             self._first = build_entry_file_context_message(sessions.config)
 
@@ -317,7 +359,7 @@ class CoreRunner:
                     over.append(id)
                     if one["how"] == "stopped" and one["goes"] != "work":
                         self._hooks.interrupt_requested = True
-                elif late[id] > 5 and not core_door.process_runs(now.running):
+                elif late[id] > 5 and not now.runs:
                     held = None
                     over.append(id)
                     async for event in self._ends([one]):
@@ -399,7 +441,7 @@ class CoreRunner:
     async def _runs(self, now: core_door.Standing) -> AsyncIterator[Any]:
         if alive(self._sessions):
             return
-        if core_door.process_runs(now.running):
+        if now.runs:
             # Left over from an OBS that died. It ends after its running call, and the next one goes on.
             if self._starts == 0:
                 self._starts = 1
