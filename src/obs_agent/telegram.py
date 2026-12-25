@@ -22,6 +22,7 @@ import signal
 import random
 import re
 import shlex
+import sys
 import time
 import uuid
 import weakref
@@ -29,7 +30,8 @@ from dataclasses import dataclass, field, replace as _dc_replace
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
@@ -40,17 +42,23 @@ except Exception:  # pragma: no cover - optional import error surfaced on cron c
 from telegram import Bot, MessageEntity, Update, User
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Conflict, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
-from telegram.ext import Application, ApplicationHandlerStop, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import Application, ApplicationHandlerStop, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
 from telegram.request import HTTPXRequest
 
+from obs_agent import token_savings
 from obs_agent.context_stats import (
     build_context_snapshot,
     format_context_snapshot_compact,
 )
 from obs_agent.config import (
+    alias_for_line,
+    is_floating_alias,
+    model_line,
+    model_request,
     normalize_model_for_claude_code,
     parse_context_suffix,
     resolve_model,
+    split_context_suffix,
 )
 from obs_agent import event_tap as _event_tap
 from obs_agent.events import StatusEvent
@@ -79,8 +87,10 @@ from obs_agent.lineage import (
     slugify_projection_label,
 )
 from obs_agent.queueing import QueuedMessage, coerce_queued_message, first_routing_group
+from obs_agent import update_table as _updates
 from obs_agent.runner import ConversationRunner, DoneEvent, ResponseEndEvent, TextEvent, TurnEndEvent
 from obs_agent.session import SessionConnectStopped, SessionManager
+from obs_agent import session as _session_mod
 from obs_agent.session_info import (
     SessionViewContext, build_session_info, format_session_info_lines, session_context_window,
 )
@@ -93,9 +103,12 @@ from obs_agent import freeze_guard as _freeze_guard
 from obs_agent import credit_limit as _credit_limit
 from obs_agent import fork_model as _fork_model
 from obs_agent import fleet_health as _fleet_health
+from obs_agent import held_texts
 from obs_agent import r38_gate as _r38
 from obs_agent import r38_title as _r38_title
-from obs_agent.telegram_ingest import TelegramInboundNormalizer
+from obs_agent.telegram_ingest import (
+    LONG_VOICE_SECONDS, NormalizedInbound, TelegramInboundNormalizer, voice_seconds,
+)
 from obs_agent.telegram_state_store import TelegramStateStore
 from obs_agent.telegram_userbot import TelegramUserbotProvisioner
 
@@ -270,6 +283,8 @@ Bare commands are not supported; use the slash form, e.g. /stop.
 _PRIORITY_SYSTEM = 0
 _PRIORITY_ASSISTANT = 10
 _PRIORITY_OBSERVABILITY = 30
+# Longest a run's held tool calls wait for more before they are shown.
+_TOOL_GROUP_HOLD_SECONDS = 20.0
 _TOPIC_CREATE_MAX_ATTEMPTS = 3
 # obs-54: launch/resume notices retry through 2+4+8+16+30 s of backoff before
 # the launch goes on without them (_send_task_launch_notice); was 3 attempts.
@@ -323,6 +338,10 @@ def _drain_queue(queue: asyncio.Queue) -> list[QueuedMessage]:
 # A task notice carries the child's last answer, never its whole run: one notice once
 # held a whole skill text and another a compaction summary (2026-12-21, trunk compaction).
 _NOTICE_RESULT_MAX_CHARS = 8000
+
+
+# A voice message still not transcribed after this long is reported to its agent.
+_VOICE_ALERT_SECONDS = float(os.environ.get("OBS_VOICE_ALERT_SECONDS", "600"))
 
 
 def _cap_notice_result(text: str) -> str:
@@ -416,6 +435,16 @@ def _path_is_within(path: Path, parent: Path) -> bool:
     return normalized_path == normalized_parent or normalized_parent in normalized_path.parents
 
 
+def _same_model_line(request: str, resolved: str) -> bool:
+    """Whether a stored alias request and a stored resolved id name the same model line."""
+    try:
+        return model_line(split_context_suffix(resolve_model(request))[0]) == model_line(
+            split_context_suffix(resolved)[0]
+        )
+    except ValueError:
+        return False
+
+
 def _fork_keeps_parent_budget(child_model: str, parent_planned_model: str | None) -> str:
     """A fork never starts under a budget smaller than the history it copies (obs-115).
 
@@ -463,6 +492,7 @@ class _PendingFragment:
     last_part_length: int = 0
     update: Update | None = None  # The first update (for reply context)
     context: ContextTypes.DEFAULT_TYPE | None = None
+    message_ids: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -547,6 +577,9 @@ class TelegramSessionState:
     hook_state: HookState
     session_manager: SessionManager
     pending_messages: list[QueuedMessage] = field(default_factory=list)
+    # obs-145: message ids the running turn's backend has taken, and its trigger.
+    turn_updates: set[int] = field(default_factory=set)
+    turn_trigger_update: int | None = None
     # vault-b22t: after a stop, queued input is kept. A person's queued
     # message starts the next turn; teammate and system notices kept at the
     # stop wait for the next turn instead of starting one on their own. Only
@@ -898,9 +931,14 @@ class FragmentBuffer:
         self,
         on_complete,  # async callable(full_text, update, context, *, last_message_id)
         gap_seconds: float = _FRAGMENT_MAX_GAP_SECONDS,
+        *,
+        may_join=None,  # callable(first_update, next_update) -> bool
+        on_joined=None,  # callable(first_update, message_ids)
     ) -> None:
         self._on_complete = on_complete
         self._gap = gap_seconds
+        self._may_join = may_join
+        self._on_joined = on_joined
         self._pending: dict[tuple[int, int, int | None], _PendingFragment] = {}
         self._flush_events: dict[tuple[int, int, int | None], asyncio.Event] = {}
 
@@ -924,7 +962,7 @@ class FragmentBuffer:
 
         if pending is not None:
             within_gap = (now - pending.last_seen) < self._gap
-            if within_gap:
+            if within_gap and (self._may_join is None or self._may_join(pending.update, update)):
                 is_fragment = (
                     message_id == pending.last_message_id + 1
                     and pending.last_part_length >= _FRAGMENT_MIN_PART_LENGTH
@@ -933,6 +971,7 @@ class FragmentBuffer:
                     pending.segments[-1] += text
                 else:
                     pending.segments.append(text)
+                pending.message_ids.append(message_id)
                 pending.last_message_id = message_id
                 pending.last_seen = now
                 pending.last_part_length = len(text)
@@ -944,7 +983,8 @@ class FragmentBuffer:
 
         done_event = asyncio.Event()
         self._flush_events[key] = done_event
-        self._pending[key] = _PendingFragment(
+        mine = self._pending[key] = _PendingFragment(
+            message_ids=[message_id],
             chat_id=chat_id,
             user_id=user_id,
             last_message_id=message_id,
@@ -963,7 +1003,9 @@ class FragmentBuffer:
             except asyncio.TimeoutError:
                 break
 
-        await self._flush(key)
+        # A part that may not join this one already sent it on.
+        if self._pending.get(key) is mine:
+            await self._flush(key)
 
     async def _flush(self, key: tuple[int, int, int | None]) -> None:
         """Concatenate pending fragments and deliver to on_complete."""
@@ -973,6 +1015,8 @@ class FragmentBuffer:
             return
 
         full_text = "\n\n".join(pending.segments)
+        if pending.update is not None and self._on_joined is not None:
+            self._on_joined(pending.update, pending.message_ids)
         if pending.update is not None and pending.context is not None:
             try:
                 await self._on_complete(
@@ -1103,7 +1147,8 @@ class TelegramBot:
                 "OBS_TELEGRAM_TEMP_ROOT to avoid startup cleanup deleting persistence data."
             )
         self._fragment_buffer = FragmentBuffer(
-            on_complete=self._process_admitted_message, gap_seconds=fragment_gap
+            on_complete=self._process_admitted_message, gap_seconds=fragment_gap,
+            may_join=self._same_side_of_stop, on_joined=self._updates_joined
         )
         self._media_group_buffer = MediaGroupBuffer(
             on_complete=self._process_media_group,
@@ -1111,6 +1156,7 @@ class TelegramBot:
         self._normalizer = TelegramInboundNormalizer(
             temp_root=config.telegram_temp_root,
             transcription_script=config.telegram_transcription_script,
+            voice_root=config.telegram_state_db_path.parent / "telegram-voice",
         )
 
         self._route_locks: dict[TelegramRoute, asyncio.Lock] = {}
@@ -1121,6 +1167,9 @@ class TelegramBot:
         # route -> (session_id, error) already reported, so retries do not spam the topic.
         self._recovery_failure_notified: dict[TelegramRoute, tuple[str | None, str]] = {}
         self._fork_tasks_by_id: dict[str, _ForkTaskRecord] = {}
+        # A running _run_and_send's "send the held tool calls now", per route:
+        # a launch notice must not overtake the tool call that caused it.
+        self._tool_group_flushers: dict[TelegramRoute, Callable[[], Awaitable[None]]] = {}
         self._fork_task_by_child_route: dict[TelegramRoute, str] = {}
         self._fork_task_tasks: dict[str, asyncio.Task] = {}
         # Detached route-target inbox wakes.  Held by strong reference: asyncio
@@ -1133,6 +1182,13 @@ class TelegramBot:
         # sent while the child was busy, owed a callback when the turn that
         # took them ends: (notice, task_id, parent_route).
         self._owed_route_callbacks: dict[TelegramRoute, list[tuple[QueuedMessage, str, TelegramRoute]]] = {}
+        # obs-145
+        self._update_table: _updates.UpdateTable | None = None
+        self._claimed_updates: set[int] = set()
+        self._repeated_updates: set[int] = set()
+        self._replayed_updates: dict[int, Update] = {}
+        self._resume_brings: set[tuple[int, int]] = set()
+        self._restart_kind: str | None = None
         # obs-121.5: who launched each task (wakes later re-point record.parent_route),
         # and children whose run ended while their own helpers were still working:
         # child route -> (task id, launcher route). The later turn that ends with no
@@ -1250,12 +1306,18 @@ class TelegramBot:
         self._schedule_limit_streak: dict[str, int] = {}
         self._primary_bot: Any | None = None
         self._media_group_receipt_ids: dict[tuple[int, int, int | None, str], list[int]] = {}
+        self._voice_resumes: set[asyncio.Task[None]] = set()
         self._settings_payload = self._load_settings_payload()
         self._schedule_retry_max_attempts, self._schedule_retry_delay_seconds = (
             self._load_schedule_retry_policy(self._settings_payload)
         )
         self._default_schedule_template = self._load_default_schedule_template(self._settings_payload)
-        self._default_new_chat_hooks = self._load_default_new_chat_hooks(self._settings_payload)
+        # OBS's own file first: Claude Code 2.1.304 rejects the whole settings.json
+        # when a hook event name appears outside its "hooks" key (ops-981.17).
+        self._default_new_chat_hooks = (
+            self._load_default_new_chat_hooks(self._load_settings_payload("obs-settings.json"))
+            or self._load_default_new_chat_hooks(self._settings_payload)
+        )
 
         self._enable_background_poller = enable_background_poller
         self._background_poll_seconds = background_poll_seconds
@@ -1386,6 +1448,7 @@ class TelegramBot:
         """Purge the Telegram temp root once and create a fresh workspace."""
         self._normalizer.initialize()
         self._state_store.initialize()
+        self._open_update_table()
         self._state_store.prune(
             retention_days=self._config.telegram_state_retention_days
         )
@@ -1571,6 +1634,20 @@ class TelegramBot:
                 if anchor is None and op.route.thread_id is not None:
                     anchorless = True
                     continue
+                probe = False
+                if anchor == Outbox.UNANCHORED and op.route.thread_id is not None:
+                    # The outbox's rule for a plain post (vault-lvgsp).
+                    life = await self._outbox.topic_life(op.route)
+                    if life == 'gone':
+                        raise _TopicDeletedError(op.route)
+                    if life == 'later':
+                        last_error = TelegramError("topic could not be checked before a plain post")
+                        attempt += 1
+                        if max_attempts is not None and attempt >= max_attempts:
+                            raise last_error
+                        await asyncio.sleep(Outbox.GONE_GAP)
+                        break
+                    probe = life == 'unknown'
                 await self._wait_for_chat_send_slot(op.route.chat_id, sender=candidate)
                 try:
                     sent = await candidate.send_message(
@@ -1578,11 +1655,11 @@ class TelegramBot:
                         text=op.text,
                         parse_mode=op.parse_mode,
                         disable_web_page_preview=True,
-                        disable_notification=op.disable_notification,
+                        disable_notification=op.disable_notification or probe,
                         message_thread_id=op.route.thread_id,
                         **self._outbox.reply_kwargs(op.route, anchor),
                     )
-                    await self._outbox.check_destination(op.route, candidate, sent)
+                    await self._outbox.check_destination(op.route, candidate, sent, probe=probe)
                     self._outbox.anchored(op.route, self._outbox.sender_id(candidate), anchor)
                     self._note_chat_send_success(op.route.chat_id)
                     _event_tap.emit_route("telegram_send", self, op.route, message_id=getattr(sent, "message_id", None), reply_to_message_id=op.reply_to_message_id, text=op.text, text_head=160)
@@ -1599,6 +1676,8 @@ class TelegramBot:
                     last_error = exc
                     break
                 except WrongTopic as exc:
+                    if self._outbox.is_lost(op.route):
+                        raise _TopicDeletedError(op.route) from exc
                     unavailable = last_error = exc
                     continue
                 except Forbidden as exc:
@@ -1845,7 +1924,7 @@ class TelegramBot:
                         fallback_bot, max_attempts,
                     ), recheck=check > 0)
                 except _TopicDeletedError:
-                    if check < len(confirm_delays):
+                    if check < len(confirm_delays) and not self._outbox.is_lost(route):
                         delay = float(confirm_delays[check])
                         check += 1
                         logger.warning(
@@ -2006,8 +2085,8 @@ class TelegramBot:
         except (TypeError, ValueError):
             return int(default)
 
-    def _load_settings_payload(self) -> dict[str, Any] | None:
-        settings_path = self._config.claude_path / "settings.json"
+    def _load_settings_payload(self, name: str = "settings.json") -> dict[str, Any] | None:
+        settings_path = self._config.claude_path / name
         if not settings_path.exists():
             return None
         try:
@@ -2313,7 +2392,11 @@ class TelegramBot:
             last_inbound_message_id=last_inbound,
             agent_lineage=state.agent_lineage,
             pending_obs_bootstrap=state.pending_obs_bootstrap,
-            model_override=state.session_manager.model_override,
+            # What the session runs on (outside readers), and the choice as given (OBS).
+            model_override=(
+                state.session_manager.effective_model if state.session_manager.model_override else None
+            ),
+            model_request=state.session_manager.model_override,
             user_hooks_json=user_hooks_json,
             effort_override=state.session_manager.effort_override,
             explicit_env_json=explicit_env_json,
@@ -2334,6 +2417,19 @@ class TelegramBot:
         # Children left over from older outages never are (vault-u3b.81). Unlike
         # the inbox floor, the marker's age does not matter here (obs-105).
         owed_scope = self._last_outage_inflight_scope()
+        # The version each session runs on: recorded ones, then each route's stored resolved
+        # id for its current session (what it has been running), saved in one transaction.
+        _session_mod.install_session_model_store(
+            self._state_store.load_session_models(), self._state_store.save_session_model
+        )
+        _session_mod.install_session_effort_saver(self._state_store.save_session_effort)
+        seeded = _session_mod.seed_session_models({
+            entry.session_id: entry.model_override
+            for entry in snapshot.route_states
+            if entry.session_id and entry.model_override
+        })
+        if seeded:
+            self._state_store.save_session_models(seeded)
         for entry in snapshot.route_states:
             route = TelegramRoute(chat_id=entry.chat_id, thread_id=entry.thread_id)
             if entry.topic_title or entry.topic_icon_custom_emoji_id:
@@ -2356,8 +2452,13 @@ class TelegramBot:
             state.spark_night_pi = entry.spark_night_pi
             state.idle_reset_pending = entry.idle_reset_pending
             # Restore model_override and user_hooks for non-Claude sessions
-            if entry.model_override:
-                state.session_manager.model_override = entry.model_override
+            request = entry.model_request
+            if request and entry.model_request_for != entry.model_override:
+                # Code that does not know model_request changed the model meanwhile (a rollback
+                # and roll-forward): model_override is the current choice.
+                request = None
+            if request or entry.model_override:
+                state.session_manager.model_override = request or entry.model_override
             if entry.effort_override:
                 from obs_agent.effort import normalize_effort
 
@@ -2837,7 +2938,7 @@ class TelegramBot:
         return _maint.shutdown_marker_path(self._state_dir())
 
     def _state_model_name(self, state: TelegramSessionState) -> str:
-        return str(state.session_manager.model_override or self._config.model or "")
+        return str(state.session_manager.effective_model or self._config.model or "")
 
     # ------------------------------------------------------------------
     # R38 gate (obs-76.3): words of a route that reads Daniel's recordings
@@ -2874,6 +2975,20 @@ class TelegramBot:
         except Exception:
             marked = True
         return f"<r38: {len(text)} chars withheld>" if marked else text[:limit]
+
+    async def _may_send_before_tool(self, state: TelegramSessionState, text: str) -> bool:
+        """Ask the vault's try-first check about a text a tool call follows. A local or recording agent's words go to
+        no other model (R38), and what cannot be placed is not checked: all of that is sent."""
+        try:
+            if not state.session_id or self._r38_route_is_local(state.route) or self._r38_mode(state.route) is not None:
+                return True
+            who = self._state_inbox_projection(state)
+            if who is None:
+                return True
+        except Exception:
+            logger.warning("[held_texts] not checked, sent route=%s", state.route, exc_info=True)
+            return True
+        return await held_texts.may_send(text, session_id=state.session_id, team=who[0], agent=who[1])
 
     def _r38_mark(self, route: TelegramRoute, mode: str, *, reason: str) -> None:
         store = self._r38_store()
@@ -3064,7 +3179,7 @@ class TelegramBot:
             item = coerce_queued_message(raw)
             if not (item.text or "").strip():
                 continue
-            held = any(raw is h for h in state.held_notices) or (
+            held = item.stopped or any(raw is h for h in state.held_notices) or (
                 stopping and not post_stop and not item.is_human
             )
             items.append((item, held))
@@ -3190,6 +3305,7 @@ class TelegramBot:
                 continue
             restored: list[QueuedMessage] = []
             held = 0
+            stopped_leads = self._update_table.stopped_leads() if self._update_table is not None else set()
             for item in entry.queued:
                 inbox_key = tuple(item.inbox_key) if item.inbox_key else None
                 message = QueuedMessage(
@@ -3201,6 +3317,8 @@ class TelegramBot:
                     teammate=_restore_teammate(item),
                     inbox_key=inbox_key,
                 )
+                if message.is_human and (item.held or (entry.chat_id, item.telegram_message_id) in stopped_leads):
+                    message = _dc_replace(message, stopped=True)
                 restored.append(message)
                 if item.held:
                     state.held_notices.append(message)
@@ -3405,6 +3523,7 @@ class TelegramBot:
             kept=kept,
         )
         path = _maint.write_marker(self._maintenance_marker_path(), marker)
+        self._updates_saved(marker)
         logger.warning(
             "[maintenance_restart] marker written path=%s source=%s routes=%d local=%d kept_routes=%d kept_items=%d",
             path,
@@ -3600,6 +3719,7 @@ class TelegramBot:
             kind = "crash"
         else:
             if killswitch:
+                self._restart_kind = "maintenance"  # obs-145: a restart, not a crash
                 # A deliberate stop invalidates the associated crash input.
                 # Never resurrect its callbacks on an unrelated later restart.
                 with self._state_store.transaction():
@@ -3622,6 +3742,13 @@ class TelegramBot:
                 entries[:] = [e for e in entries if (e.chat_id, e.thread_id) not in retired]
                 for entry in entries:
                     entry.parent_rechecks = [c for c in entry.parent_rechecks if (c[1], c[2]) not in retired]
+        self._resume_brings = {
+            (entry.chat_id, item.telegram_message_id)
+            for entry in [*marker.entries, *marker.kept]
+            for item in entry.queued
+            if item.telegram_message_id is not None
+        }
+        self._restart_kind = kind
         self._restore_callback_delivery(marker)
         # Only surviving turns inherit focus. A /priority acknowledged after
         # the snapshot can also have promoted a previously background turn.
@@ -4393,9 +4520,11 @@ class TelegramBot:
             # Replace in place: the previous checkpoint remains durable until
             # the refreshed checkpoint is successfully written and renamed.
             _maint.write_marker(self._shutdown_marker_path(), marker)
+            self._updates_saved(marker)
             self._maintenance_marker_path().unlink(missing_ok=True)
         else:
             _maint.discard_resume_markers(self._state_dir())
+            self._updates_not_resumed()
         self.discard_crash_snapshot_for_kill_switch()
         # The host recovery timer respects this latch. The wrapper clears it
         # on its next explicit start or boot autostart, not on stop.
@@ -4457,6 +4586,7 @@ class TelegramBot:
         if self._maintenance_restart_requested:
             return
         self._maintenance_restart_requested = True
+        self._updates_not_resumed()
         _maint.discard_resume_markers(self._state_dir())
         self.discard_crash_snapshot_for_kill_switch()
         logger.warning("[plain_restart] requested source=%s; nothing will be resumed", source)
@@ -4497,6 +4627,11 @@ class TelegramBot:
                         # may not yet have consumed its pre-outage final report.
                         continue
                     message_ts = self._try_parse_rfc3339_timestamp(item.get("timestamp"))
+                    if (token_savings.enabled("wake_full_messages") and message_ts is not None
+                            and message_ts >= self._inbox_wake_floor - 2 * 3600):
+                        # obs-145: delivery marks read, so a recent unread
+                        # message may not have reached the model yet.
+                        continue
                     if message_ts is not None and message_ts >= self._inbox_wake_floor:
                         # Sent during the outage of a non-kill-switch restart:
                         # leave unread so the inbox poller wakes the agent.
@@ -5267,7 +5402,9 @@ class TelegramBot:
         )
         model = _fork_model.jsonl_model(jsonl_path)
         if model:
-            return _fork_model.SourceModel(model, None, "jsonl")
+            # The source's topic has moved to another session: carry the effort it ran at (obs-145).
+            effort = self._state_store.load_session_effort(source_session_id)
+            return _fork_model.SourceModel(model, effort, "jsonl")
         raise _fork_model.ForkModelError(
             f"cannot determine the model of session_source {source_session_id}: no live route owns "
             "it and its transcript has no model record. Pass model explicitly."
@@ -5470,7 +5607,7 @@ class TelegramBot:
                 }
         effective_model = None
         if state is not None:
-            effective_model = state.session_manager.model_override or self._config.model
+            effective_model = state.session_manager.effective_model or self._config.model
         return {
             "route": route_payload,
             "team": team_payload,
@@ -5559,6 +5696,18 @@ class TelegramBot:
             except Exception:
                 pass
         return None
+
+    def _own_inboxes(self, state: TelegramSessionState) -> set[tuple[str, str]]:
+        """obs-145: the inboxes whose notices this route's turns may expand."""
+        owners = {
+            self._route_inbox_target_keys_by_route.get(state.route),
+            self._state_inbox_projection(state, allow_jsonl_lookup=False),
+        }
+        record = self._fork_tasks_by_id.get(self._fork_task_by_child_route.get(state.route))
+        if record is not None and record.team_name and record.agent_name:
+            owners.add((record.team_name.strip(), record.agent_name.strip()))
+        owners.discard(None)
+        return owners
 
     def _state_inbox_projection(
         self,
@@ -7670,6 +7819,10 @@ class TelegramBot:
 
         self._set_session_head(session_id=session_id, jsonl_uuid=target.target_uuid)
         self._set_session_head(session_id=recovery_session_id, jsonl_uuid=target.target_uuid)
+        # Same conversation, same version (CACHE-PREFIX WARNING; session.session_model).
+        _session_mod.record_session_model(
+            recovery_session_id, _session_mod.session_model(session_id, self._config.vault_path), replace=True
+        )
         await self._activate_route_session(state, recovery_session_id)
         state.session_manager.model_override = old_model_override
         state.session_manager.effort_override = old_effort_override
@@ -8692,7 +8845,7 @@ class TelegramBot:
                 record.child_route, record.child_completion_message_id
             )
         if child_link:
-            lines.append(f"Telegram topic: {child_link}")
+            lines.extend(self._agent_link_lines("Telegram topic", "Telegram topic outside Telegram", child_link))
         return "\n".join(lines)
 
     def _build_fork_task_output_text(
@@ -9718,7 +9871,7 @@ class TelegramBot:
         if hooks is not None:
             state.session_manager.user_hooks = hooks
         if resolved_model:
-            state.session_manager.model_override = resolved_model
+            state.session_manager.model_override = model_request(model)
         if selected_effort:
             state.session_manager.effort_override = selected_effort
         bootstrap_xml = self._prime_obs_bootstrap(state, lineage=(title,), origin="new_trunk", is_fork=False)
@@ -9757,6 +9910,7 @@ class TelegramBot:
             "ok": True,
             "text": (
                 f"new tree '{title}' started in chat {chat_name or chat_id}: {link or thread_id}"
+                f"{f' (in notes and files: {self._notes_link(link)})' if link else ''}"
                 f" (root_team_key={root_team_key}, agent_name={root_agent_name})"
             ),
             "result": {
@@ -9764,6 +9918,7 @@ class TelegramBot:
                 "chat_name": chat_name,
                 "thread_id": thread_id,
                 "link": link,
+                "link_for_notes": self._notes_link(link) if link else None,
                 "root_team_key": root_team_key,
                 "team_name": root_team_key,
                 "agent_name": root_agent_name,
@@ -9814,7 +9969,7 @@ class TelegramBot:
             update(), name="stall-clear" if show is None else "stall-show"
         )
 
-    async def _cli_hang_sweep(self, *, now: float | None = None, read_cpu=None) -> int:
+    async def _cli_hang_sweep(self, *, now: float | None = None, read_cpu=None, read_rchar=None) -> int:
         """Kill a running turn's Claude CLI that spins without making progress.
 
         Seen 2026-10-12/13: a CLI stopped emitting output mid-turn while burning
@@ -9828,11 +9983,21 @@ class TelegramBot:
         same route within 3 h ends the turn instead and says so in the topic.
         Long no-output stretches are also logged as ``[cli_stall]`` (no action)
         so stalls that are not CPU spins are visible next time.
+
+        vault-rcbrn: a reply is written to the JSONL only when it ends, so a long
+        local reply looked like a stall. While the CLI is still reading bytes
+        (the model stream, which the local proxy keeps alive with pings, or tool
+        output) the topic is not marked stalled and the parent is not told; only
+        a stretch with no JSONL write AND nothing read counts. The CPU-spin kill
+        above is unchanged.
         """
         threshold = _cli_hang_watchdog_seconds()
         if threshold <= 0:
             return 0
         now = time.time() if now is None else now
+        if read_rchar is None:
+            # Injected CPU readers are tests with made-up pids: never read a real process.
+            read_rchar = _read_proc_rchar if read_cpu is None else (lambda pid: None)
         read_cpu = read_cpu or _read_proc_cpu_seconds
         live: set[tuple[TelegramRoute, int]] = set()
         killed = 0
@@ -9857,9 +10022,11 @@ class TelegramBot:
             key = (route, pid)
             live.add(key)
             mtime = self._session_jsonl_mtime(state.session_id)
+            rchar = read_rchar(pid)
             sample = self._cli_hang_samples.get(key)
             if sample is None or sample.get("mtime") != mtime:
-                self._cli_hang_samples[key] = {"since": now, "cpu0": cpu, "mtime": mtime, "last_log": now}
+                self._cli_hang_samples[key] = {"since": now, "cpu0": cpu, "mtime": mtime, "last_log": now,
+                                               "rchar": rchar, "recv": now}
                 if sample is not None:
                     self._schedule_stall_update(route)
                     record = self._stalled_child_record(route)
@@ -9868,11 +10035,17 @@ class TelegramBot:
                 continue
             stalled = now - float(sample["since"] or now)
             busy = (cpu - float(sample["cpu0"] or 0.0)) / max(stalled, 1.0)
+            previous = sample.get("rchar")
+            if rchar is not None and previous is not None and rchar > previous:
+                sample["recv"] = now
+            if rchar is not None:
+                sample["rchar"] = rchar
+            quiet = now - float(sample.get("recv") or sample["since"] or now)
             if stalled >= 600 and now - float(sample["last_log"] or now) >= 600:
                 sample["last_log"] = now
                 logger.warning(
-                    "[cli_stall] route=%s session_id=%s pid=%s no JSONL progress for %.0fs cpu=%.0f%%",
-                    route, state.session_id, pid, stalled, busy * 100,
+                    "[cli_stall] route=%s session_id=%s pid=%s no JSONL progress for %.0fs cpu=%.0f%% nothing read for %.0fs",
+                    route, state.session_id, pid, stalled, busy * 100, quiet,
                 )
             if stalled >= threshold and busy >= 0.8:
                 self._cli_hang_samples.pop(key, None)
@@ -9881,7 +10054,16 @@ class TelegramBot:
                 killed += 1
                 continue
             notify_after = _cli_stall_notify_seconds()
-            if notify_after > 0 and stalled >= notify_after:
+            if notify_after > 0 and stalled >= notify_after and quiet < notify_after:
+                # Still receiving: a long reply or tool output, not a stall.
+                if sample.get("notified") or self._stall_marker(route) is not None:
+                    sample.pop("notified", None)
+                    self._schedule_stall_update(route)
+                    record = self._stalled_child_record(route)
+                    if record is not None:
+                        record.stalled_since = None
+                continue
+            if notify_after > 0 and quiet >= notify_after:
                 # obs-105: a quiet hang (tool or hook wait at ~0% CPU) is not
                 # killed, but it must not pass for healthy work. Mark the child
                 # stalled for discovery and tell its parent once per episode.
@@ -10199,7 +10381,7 @@ class TelegramBot:
                 await self._external_agents.stop()
             except Exception:
                 logger.warning("external agents stop failed", exc_info=True)
-        for task in [self._name_refresh_task, *self._idle_kill_tasks, self._crash_snapshot_task, self._idle_evict_task, self._cli_hang_task, *self._stop_escalation_tasks]:
+        for task in [self._name_refresh_task, *self._idle_kill_tasks, self._crash_snapshot_task, self._idle_evict_task, self._cli_hang_task, *self._stop_escalation_tasks, *self._voice_resumes]:
             if task is not None and not task.done():
                 task.cancel()
                 try:
@@ -10410,6 +10592,12 @@ class TelegramBot:
         the last attempt returns no messages instead of failing the launch.
         Other errors (deleted topic, bad request) still raise.
         """
+        flusher = self._tool_group_flushers.get(route)
+        if flusher is not None:
+            try:
+                await flusher()
+            except Exception:
+                logger.warning("[tool_group] flush before launch notice failed route=%s", route, exc_info=True)
         try:
             return await self._send_system_html_message(
                 route=route,
@@ -10651,6 +10839,8 @@ class TelegramBot:
     def _bot_for_state(self, state: TelegramSessionState) -> Any | None:
         return state.last_bot or self._primary_bot
 
+    # CACHE-PREFIX WARNING: activating another session on a route must keep that session's
+    # recorded model version (session.session_model); never re-resolve an alias for it.
     async def _activate_route_session(
         self,
         state: TelegramSessionState,
@@ -10743,6 +10933,12 @@ class TelegramBot:
         self._refresh_crash_snapshot("explicit_reset")
 
     async def _reset_route_state(self, state: TelegramSessionState, *, discard_delivery: bool = False) -> None:
+        if discard_delivery:  # obs-145: what waits in a cleared topic is dealt with
+            self._updates_done(
+                state.route.chat_id,
+                [item.telegram_message_id for item, _ in self._route_kept_items(state)],
+                "cleared",
+            )
         logger.info(
             "[route_reset] route=%s old_session_id=%s model_override=%s effort_override=%s pending=%d",
             state.route,
@@ -11242,6 +11438,9 @@ class TelegramBot:
         # vault-mngu: identity is read BEFORE the session switch, while the route's
         # env still describes the agent that owns the replied-to message.
         identity = self._resolve_agent_identity(state, source_session_id=binding.session_id)
+        _session_mod.record_session_model(
+            fork_session_id, _session_mod.session_model(binding.session_id, self._config.vault_path), replace=True
+        )
         await self._activate_route_session(state, fork_session_id)
         if identity is not None:
             self._adopt_conversation_branch(
@@ -11337,6 +11536,215 @@ class TelegramBot:
             branch.session_id, branch.parent_session_id, branch.fork_point_uuid,
         )
 
+    # ------------------------------------------------------------------
+    # obs-145: the table of Telegram updates (see update_table.py)
+    # ------------------------------------------------------------------
+    def _open_update_table(self) -> None:
+        if self._update_table is not None:
+            return
+        token = str(self._config.telegram_primary_bot_token or "")
+        self._update_table = _updates.UpdateTable(
+            self._state_dir() / "telegram-updates.sqlite3", token.split(":", 1)[0] or "bot",
+        )
+
+    def record_updates(self, updates: list[dict]) -> None:
+        """getUpdates returned: write them all before the library sees, and so confirms, any."""
+        if self._update_table is not None:
+            self._repeated_updates |= self._update_table.put(updates)
+
+    async def screen_update(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Runs before every handler: drop repeats; a command is done before it runs."""
+        if update.update_id in self._repeated_updates and id(update) not in self._replayed_updates:
+            self._repeated_updates.discard(update.update_id)
+            logger.info("[update_table] repeated update dropped id=%s", update.update_id)
+            raise ApplicationHandlerStop
+        message = update.message
+        if self._update_table is None or message is None or not message.text or not message.entities:
+            return
+        command = _updates.command_of(message.to_dict())
+        # A /stop is done only when it has been carried out: twice is harmless, never is not.
+        if command is not None and command not in _updates.STOP_COMMANDS:
+            self._update_table.done_update(update.update_id, "command")
+
+    async def settle_update(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Runs after every handler: what is not for an agent is dealt with now."""
+        self._replayed_updates.pop(id(update), None)
+        if update.update_id in self._claimed_updates:
+            self._claimed_updates.discard(update.update_id)
+        elif self._update_table is not None:
+            self._update_table.done_update(update.update_id, "handled")
+
+    def _updates_done(self, chat_id: int, message_ids, why: str) -> None:
+        if self._update_table is not None:
+            self._update_table.done_messages(chat_id, message_ids, why)
+
+    def _updates_stopped(self, chat_id: int | None, topic: object, *, before: int) -> None:
+        if self._update_table is not None:
+            self._update_table.stop(chat=chat_id, topic=topic, before=before)
+
+    def _updates_joined(self, first: Update, message_ids: list[int]) -> None:
+        if self._update_table is not None and len(message_ids) > 1:
+            message = first.effective_message
+            self._update_table.group(message.chat_id, message.message_id, message_ids)
+
+    def _same_side_of_stop(self, first: Update, following: Update) -> bool:
+        """Parts from before and after a /stop never become one message."""
+        if self._update_table is None:
+            return True
+        sides = [
+            self._update_table.facts(u.effective_message.chat_id, u.effective_message.message_id)[0]
+            for u in (first, following)
+        ]
+        return sides[0] == sides[1]
+
+    def _update_history(self, state: TelegramSessionState, message_id: int) -> tuple[bool, str]:
+        """(it came before a stop or hold, the note it is delivered with)."""
+        if self._update_table is None:
+            return False, ""
+        stopped, came, tries = self._update_table.facts(state.route.chat_id, message_id)
+        latched = state.hook_state.stop_latched_at
+        before_stop = stopped or (latched is not None and came is not None and came < latched)
+        note = ""
+        if tries:
+            what = "crashed" if self._restart_kind not in {"maintenance", "shutdown"} else "restarted"
+            note = f"<system-note>OBS {what}; you may have read this already.</system-note>"
+        return before_stop, note
+
+    def _updates_turn_ended(self, state: TelegramSessionState, *, cancelled: bool) -> None:
+        """The turn that took these messages has ended, whichever way."""
+        taken = set(state.turn_updates)
+        # A turn cut off by the process going down never took an unsubmitted trigger.
+        if state.turn_trigger_update is not None and not self._maintenance_restart_requested and (
+            not cancelled or state.hook_state.stop_requested_at is not None
+        ):
+            taken.add(state.turn_trigger_update)
+        taken -= {item.telegram_message_id for item, _ in self._route_kept_items(state)}
+        state.turn_updates = set()
+        state.turn_trigger_update = None
+        self._updates_done(state.route.chat_id, taken, "turn_ended")
+
+    def _updates_saved(self, marker: _maint.ResumeMarker) -> None:
+        """A planned restart saved what is running and waiting; the table must not send it too."""
+        for entry in [*marker.entries, *marker.kept]:
+            ids = {item.telegram_message_id for item in entry.queued}
+            state = self._get_state(TelegramRoute(entry.chat_id, entry.thread_id), create=False)
+            if state is not None:
+                ids |= state.turn_updates
+                if entry.inflight_prompt:  # no transcript yet: the request itself is saved
+                    ids.add(state.turn_trigger_update)
+            self._updates_done(entry.chat_id, ids, "saved_for_restart")
+
+    def _updates_not_resumed(self) -> None:
+        """A plain restart or shutdown resumes nothing: running turns are not sent again.
+
+        What no turn had taken yet stays new and comes back at the next start.
+        """
+        for route, state in list(self._states_by_route.items()):
+            self._updates_done(route.chat_id, state.turn_updates, "not_resumed")
+
+    def _snapshot_after_stop(self) -> None:
+        """A kill right after a /stop must not resume the stopped turn from an older snapshot."""
+        if self._crash_snapshot_task is None or self._crash_snapshot_task.done():
+            return
+        try:
+            self.write_crash_snapshot()
+        except Exception as exc:
+            logger.warning("Snapshot after stop failed error=%s", type(exc).__name__)
+
+    def _carry_out_saved_stop(self, update_id: int, raw: dict) -> None:
+        """A /stop that was on disk but not carried out. No await: nothing has been resumed yet."""
+        message = raw["message"]
+        command = _updates.command_of(message)
+        sender = (message.get("from") or {}).get("id")
+        if sender is not None and self._is_authorized(sender):
+            chat_id = message["chat"]["id"]
+            route = TelegramRoute(chat_id, _updates._topic_of(message))
+            scope = _schedule_scope.parse_scope_args(message["text"].split()[1:]).scope
+            current = self._get_state(route)
+            if command == "stop" and scope == "all":
+                states = [s for r, s in list(self._states_by_route.items())
+                          if s.busy or r in self._pending_resume_entries or s.pending_messages]
+                self._updates_stopped(None, _updates.ANY_TOPIC, before=update_id)
+            elif command == "stop" and scope == "chat":
+                states = [self._get_state(r) for r in self._routes_in_chat(chat_id)]
+                self._updates_stopped(chat_id, _updates.ANY_TOPIC, before=update_id)
+            else:
+                states = (self._tree_stop_snapshot(state=current, scope=command.split("_")[1])[0]
+                          if command != "stop" and current is not None else [])
+                self._updates_stopped(chat_id, route.thread_id, before=update_id)
+            if current is not None and current not in states:
+                states.append(current)
+            for state in states:
+                if state is None:
+                    continue
+                self._updates_stopped(state.route.chat_id, state.route.thread_id, before=update_id)
+                self._mark_stop_requested(state)
+                self._mark_child_task_terminal_request(state.route, "stopped")
+                state.pending_messages = [
+                    _dc_replace(item, stopped=True) if getattr(item, "is_human", False) else item
+                    for item in state.pending_messages
+                ]
+            logger.warning("[update_table] carried out a saved /%s id=%s routes=%d", command, update_id, len(states))
+        self._update_table.done_update(update_id, "stop_carried_out")
+
+    def send_saved_updates_again(self, app: Application) -> None:
+        """At OBS's start: saved /stop commands first, then everything not yet dealt with.
+
+        Must run right after start_maintenance_resume, without an await in
+        between, so that no resumed turn has begun.
+        """
+        table = self._update_table
+        if table is None:
+            return
+        for row in table.open_rows():
+            raw = json.loads(row["raw"])
+            if row["state"] == "new" and _updates.command_of(raw["message"]) in _updates.STOP_COMMANDS:
+                try:
+                    self._carry_out_saved_stop(row["id"], raw)
+                except Exception:
+                    logger.exception("[update_table] saved stop failed id=%s", row["id"])
+        voice_root = self._normalizer.voice_root
+        sent = 0
+        for row in table.open_rows():
+            chat, number = row["chat"], row["message"]
+            raw = json.loads(row["raw"])
+            if _updates.command_of(raw["message"]) is not None:
+                continue
+            if (chat, row["lead"]) in self._resume_brings:
+                continue  # the restart snapshot's queue already holds it
+            if voice_root is not None and (voice_root / str(chat) / str(number) / "pending.json").exists():
+                continue  # resume_pending_voice takes it up
+            try:
+                if row["tries"] >= _updates.MAX_TRIES:
+                    table.done_update(row["id"], "gave_up")
+                    self._tell_gave_up(app.bot, TelegramRoute(chat, row["topic"]), number)
+                    continue
+                table.count_try(row["id"])
+                update = Update.de_json(raw, app.bot)
+                self._replayed_updates[id(update)] = update
+                app.update_queue.put_nowait(update)
+                sent += 1
+            except Exception:
+                logger.exception("[update_table] could not send update again id=%s", row["id"])
+        if sent:
+            logger.warning("[update_table] sending %d saved update(s) again", sent)
+
+    def _tell_gave_up(self, bot: Any, route: TelegramRoute, message_id: int) -> None:
+        async def tell() -> None:
+            try:
+                await self._send_system_message(
+                    route=route, bot=bot, reply_to_message_id=message_id, disable_notification=False,
+                    text=(f"OBS sent this message again at {_updates.MAX_TRIES} starts and it never got through, "
+                          "so it has given up on it. Please send it again if it still matters."),
+                )
+            except Exception:
+                logger.warning("[update_table] could not report a given-up message route=%s", route)
+
+        logger.error("[update_table] gave up on message route=%s message_id=%s", route, message_id)
+        task = asyncio.create_task(tell())
+        self._detached_wake_tasks.add(task)
+        task.add_done_callback(self._detached_wake_tasks.discard)
+
     async def handle_message(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
@@ -11354,6 +11762,9 @@ class TelegramBot:
         message = update.effective_message
         route = self._route_for_message(message)
         last_seen = self._last_inbound_message_id_by_route.get(route, 0)
+        if id(update) in self._replayed_updates:
+            # "Seen up to" is saved before delivery, so it cannot speak for a resent update.
+            last_seen = 0
         pending_ids = self._pending_inbound_message_ids_by_route.setdefault(route, set())
         if message.message_id <= last_seen or message.message_id in pending_ids:
             logger.info(
@@ -11361,6 +11772,9 @@ class TelegramBot:
                 route, message.message_id, last_seen,
             )
             return
+        # obs-145: from here the update stays ``new`` until a turn took its message.
+        update_id = getattr(update, "update_id", None)
+        self._claimed_updates.add(update_id)
         # Admission must precede every await: normalization and buffer flushes
         # finish out of order, but cannot revoke an already received input.
         pending_ids.add(message.message_id)
@@ -11431,18 +11845,20 @@ class TelegramBot:
 
         try:
             if message.voice is not None:
-                normalized = await self._normalizer.normalize_update(
-                    update,
-                    transcription_progress=report_transcription_progress,
+                normalized = await self._normalize_voice(
+                    update, context, report_transcription_progress,
                 )
             else:
                 normalized = await self._normalizer.normalize_update(update)
-        except BaseException:
+        except BaseException as exc:
             pending_ids.discard(message.message_id)
             if not pending_ids and not (state and state.busy):
                 self._outbox.finish(route)
+            if isinstance(exc, Exception):
+                self._claimed_updates.discard(update_id)  # failed, not cut off: dealt with
             raise
         if not normalized.agent_text.strip():
+            self._updates_done(message.chat_id, [message.message_id], "empty")
             pending_ids.discard(message.message_id)
             if not pending_ids and not (state and state.busy):
                 self._outbox.finish(route)
@@ -11456,6 +11872,91 @@ class TelegramBot:
             pre_sent_status_message_ids=receipt_message_ids,
             user_warnings=normalized.user_warnings,
         )
+
+    async def _normalize_voice(
+        self, update: Update, context: Any, progress: Callable[[str], Awaitable[None]],
+    ) -> NormalizedInbound:
+        """Transcribe a voice message so that a long wait or a restart cannot hide it.
+
+        The update is saved until its text is ready, so the next start resumes it.
+        The agent is told at once about a long one, and again if any is still not
+        ready after ten minutes.
+        """
+        message = update.effective_message
+        root = self._normalizer.voice_root
+        pending = None
+        to_dict = getattr(update, "to_dict", None)
+        if root is not None and to_dict is not None:
+            folder = root / str(message.chat_id) / str(message.message_id)
+            folder.mkdir(parents=True, exist_ok=True)
+            pending = folder / "pending.json"
+            staged = folder / "pending.json.part"
+            staged.write_text(json.dumps(to_dict()), encoding="utf-8")
+            staged.replace(pending)
+
+        def notify(text: str) -> None:
+            # A system notice, not his words: queued like any background update,
+            # so a busy agent sees it mid-turn and an idle one is woken.
+            state = self._get_state(self._route_for_message(message))
+            if state is None:
+                return
+            where = f" Audio is saved under {pending.parent}." if pending else ""
+            state.hook_state.enqueue(QueuedMessage(
+                text=f"<system-note>\n{text}{where} The text follows as a separate message.\n</system-note>"
+            ))
+
+        work = asyncio.create_task(self._normalizer.normalize_update(
+            update, transcription_progress=progress,
+        ))
+        try:
+            seconds = voice_seconds(message.voice)
+            if seconds > LONG_VOICE_SECONDS:
+                notify(f"A long voice message, {round(seconds / 60)} min, has arrived and is being transcribed.")
+            done, _ = await asyncio.wait({work}, timeout=_VOICE_ALERT_SECONDS)
+            if not done:
+                notify(
+                    f"A voice message ({round(seconds / 60)} min) is still not transcribed after "
+                    f"{round(_VOICE_ALERT_SECONDS / 60)} minutes."
+                )
+            normalized = await work
+        finally:
+            work.cancel()
+        # From here it is an ordinary input, held like any typed message.
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+        return normalized
+
+    def resume_pending_voice(self, bot: Any) -> None:
+        """Finish the voice messages a restart interrupted."""
+        root = self._normalizer.voice_root
+        if root is None:
+            return
+        for pending in sorted(root.glob("*/*/pending.json"), key=lambda p: int(p.parent.name)):
+            task = asyncio.create_task(self._resume_voice(pending, bot))
+            self._voice_resumes.add(task)
+            task.add_done_callback(self._voice_resumes.discard)
+
+    async def _resume_voice(self, pending: Path, bot: Any) -> None:
+        try:
+            update = Update.de_json(json.loads(pending.read_text(encoding="utf-8")), bot)
+            context = SimpleNamespace(bot=bot)
+            message = update.effective_message
+            # Telegram may hand the same update over again; take it once.
+            self._pending_inbound_message_ids_by_route.setdefault(
+                self._route_for_message(message), set(),
+            ).add(message.message_id)
+            logger.info("[voice] resuming transcription interrupted by a restart: %s", pending.parent)
+
+            async def quiet(_text: str) -> None:
+                return
+
+            normalized = await self._normalize_voice(update, context, quiet)
+            await self._process_message(
+                normalized.agent_text, update, context,
+                inbound_admitted=True, user_warnings=normalized.user_warnings,
+            )
+        except Exception:
+            logger.exception("[voice] could not resume %s; its audio stays there", pending.parent)
 
     def _routes_in_chat(self, chat_id: int) -> list[TelegramRoute]:
         return [route for route in self._states_by_route if route.chat_id == chat_id]
@@ -11722,6 +12223,27 @@ class TelegramBot:
         if chat_token is None or route.thread_id is None:
             return None
         return f"https://t.me/c/{chat_token}/{route.thread_id}"
+
+    @staticmethod
+    def _notes_link(link: str, *, in_topic: bool = True) -> str:
+        """The form of a topic or message link for use outside Telegram.
+
+        Daniel 2026-12-24 (dffa1f25:bd79a65c): t.me inside Telegram, where tg:// asks him to
+        confirm; tg:// from outside (Obsidian), where t.me goes through the browser. Without
+        &thread= Telegram Lite opens the group's mixed feed instead of the topic. A message in
+        General has no topic, and its link looks like a topic's: pass in_topic=False.
+        """
+        match = re.fullmatch(r"https://t\.me/c/(\d+)/(\d+)(?:/(\d+))?", link)
+        if match is None:
+            return link
+        chat, first, message = match.groups()
+        thread = f"&thread={first}" if in_topic else ""
+        return f"tg://privatepost?channel={chat}&post={message or first}{thread}"
+
+    def _agent_link_lines(self, key: str, notes_key: str, link: str) -> list[str]:
+        """Both forms, for text an agent reads and may pass on."""
+        return [f"{key}: {link} (use this in Telegram messages)",
+                f"{notes_key}: {self._notes_link(link)} (use this in notes and files)"]
 
     def _tree_display_name_for_member(self, member: dict[str, Any], team_name: str) -> str:
         agent_name = str(member.get("agent_name") or "").strip()
@@ -12258,7 +12780,7 @@ class TelegramBot:
                 )
             else:
                 state.session_manager.model_override = (
-                    None if requested.lower() == "inherit" else resolve_model(requested)
+                    None if requested.lower() == "inherit" else model_request(requested)
                 )
                 effective_model = normalize_model_for_claude_code(
                     state.session_manager.effective_model
@@ -12821,11 +13343,14 @@ class TelegramBot:
         if not self._is_authorized(update.effective_user.id):
             return
 
-        await self._ensure_background_poller(context.bot)
         route = self._route_for_message(update.effective_message)
         state = self._get_state(route)
         if state is None:
             return
+        self._updates_stopped(route.chat_id, route.thread_id, before=update.update_id)
+        for target in self._tree_stop_snapshot(state=state, scope=scope)[0]:
+            self._updates_stopped(target.route.chat_id, target.route.thread_id, before=update.update_id)
+        await self._ensure_background_poller(context.bot)
         states, stale, current_lineage = self._tree_stop_snapshot(
             state=state,
             scope=scope,
@@ -12846,6 +13371,7 @@ class TelegramBot:
         states.extend(candidate for candidate in second_states if candidate.route not in seen_routes)
         stale += second_stale
         counts = await self._interrupt_scoped_states(states=states, bot=context.bot)
+        self._snapshot_after_stop()
         attempted = sum(counts.values())
         logger.info(
             "Scoped interrupt via /stop_%s from user %d attempted=%d interrupted=%d inactive=%d stale=%d failed=%d",
@@ -12889,9 +13415,17 @@ class TelegramBot:
         if not self._is_authorized(update.effective_user.id):
             return
 
-        await self._ensure_background_poller(context.bot)
         route = self._route_for_message(update.effective_message)
         parsed = _schedule_scope.parse_scope_args(context.args)
+        # obs-145: before any await, so nothing sent after the stop is caught by it.
+        if parsed.scope == "all":
+            self._updates_stopped(None, _updates.ANY_TOPIC, before=update.update_id)
+        else:
+            self._updates_stopped(
+                route.chat_id, _updates.ANY_TOPIC if parsed.scope == "chat" else route.thread_id,
+                before=update.update_id,
+            )
+        await self._ensure_background_poller(context.bot)
         if parsed.scope == "all":
             # Every running agent in every tree (vault-maw0). Only routes with a live turn or a
             # connected client are touched: idle disconnected agents have nothing to stop, and
@@ -12911,6 +13445,7 @@ class TelegramBot:
                     states.insert(0, current)
             counts = await self._interrupt_scoped_states(states=states, bot=context.bot)
             cancelled_tasks = await self._cancel_running_fork_tasks(status="stopped")
+            self._snapshot_after_stop()
             logger.info(
                 "Global interrupt via /stop all from user %d interrupted=%d inactive=%d failed=%d tasks=%d",
                 update.effective_user.id,
@@ -12943,6 +13478,7 @@ class TelegramBot:
                 await self._cancel_route_fork_tasks(state.route, status="stopped")
             else:
                 self._mark_child_task_terminal_request(state.route, "stopped")
+        self._snapshot_after_stop()
         logger.info(
             "Interrupt via /stop from user %d all=%s sdk_interrupts=%d/%d",
             update.effective_user.id,
@@ -13015,6 +13551,32 @@ class TelegramBot:
             else:
                 high = mid - 1
         return capped(low)
+
+    def _tool_turn_kind(self, turn_items) -> str | None:
+        """How one model response joins a run's group of tool calls.
+
+        "tools": only tool calls or thinking lines, joins the group (the CLI
+        reports thinking as a turn of its own, which would otherwise split
+        almost every group). "opens": interim text then tool calls, starts a
+        new group. None: anything else, sent on its own.
+        """
+        seen_tool = seen_text = False
+        for item in turn_items:
+            if isinstance(item, StatusEvent) and item.type in ("tool_use", "thinking"):
+                seen_tool = True
+            elif not self._render_turn_html([item]):
+                continue
+            elif isinstance(item, TextEvent) and not seen_tool and not self._is_interrupt_marker_text(item.text):
+                seen_text = True
+            else:
+                return None
+        if not seen_tool:
+            return None
+        return "opens" if seen_text else "tools"
+
+    def _fits_one_message(self, turn_items) -> bool:
+        """Whether _flush_turn can show these items in one message with tool details."""
+        return len(pack_html(self._render_turn_html(turn_items))) == 1 or self._fit_tool_details(turn_items) is not None
 
     def _render_turn_html(
         self, turn_items: list[TextEvent | StatusEvent], *, origin_markers: tuple[str, str] | None = None,
@@ -13291,6 +13853,8 @@ class TelegramBot:
             bot=bot,
         )
         if not proceed:
+            if trigger_message is not None:
+                self._updates_done(state.route.chat_id, [trigger_message.telegram_message_id], "refused")
             self._outbox.finish(state.route)
             _, state.pending_messages = first_routing_group(pending_messages)
             return _RunOutcome(assistant_text="")
@@ -13314,6 +13878,8 @@ class TelegramBot:
             # including messages a caller drained into extra_pending (obs-52 V1:
             # an idle inbox wake lost them when this preflight raised).
             state.pending_messages = pending_messages
+            if trigger_message is not None:  # obs-145: the sender is told; not sent again at a later start
+                self._updates_done(state.route.chat_id, [trigger_message.telegram_message_id], "turn_failed")
             error = f"{type(exc).__name__}: {exc}"
             key = (state.session_id, error)
             if self._recovery_failure_notified.get(state.route) != key:
@@ -13347,10 +13913,22 @@ class TelegramBot:
             pending_messages=pending_messages,
             record_submission=self._record_callback_submission,
             reconcile_submission=self._reconcile_callback_writes,
+            inbox_owners=self._own_inboxes(state),
             direct_human=direct_human,
             spark_night_role=self._spark_night_role(state),
         )
         state.active_runner = runner
+        # obs-145: what the backend has taken in this turn, for the update table.
+        state.turn_updates = set()
+        state.turn_trigger_update = trigger_message.telegram_message_id if trigger_message else None
+        turn_updates = state.turn_updates
+
+        def _on_accepted(items) -> None:
+            turn_updates.update(item.telegram_message_id for item in items if item.telegram_message_id is not None)
+            if state.turn_trigger_update is not None:
+                turn_updates.add(state.turn_trigger_update)
+
+        runner.on_accepted = _on_accepted
 
         def _store_remaining_pending() -> None:
             nonlocal interrupt_discarded_count
@@ -13470,12 +14048,89 @@ class TelegramBot:
         # that it was intermediate, or the submitted response actually ends.
         candidate = None
 
-        async def flush_candidate(final: bool) -> None:
-            nonlocal candidate, last_answer_alerted
+        # Daniel 2026-12-22 21:45Z: consecutive tool calls share one message,
+        # "only when they're in same actual turn, differnt turns stay differnt".
+        # Model responses that only call tools (the first may open with interim
+        # text) are held and sent together; anything else this run sends, the
+        # run's end, a launch notice for a child of this route, or the hold
+        # time sends them first. A group is held at most
+        # _TOOL_GROUP_HOLD_SECONDS from its first item, so a long steady run
+        # of calls still shows progress (one message about every 20 s). The
+        # message replies to the last call only.
+        tool_group: list[TextEvent | StatusEvent] = []
+        tool_group_uuid: str | None = None
+        tool_group_timer: asyncio.Task | None = None
+        # A timed send and the run's next send go out in order.
+        tool_group_lock = asyncio.Lock()
+
+        async def flush_tool_group() -> None:
+            nonlocal tool_group, tool_group_uuid, tool_group_timer
+            timer, tool_group_timer = tool_group_timer, None
+            if timer is not None and timer is not asyncio.current_task():
+                timer.cancel()  # still sleeping: a timer that woke has already cleared itself
+            items, mapped = tool_group, tool_group_uuid
+            tool_group, tool_group_uuid = [], None
+            async with tool_group_lock:
+                if items:
+                    await self._flush_turn(
+                        state=state, bot=bot, turn_items=items,
+                        jsonl_uuid=mapped, deferred_bindings=deferred_bindings,
+                    )
+
+        self._tool_group_flushers[state.route] = flush_tool_group
+
+        async def _tool_group_timeout() -> None:
+            try:
+                await asyncio.sleep(_TOOL_GROUP_HOLD_SECONDS)
+                await flush_tool_group()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.warning("[tool_group] timed send failed route=%s", state.route, exc_info=True)
+
+        async def hold_or_flush(items: list[TextEvent | StatusEvent], mapped: str | None) -> None:
+            nonlocal tool_group, tool_group_uuid, tool_group_timer
+            if not self._render_turn_html(items):
+                # A tool result comes back as a turn end of its own with
+                # nothing to show; it must not close the group (review F1).
+                return
+            kind = self._tool_turn_kind(items)
+            if kind is None:
+                await flush_tool_group()
+                async with tool_group_lock:
+                    await self._flush_turn(
+                        state=state, bot=bot, turn_items=items,
+                        jsonl_uuid=mapped, deferred_bindings=deferred_bindings,
+                    )
+                return
+            if kind == "opens" or (tool_group and not self._fits_one_message(tool_group + items)):
+                await flush_tool_group()
+            tool_group = tool_group + list(items)
+            tool_group_uuid = mapped or tool_group_uuid
+            if tool_group_timer is None:
+                tool_group_timer = asyncio.create_task(_tool_group_timeout())
+
+        async def flush_candidate(final: bool, ask: bool = False) -> None:
+            nonlocal candidate, last_answer_alerted, tool_group, tool_group_uuid
+            await flush_tool_group()
             if candidate is None:
                 return
             items, mapped = candidate
             candidate = None
+            said = "".join(item.text for item in items if isinstance(item, TextEvent))
+            held = not final and held_texts.refused(said, state.session_id)
+            if ask and not held:
+                try:
+                    held = not await self._may_send_before_tool(state, said)
+                except asyncio.CancelledError:
+                    # The run ends here; its last flush sends the text and the tool line after it.
+                    tool_group, tool_group_uuid = [*items, *turn_items], mapped
+                    raise
+            if held:
+                logger.info("[run_and_send] a text the try-first check refused stays unsent route=%s", state.route)
+                items = [item for item in items if not isinstance(item, TextEvent)]
+                if not self._render_turn_html(items):
+                    return
             if final:
                 alerted_tags.clear()
                 pending_tags.clear()
@@ -13570,6 +14225,16 @@ class TelegramBot:
                 )
             else:
                 _ctx_line = "\nContext: first turn"
+            if (
+                state.inflight_first_turn
+                and trigger_message is not None
+                and trigger_message.sender_user_id is not None
+                and trigger_message.sender_user_id == self._config.telegram_principal_user_id
+            ):
+                # Before his words, so they stay the last thing in the message.
+                remember = _remember_list_block(self._config.vault_path)
+                if remember:
+                    run_user_text = f"{remember}\n\n{run_user_text}"
             run_user_text = f"<system-note>\nTime: {_now_str}{_ctx_line}\n</system-note>\n\n{run_user_text}"
 
             # A restarted turn can still be in the same stalled episode. Keep
@@ -13647,6 +14312,7 @@ class TelegramBot:
                         # lands mid-turn.
                         at_turn_start = event_count == 1 and isinstance(working_message_id, int)
                         if event.teammates or not at_turn_start:
+                            await flush_tool_group()
                             try:
                                 if event.teammates:
                                     queued_marker_messages = await self._send_teammate_notices(
@@ -13679,7 +14345,10 @@ class TelegramBot:
 
                 if isinstance(event, TurnEndEvent):
                     if event.is_error or (candidate is not None and self._render_turn_html(turn_items)):
-                        await flush_candidate(final=False)
+                        # A text and the tool call after it are one reply, sent as two messages.
+                        await flush_candidate(final=False, ask=not event.is_error and any(
+                            isinstance(item, StatusEvent) and item.type in ("tool_use", "thinking") for item in turn_items
+                        ))
                     if event.is_error:
                         failed = True
                         visible_error_text = (event.error_text or "").strip()
@@ -13805,10 +14474,7 @@ class TelegramBot:
                     ):
                         candidate = (list(turn_items), mapped_uuid)
                     else:
-                        await self._flush_turn(
-                            state=state, bot=bot, turn_items=turn_items,
-                            jsonl_uuid=mapped_uuid, deferred_bindings=deferred_bindings,
-                        )
+                        await hold_or_flush(list(turn_items), mapped_uuid)
                     turn_items.clear()
                     continue
 
@@ -14008,6 +14674,15 @@ class TelegramBot:
             turn_settled = True
 
         finally:
+            self._updates_turn_ended(state, cancelled=isinstance(sys.exc_info()[1], asyncio.CancelledError))
+            # Held tool calls never cross into the next turn; normally already sent.
+            if tool_group or tool_group_timer is not None:
+                try:
+                    await flush_tool_group()
+                except Exception:
+                    logger.warning("[tool_group] final send failed route=%s", state.route, exc_info=True)
+            if self._tool_group_flushers.get(state.route) is flush_tool_group:
+                del self._tool_group_flushers[state.route]
             # Finish runner queue ownership before another route turn can start,
             # even if transport failed while the generator was yielding an event.
             if runner_events is not None:
@@ -14395,6 +15070,7 @@ class TelegramBot:
                 message_id,
                 last_seen,
             )
+            self._updates_done(route.chat_id, [message_id], "duplicate")
             return
         self._last_inbound_message_id_by_route[route] = max(
             last_seen or 0, message_id, last_message_id or 0,
@@ -14407,11 +15083,14 @@ class TelegramBot:
             })
         state = self._get_state(route)
         if state is None:
+            self._updates_done(route.chat_id, [message_id], "no_route")
             return
         self._persist_state_for_route(route)
         state.last_bot = context.bot
         state.warning_sent = False
-        self._clear_stop_latch(state, "user_message")
+        before_stop, note = self._update_history(state, message_id)
+        if not before_stop:
+            self._clear_stop_latch(state, "user_message")
 
         logger.info("Processing message from route %s: %s", route, self._r38_log_text(route, user_text, 100))
 
@@ -14431,14 +15110,34 @@ class TelegramBot:
         annotated_user_text = self._annotate_telegram_user_text(
             user_text, update.effective_user
         )
+        if note:
+            annotated_user_text = f"{note}\n{annotated_user_text}"
         incoming = QueuedMessage(
             text=annotated_user_text,
             telegram_message_id=update.effective_message.message_id,
             reply_to_message_id=reply_to_message_id,
+            sender_user_id=(None if getattr(update.effective_user, "is_bot", None) is not False
+                            else update.effective_user.id),
             direct_human=(update.effective_user.id in tuple(
                 getattr(self._config, "direct_human_user_ids", (227177188, 1350518665)))
                           and getattr(update.effective_user, "is_bot", None) is False),
         )
+        if before_stop:
+            # obs-145: a stop or hold is not lifted by a message from before it.
+            incoming = _dc_replace(incoming, stopped=True)
+            if state.busy:
+                state.hook_state.post_stop_messages.append(incoming)
+            else:
+                state.pending_messages = [*state.pending_messages, incoming]
+                self._outbox.finish(route)
+            self._refresh_crash_snapshot("kept_after_stop")
+            try:
+                await self._send_received_marker(
+                    route=route, bot=context.bot, reply_to_message_id=incoming.telegram_message_id,
+                )
+            except Exception:
+                logger.debug("Failed to send receipt marker for a held message", exc_info=True)
+            return
         if incoming.direct_human:
             self._outbox.prioritize(route, fresh=not inbound_admitted)
         if lock.locked() or state.busy:
@@ -14573,8 +15272,12 @@ class TelegramBot:
                 str(first_message.media_group_id),
             )
             receipt_message_ids = self._media_group_receipt_ids.pop(media_group_key, [])
+        if first_message is not None:
+            self._updates_joined(updates[0], [item.effective_message.message_id for item in updates])
         normalized = await self._normalizer.normalize_media_group(updates)
         if not normalized.agent_text.strip():
+            if first_message is not None:
+                self._updates_done(first_message.chat_id, [first_message.message_id], "empty")
             logger.info("Skipping empty normalized Telegram media group")
             return
         await self._process_message(
@@ -15354,6 +16057,7 @@ class TelegramBot:
     def _is_wake_worthy(state: TelegramSessionState, items: list) -> bool:
         """A person's message, or anything not held back (at a stop, or obs-127's held child notices), starts a turn."""
         held = [*state.held_notices, *(notice for notice, _task_id, _at in state.child_held_notices)]
+        items = [item for item in items if getattr(item, "stopped", False) is not True]
         if not held:
             return bool(items)
         return any(getattr(item, "is_human", False) or not any(item is h for h in held)
@@ -15504,6 +16208,8 @@ class TelegramBot:
         bound_uuid = bound.jsonl_uuid if bound is not None else None
         bound_session = bound.session_id if bound is not None else None
         trigger_link = self._build_message_link(route, trigger_message_id)
+        if trigger_link:  # the report is a file
+            trigger_link = self._notes_link(trigger_link, in_topic=route.thread_id is not None)
         log_file = self._resolve_runtime_log_file()
         normalized_comment = comment.strip() or "(no comment provided)"
 
@@ -15751,6 +16457,8 @@ class TelegramBot:
         terminal_status: str | None = None,
     ) -> None:
         self._outbox.retire(route)
+        if self._update_table is not None:
+            self._update_table.done_topic(route.chat_id, route.thread_id, "topic_gone")
         self._cancel_launcher_waits(route)
         self._state_store._require_conn().execute(
             "DELETE FROM telegram_callbacks WHERE chat=? AND topic IS ?", (route.chat_id, route.thread_id),
@@ -15817,6 +16525,7 @@ class TelegramBot:
         lineage_name: str | None = None,
         lineage_origin: str | None = None,
         model: str | None = None,
+        model_choice: str | None = None,
         effort: str | None = None,
         inherit_schedules: bool = True,
         env_override: dict[str, str] | None = None,
@@ -15827,9 +16536,31 @@ class TelegramBot:
     ) -> dict[str, Any]:
         from obs_agent.effort import child_effort_override, build_effort_env, resolve_effort
 
-        child_model = resolve_model(model) if model else parent_state.session_manager.effective_model
+        # A fork copies its parent's transcript, so it starts on the parent's version and
+        # keeps it for that session (SessionManager.effective_model); an alias moves on at its
+        # next new session.
+        child_request = model_choice or (
+            model_request(model) if model else parent_state.session_manager.requested_model
+        )
+        # The model the child's first session runs on: the given (resolved) one, else for a
+        # fork the parent's running version (the copied history's), else the request resolved.
+        child_model = resolve_model(model) if model else (
+            parent_state.session_manager.effective_model if is_fork else resolve_model(child_request)
+        )
+        if is_fork and not model and source_session_id and source_session_id != parent_state.session_id:
+            # /fork on a message of an older session copies that session's history: run the
+            # version it was written on when it is of the same line (CACHE-PREFIX WARNING).
+            source_version = _session_mod.session_model(source_session_id, self._config.vault_path)
+            if source_version and _same_model_line(child_request, source_version):
+                child_model = source_version + child_model[len(split_context_suffix(child_model)[0]):]
         if is_fork:
-            child_model = _fork_keeps_parent_budget(child_model, parent_state.session_manager.effective_model)
+            budgeted = _fork_keeps_parent_budget(child_model, parent_state.session_manager.effective_model)
+            if budgeted != child_model:
+                child_model = budgeted
+            # The stored choice keeps the budget the child starts with (obs-115).
+            model_suffix = child_model[len(split_context_suffix(child_model)[0]):]
+            if model_suffix and split_context_suffix(child_request)[1] is None:
+                child_request = child_request + model_suffix
         r38_mode, env_override = self._r38_launch_mode(
             parent_state=parent_state,
             child_model=child_model,
@@ -16096,7 +16827,11 @@ class TelegramBot:
         # compaction threshold, API key) for non-Claude models. When no explicit
         # model is provided, inherit the parent's effective model instead of
         # falling back to the shared config default.
-        child_state.session_manager.model_override = child_model
+        child_state.session_manager.model_override = child_request
+        if child_session_id:
+            # A fork's copied history runs on the model it was written with; its next
+            # new session follows the alias.
+            _session_mod.record_session_model(child_session_id, child_model, replace=True)
         child_state.session_manager.effort_override = selected_effort
         # --- User hooks ---
         # Resolve effective hooks: explicit hooks take precedence, then
@@ -16311,7 +17046,7 @@ class TelegramBot:
         if output_file:
             lines.append(f"output_file (trusted internal record-derived): {output_file}")
         if topic_link:
-            lines.append(f"telegram_topic: {topic_link}")
+            lines.extend(self._agent_link_lines("telegram_topic", "telegram_topic_for_notes", topic_link))
         return "\n".join(lines)
 
     def _build_super_task_lifecycle_html(
@@ -17905,7 +18640,7 @@ class TelegramBot:
             prompt_file_content=str(args.get("prompt_file_content") or "").strip() or None,
             hooks=args.get("hooks"),
             # Like AgentTask fork=false: an omitted model means the launcher's own model.
-            model=args.get("model") or state.session_manager.effective_model,
+            model=args.get("model") or state.session_manager.requested_model,
             effort=args.get("effort") if args.get("effort") not in (None, "inherit") else None,
             env=args.get("env"),
             origin=origin,
@@ -18116,6 +18851,9 @@ class TelegramBot:
         prompt_file_content = str(args.get("prompt_file_content") or "").strip() or None
         model_raw = str(args.get("model") or "").strip()
         model = model_raw if model_raw and model_raw.lower() not in ("inherit", "source") else None
+        # What the child stores: an alias follows the newest version at its next new session, a
+        # full id given on purpose stays pinned (Daniel 2026-12-12; review ff006e8 F4).
+        model_choice = model_request(model) if model else None
         child_effort = args.get("effort")
         if is_fork:
             # A fork runs on its SOURCE's model and effort unless a same-family model is given
@@ -18126,6 +18864,21 @@ class TelegramBot:
                 source_jsonl_path=source_jsonl_path,
                 explicit=explicit_session_source,
             )
+            if model and is_floating_alias(model) and _same_model_line(model, source.model):
+                # CACHE-PREFIX WARNING: an alias of the source's own line means the source's running
+                # version, not the newest one; the copied history was written on it (review F3).
+                suffix = model[len(split_context_suffix(model)[0]):]
+                model = split_context_suffix(source.model)[0] + suffix if suffix.strip() else source.model
+            if model_choice is None:
+                if source.origin == "launcher":
+                    model_choice = state.session_manager.requested_model
+                else:
+                    owner_route = self._route_by_session_id.get(source_session_id) if source_session_id else None
+                    owner = self._get_state(owner_route, create=False) if owner_route is not None else None
+                    model_choice = (
+                        owner.session_manager.requested_model if owner is not None and source.origin == "route"
+                        else alias_for_line(source.model)
+                    )
             model, same_as_source = _fork_model.choose(
                 model,
                 source,
@@ -18173,6 +18926,7 @@ class TelegramBot:
             lineage_name=lineage_name,
             lineage_origin="agent_task_fork" if is_fork else "agent_task_fresh",
             model=model,
+            model_choice=model_choice,
             effort=child_effort,
             inherit_schedules=inherit_schedules,
             launcher_lineage=bool(is_fork and explicit_session_source),
@@ -19153,6 +19907,7 @@ class _TelegramPollingRequest(HTTPXRequest):
         super().__init__(connection_pool_size=1)
         self.exhausted_error: TelegramError | None = None
         self.stopping = asyncio.Event()
+        self.record_updates: Callable[[list[dict]], None] | None = None
 
     async def post(self, *args: Any, **kwargs: Any) -> Any:
         if self.exhausted_error is not None:
@@ -19165,6 +19920,14 @@ class _TelegramPollingRequest(HTTPXRequest):
         while True:
             try:
                 result = await super().post(*args, **kwargs)
+                url = str(args[0] if args else kwargs.get("url", ""))
+                if self.record_updates is not None and url.endswith("/getUpdates") and result:
+                    # obs-145: on disk before the library moves its position.
+                    try:
+                        self.record_updates(result)
+                    except Exception as exc:
+                        logger.error("[update_table] could not save updates error=%s", type(exc).__name__)
+                        raise NetworkError("could not save updates") from exc
             except BadRequest:
                 raise
             except (Conflict, NetworkError) as exc:
@@ -19211,6 +19974,7 @@ def create_telegram_app(config: OBSConfig) -> Application:
 
     bot = TelegramBot(config)
     polling_request = _TelegramPollingRequest()
+    polling_request.record_updates = bot.record_updates
     app = (
         Application.builder()
         .token(primary_token)
@@ -19221,6 +19985,8 @@ def create_telegram_app(config: OBSConfig) -> Application:
     app.bot_data["obs_telegram_bot"] = bot
     app.bot_data["obs_polling_request"] = polling_request
     app.add_error_handler(bot.handle_application_error)
+    app.add_handler(TypeHandler(Update, bot.screen_update), group=-100)
+    app.add_handler(TypeHandler(Update, bot.settle_update), group=100)
     app.add_handler(MessageHandler(filters.COMMAND, bot.log_command_update), group=-1)
     app.add_handler(
         MessageHandler(
@@ -19403,6 +20169,9 @@ async def _run_telegram_bot_once(config: OBSConfig, *, first_start: bool = True)
         resume_crash = not _PROCESS_CRASH_RESUME_ATTEMPTED
         _PROCESS_CRASH_RESUME_ATTEMPTED = True
         tg_bot.start_maintenance_resume(include_crash=resume_crash)
+        if resume_crash:
+            tg_bot.send_saved_updates_again(app)
+        tg_bot.resume_pending_voice(app.bot)
         tg_bot.start_crash_snapshot_writer()
         if resume_crash:
             _start_orphan_cli_reaper()
@@ -19450,6 +20219,49 @@ def _cli_stall_notify_seconds() -> float:
         return max(0.0, float(raw)) if raw else 1800.0
     except ValueError:
         return 1800.0
+
+
+_REMEMBER_LIST_PATH = "Projects/Personal Projects/Vault System/Remember for Next Time.md"
+_REMEMBER_LIST_MAX_CHARS = 8000  # about 2,000 tokens
+
+
+def _remember_list_block(vault_path) -> str:
+    """Daniel's "remember this" list for a chat's first message from him (vault-6l11l.3).
+
+    Written into the saved first message, so it survives resume and is part of
+    the cached prefix from the start. Same lines as register.py's task briefs.
+    """
+    try:
+        text = (Path(vault_path) / _REMEMBER_LIST_PATH).read_text(encoding="utf-8")
+    except (OSError, TypeError, ValueError):
+        return ""
+    lines = [re.sub(r"\s*%%src: ([^%]*)%%", r" (his words: \1)", line)
+             for line in text.splitlines() if line.startswith("- ") and "%%src:" in line]
+    if not lines:
+        return ""
+    head = ('<remember-list source="' + _REMEMBER_LIST_PATH + '">\n'
+            'What Daniel asked agents to remember ("you" is Daniel; apply what fits this chat, ignore the rest):\n')
+    body, used = [], len(head)
+    for line in lines:
+        if used + len(line) + 1 > _REMEMBER_LIST_MAX_CHARS:
+            body.append("- (list cut here; the rest is in the note)")
+            break
+        body.append(line)
+        used += len(line) + 1
+    # Inside a system-note: tools that read his words (autoreg, transcript-quote)
+    # already skip OBS's notes, so the list is never quoted as something he said.
+    return "<system-note>\n" + head + "\n".join(body) + "\n</remember-list>\n</system-note>"
+
+
+def _read_proc_rchar(pid: int) -> int | None:
+    """Bytes one process has read so far (sockets, pipes and files), or None."""
+    try:
+        for line in Path(f"/proc/{pid}/io").read_text().splitlines():
+            if line.startswith("rchar:"):
+                return int(line.split(":", 1)[1])
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _read_proc_cpu_seconds(pid: int) -> float | None:

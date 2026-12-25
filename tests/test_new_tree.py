@@ -269,8 +269,9 @@ class TestNewTreeModelFamilies:
     async def test_sol_shorthand_resolves_to_gpt_family(self, bot, tmp_path):
         result = await self._create(bot, tmp_path, model="sol")
         assert result["ok"] is True
-        override = self._state(bot).session_manager.model_override
-        assert override and override.startswith("gpt-") and "sol" in override
+        manager = self._state(bot).session_manager
+        assert manager.model_override == "sol"  # the alias is kept; it resolves at each new session
+        assert manager.effective_model.startswith("gpt-") and "sol" in manager.effective_model
 
     async def test_local_alias_checks_spark_then_sets_model(self, bot, tmp_path):
         with patch("obs_agent.spark.check_spark_available", return_value=None) as check:
@@ -278,7 +279,8 @@ class TestNewTreeModelFamilies:
         assert result["ok"] is True
         resolved = check.call_args.args[0]
         assert resolved.startswith("local-sparks-glm")
-        assert self._state(bot).session_manager.model_override == resolved
+        assert self._state(bot).session_manager.model_override == "glm"
+        assert self._state(bot).session_manager.effective_model == resolved
 
     async def test_local_alias_unavailable_refused_before_any_topic(self, bot, tmp_path):
         with patch("obs_agent.spark.check_spark_available", side_effect=RuntimeError("spark pair down")):

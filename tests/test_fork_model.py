@@ -192,7 +192,7 @@ _ORACLE = {
     "claude": ("claude", "claude-fable", "claude-haiku", "claude-opus", "claude-sonnet", "fable", "haiku",
                "mythos", "opus", "sonnet"),
     "gpt": ("astra", "chatgpt", "gpt", "gpt-mini", "gpt-pro", "gpt-sol", "luna", "openai", "sol", "terra"),
-    "gemini": ("gemini", "gemini-4", "gemini-flash", "gemini-pro", "hydrogen"),
+    "gemini": ("gemini", "gemini-4", "gemini-flash", "gemini-pro", "helium", "hydrogen"),
     "local": ("deepseek", "ds", "glm", "glm-5.3-flash", "glm-5.3-flash-uncensored", "glm-flash", "local-qwen",
               "qwen", "qwen-27b", "qwen-flash-next", "qwen-fn", "qwen3.8-27b", "qwen3.8-flash-next",
               "qwen3.8-flash-next-abliterated"),

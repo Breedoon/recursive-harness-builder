@@ -10,8 +10,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from obs_agent import token_savings
+
 ENTRY_FILE_SENTINEL = "<!-- OBS_AGENT_ENTRY_FILE_CONTEXT -->"
 ENTRY_FILE_CONTEXT_TAG = "obs-agent-entry-file-context"
+CACHE_SPLIT_MARKER = "<obs-cache-split/>"
 
 if TYPE_CHECKING:
     from obs_agent.config import OBSConfig
@@ -64,8 +67,18 @@ def build_entry_file_context_message(config: OBSConfig) -> str:
         f"</{ENTRY_FILE_CONTEXT_TAG}>\n\n"
         "<obs-platform-context>\n"
         f"{build_obs_platform_appendix()}\n"
+        f"{_cache_split_line()}"
         "</obs-platform-context>"
     )
+
+
+def _cache_split_line() -> str:
+    """obs-145: obs-cli puts a cache marker after the block that holds this line.
+
+    Stored with the first message, so only conversations that start while the
+    switch is on have it, and their resumes and forks keep the same bytes.
+    """
+    return f"{CACHE_SPLIT_MARKER}\n" if token_savings.enabled("shared_cache_marker") else ""
 
 
 def build_obs_platform_appendix() -> str:
@@ -89,6 +102,6 @@ def build_obs_platform_appendix() -> str:
         "needed, an authorized team_name; the caller's team is inferred fail-closed. "
         "Running output is a bounded parsed snapshot. The task_id UUID is deprecated/internal "
         "compatibility data, not the public discovery identity.\n"
-        "- If you are resumed or woken because teammate messages may have arrived, "
-        "check ReadInbox before assuming there is nothing to do."
+        "- A notice about new teammate messages carries the unread messages in full; "
+        "call ReadInbox only when the notice tells you to or says nothing about their content."
     )

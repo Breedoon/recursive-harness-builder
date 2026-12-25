@@ -295,3 +295,60 @@ async def test_resume_entry_that_is_skipped_still_notifies_the_parent(config, mo
     parent = restored._get_state(PARENT, create=False)
     assert parent.hook_state.message_queue.qsize() == 1
     await restored.shutdown()
+
+
+# --- vault-rcbrn: a long reply still arriving is not a stall ------------------------
+
+
+async def _sweep_reading(bot, now: float, cpu: float, rchar: int) -> int:
+    return await bot._cli_hang_sweep(now=now, read_cpu=lambda pid: cpu, read_rchar=lambda pid: rchar)
+
+
+@pytest.mark.asyncio
+async def test_long_reply_still_streaming_is_not_marked_stalled(stalled_child):
+    """22 Dec: 76 GLM replies of 4000+ tokens wrote nothing to the JSONL for 10-35 min."""
+    bot, rec, parent, killed, sent_html, _ = stalled_child
+    await _sweep_reading(bot, 1000.0, 0.0, 100)
+    for i, now in enumerate((1600.0, 2200.0, 2900.0, 3500.0), start=1):
+        await _sweep_reading(bot, now, i * 0.5, 100 + i * 4096)  # model stream bytes keep arriving
+    assert killed == []
+    assert rec.stalled_since is None
+    assert _team_status(bot, rec.task_id)["runtime_status"] == "running"
+    assert parent.hook_state.message_queue.qsize() == 0
+    assert sent_html.await_args_list == []
+
+
+@pytest.mark.asyncio
+async def test_reading_stops_then_the_quiet_stretch_counts_from_the_last_byte(stalled_child):
+    bot, rec, parent, _, _, _ = stalled_child
+    await _sweep_reading(bot, 1000.0, 0.0, 100)
+    await _sweep_reading(bot, 1500.0, 0.0, 5000)  # last byte read around here
+    await _sweep_reading(bot, 3000.0, 0.0, 5000)  # 1500 s since the last byte: under 30 min
+    assert rec.stalled_since is None and parent.hook_state.message_queue.qsize() == 0
+    await _sweep_reading(bot, 3400.0, 0.0, 5000)  # 1900 s with nothing read
+    assert rec.stalled_since == 1000.0
+    assert parent.hook_state.message_queue.qsize() == 1
+
+
+@pytest.mark.asyncio
+async def test_reading_again_clears_a_shown_stall(stalled_child):
+    bot, rec, parent, _, _, _ = stalled_child
+    await _sweep_reading(bot, 1000.0, 0.0, 100)
+    await _sweep_reading(bot, 2900.0, 0.0, 100)
+    assert rec.stalled_since is not None
+    parent.hook_state.message_queue.get_nowait()
+    await _sweep_reading(bot, 3000.0, 0.0, 9000)  # the tool or model started sending again
+    assert rec.stalled_since is None
+    assert _team_status(bot, rec.task_id)["runtime_status"] == "running"
+    await _sweep_reading(bot, 4900.0, 0.0, 9000)  # quiet again for 1900 s: a new episode
+    assert parent.hook_state.message_queue.qsize() == 1
+
+
+def test_read_proc_rchar_reads_this_process():
+    import os
+    from obs_agent.telegram import _read_proc_rchar
+
+    first = _read_proc_rchar(os.getpid())
+    Path("/proc/self/status").read_text()
+    assert first is not None and _read_proc_rchar(os.getpid()) > first
+    assert _read_proc_rchar(2**22 + 12345) is None

@@ -204,14 +204,9 @@ def _same_code(report: dict, target: dict) -> tuple[bool, str]:
 #    ops-1.11.2 (2026-10-16): wire bodies pure append, same cache key, and 15104 is a cached length
 #    shared across conversations (provider served a shorter shared-prefix entry). Only two
 #    pure-append partial reads are known (both 15104), so no other partial ratio is accepted.
-# 3. Claude route, scenario `recovery_multi`, class `tail-block-append`, ratio 0.85-0.95: the open
-#    "Continue from where you left off." mechanism (bead vault-1r7n.9). Observed 0.8721, 0.9216,
-#    0.944.
 KNOWN_INTERMITTENT_SHAPES = (
     {"provider": "codex", "scenario": None, "class": "append", "min_ratio": 0.0, "max_ratio": 0.0},
     {"provider": "codex", "scenario": None, "class": "append", "min_ratio": 0.835, "max_ratio": 0.835},
-    {"provider": "anthropic", "scenario": "recovery_multi", "class": "tail-block-append",
-     "min_ratio": 0.85, "max_ratio": 0.95},
 )
 RERUN_STATUSES_WITHOUT_SHAPE = ("PROVIDER-ERROR", "SKIPPED")
 # Rerun rule (bead ops-1.11.3; docs/cache-proxy-safety.md "Rerun rule"). Reruns of one scenario

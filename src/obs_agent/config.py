@@ -74,10 +74,12 @@ MODEL_RESOLUTION: dict[str, str] = {
     "openai": "gpt-6.1-terra",
     "chatgpt": "gpt-6.1-terra",
     # Google tiers
-    # Gemini 4 Hydrogen with Antigravity's own tools over ACP (ops-826.4; Daniel
-    # 2026-12-01 916de1e9:926c3632: "not just reasoning only"). Flash stays reachable
-    # by its own alias.
-    "gemini": "gemini-4-hydrogen",
+    # Gemini 4 models run with Antigravity's own tools over ACP (ops-826.4; Daniel
+    # 2026-12-01 916de1e9:926c3632: "not just reasoning only"). "gemini" is the newest,
+    # Helium (vault-2334.2); Hydrogen and Flash stay reachable by their own aliases.
+    "gemini": "gemini-helium",
+    "helium": "gemini-helium",
+    "neon": "gemini-4-neon",
     "hydrogen": "gemini-4-hydrogen",
     "gemini-4": "gemini-4-hydrogen",
     "gemini-pro": "gemini-3.1-pro-preview",
@@ -250,6 +252,62 @@ def resolve_model(shorthand: str) -> str:
     if ctx_tokens is not None:
         return resolved + _context_suffix_for_tokens(ctx_tokens)
     return resolved
+
+
+def is_floating_alias(model_str: str) -> bool:
+    """Whether a stored model choice is an alias that follows the newest version of its family."""
+    try:
+        clean, _ctx = split_context_suffix(model_str)
+    except ValueError:
+        return False
+    return clean.lower().strip() in MODEL_RESOLUTION
+
+
+def model_request(shorthand: str) -> str:
+    """The form OBS stores for a model choice (Daniel 2026-12-12: "I want default to always be latest model").
+
+    An alias stays an alias, lower-cased, and is resolved when a session starts, so a
+    chat moves to the newest version at its next new session. Any other name is kept as
+    given: a full version id is a deliberate pin. The context suffix is kept.
+    """
+    clean, ctx_tokens = split_context_suffix(shorthand)
+    key = clean.lower().strip()
+    base = key if key in MODEL_RESOLUTION else clean.strip()
+    return base + (_context_suffix_for_tokens(ctx_tokens) if ctx_tokens is not None else "")
+
+
+_LINE_RES = (
+    re.compile(r"^(claude-[a-z]+)-\d[\w.-]*$"),  # claude-opus-5-6 -> claude-opus
+    re.compile(r"^gpt-[\d.]+-([a-z]+)$"),  # gpt-6.1-terra -> terra
+    # One line, so a running "gemini" session keeps its model when the alias moves (vault-077ki).
+    re.compile(r"^(gemini)-(?:\d+-)?(?:hydrogen|helium)$"),
+)
+
+
+def model_line(model_id: str) -> str:
+    """The family and tier a versioned id belongs to; an unversioned name is its own family."""
+    name = model_id.lower().strip()
+    for pattern in _LINE_RES:
+        match = pattern.match(name)
+        if match:
+            return match.group(1)
+    return name
+
+
+_LINE_ALIASES = ("opus", "sonnet", "haiku", "fable", "mythos", "terra", "sol", "luna", "astra", "gemini", "glm")
+
+
+def alias_for_line(model_id: str) -> str:
+    """The alias that follows a versioned id's line (claude-opus-5-5[1m] -> opus[1m]); else the id."""
+    try:
+        clean, ctx = split_context_suffix(model_id)
+    except ValueError:
+        return model_id
+    line = model_line(clean)
+    for alias in _LINE_ALIASES:
+        if model_line(MODEL_RESOLUTION[alias]) == line:
+            return alias + (_context_suffix_for_tokens(ctx) if ctx is not None else "")
+    return model_id
 
 
 def default_session_budget_tokens(environ: Mapping[str, str] | None = None) -> int:

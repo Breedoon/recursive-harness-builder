@@ -34,6 +34,7 @@ from claude_agent_sdk import (
     ToolUseBlock,
 )
 
+from obs_agent import inbox_notice
 from obs_agent.events import StatusEvent, summarize_tool_use
 from obs_agent.hooks import DEFAULT_COMPACTION_HANDOFF_PROMPT, HookState
 from obs_agent.metrics import log_result
@@ -368,7 +369,9 @@ class ConversationRunner:
         spark_night_role: str | None = None,
         record_submission=None,
         reconcile_submission=None,
+        inbox_owners=(),
     ) -> None:
+        self._notices = inbox_notice.Expander(inbox_owners)  # obs-145
         self._direct_human = direct_human
         self._spark_night_role = spark_night_role
         self._record_submission = record_submission
@@ -503,6 +506,11 @@ class ConversationRunner:
                 yield system_status
 
             error_text = _error_message_text(message, text_parts)
+            if (message_role == "assistant" and not error_text
+                    and getattr(message, "model", None) != "<synthetic>"
+                    and getattr(self, "_notices", None) is not None):
+                await self._notices.answered(self._hook_state)
+
             if error_text and self._hook_state.compaction_intercepted:
                 error_text = None
             if error_text and not has_text:
@@ -888,6 +896,15 @@ class ConversationRunner:
         self._session_mgr.touch()
         yield DoneEvent()
 
+    def _queued_prompt(self, items) -> str:
+        """The queued lines of one prompt, teammate notices carrying their messages (obs-145)."""
+        lines = []
+        for item in items:
+            text = item.text if item.direct_human else self._notices.expand(item.text)
+            if text is not None:
+                lines.append(_queued_line(text))
+        return "\n".join(lines)
+
     async def _submit(self, prompt: str, items=()) -> None:
         """Send one ordinary query; a new query starts a new tool wave."""
         self._hook_state.soft_queue_boundary = False
@@ -908,8 +925,18 @@ class ConversationRunner:
                            "parent_tool_use_id": None, "session_id": "default", "uuid": row_id}
 
                 await self._client.query(envelope())
+                self._notices.sent(prompt)
+                self._accepted(items)
                 return
         await self._client.query(prompt)
+        self._notices.sent(prompt)
+        self._accepted(items)
+
+    def _accepted(self, items) -> None:
+        """obs-145: tell the adapter which queued input the backend now has."""
+        callback = getattr(self, "on_accepted", None)
+        if callback is not None:
+            callback(items)
 
     def _queue_delivery_enabled(self) -> bool:
         return self._hook_state.queue_delivery_enabled()
@@ -921,12 +948,20 @@ class ConversationRunner:
         pending_count = len(pending)
         actual_message = user_message
         self._session_mgr.set_turn_foreground(self._direct_human)
+        self._notices.begin()
+        self._notices.failed()
 
         if pending:
-            prefix = "\n".join(
-                _queued_line(m.text) for m in pending
-            )
-            actual_message = f"{prefix}\n\n{user_message}"
+            prefix = self._queued_prompt(pending)
+        if not self._direct_human:
+            actual_message = self._notices.expand(user_message)
+        if pending:
+            if actual_message is None:
+                actual_message = prefix
+            else:
+                actual_message = f"{prefix}\n\n{actual_message}"
+        elif actual_message is None:
+            actual_message = user_message
 
         # 2. Get client and send query (with reconnect on connection loss)
         await self._session_mgr.recover_poisoned_session_if_needed()
@@ -1029,8 +1064,9 @@ class ConversationRunner:
                 logger.info("[inbound_soft_boundary] continuing with %d queued item(s) session_id=%s",
                             len(group), self._session_mgr.session_id)
 
+            self._notices.begin()
             continuation_prompt = (
-                "\n".join(_queued_line(m.text) for m in group)
+                self._queued_prompt(group)
                 + (
                     "\n\n(User sent these while you were working. Address them, then continue your task.)"
                     if soft else
@@ -1108,8 +1144,9 @@ class ConversationRunner:
                 break
 
             human = any(m.is_human for m in bg_remaining)
+            self._notices.begin()
             bg_prompt = (
-                "\n".join(_queued_line(m.text) for m in bg_remaining)
+                self._queued_prompt(bg_remaining)
                 + (
                     "\n\n(User sent these while you were working. Address them, then continue your task.)"
                     if soft or human else

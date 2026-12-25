@@ -19,6 +19,10 @@ class QueuedMessage:
     inbox_key: tuple[str, str, str] | None = None
     # Display metadata only. Never concatenate this into the model prompt.
     teammate: tuple[str, str, str] | None = None
+    # Telegram user id of a person's message (vault-6l11l.3: his remember list).
+    sender_user_id: int | None = None
+    # obs-145: came before a /stop; waits for the next message, never starts a turn.
+    stopped: bool = False
 
     @property
     def is_human(self) -> bool:

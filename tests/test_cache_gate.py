@@ -277,19 +277,19 @@ def test_intermittent_fail_accepted_only_after_rerun_passes(repo, tmp_path):
     _commit(repo, "src/obs_agent/session.py", "# CACHE-PREFIX WARNING\nY = 9\n")
     reports = tmp_path / "reports"
     full = _report_with(reports, repo, "a-full", "FAIL", {
-        "anthropic": {"baseline": "PASS", "recovery_multi": "FAIL"}, "codex": {"baseline": "PASS"}},
-        failures={"anthropic": {"recovery_multi": _fail("tail-block-append", 0.9216)}})
+        "anthropic": {"baseline": "PASS"}, "codex": {"baseline": "PASS", "boundary_marker": "FAIL"}},
+        failures={"codex": {"boundary_marker": _fail("append", 0.0)}})
     result = cache_gate.check(repo, base=base, report_root=reports)
-    assert not result.ok and "anthropic/recovery_multi=FAIL" in result.message
+    assert not result.ok and "codex/boundary_marker=FAIL" in result.message
     time.sleep(0.01)
-    rerun = _report_with(reports, repo, "b-rerun", "PASS", {"anthropic": {"recovery_multi": "PASS"}},
-                         scenarios=["recovery_multi"])
+    rerun = _report_with(reports, repo, "b-rerun", "PASS", {"codex": {"boundary_marker": "PASS"}},
+                         scenarios=["boundary_marker"])
     later = time.time() + 5
     os.utime(rerun / "gate.json", (later, later))
     result = cache_gate.check(repo, base=base, report_root=reports)
     assert not result.ok and "1 of 2 passing reruns" in result.message  # one lucky pass is not enough
-    rerun2 = _report_with(reports, repo, "c-rerun", "PASS", {"anthropic": {"recovery_multi": "PASS"}},
-                          scenarios=["recovery_multi"])
+    rerun2 = _report_with(reports, repo, "c-rerun", "PASS", {"codex": {"boundary_marker": "PASS"}},
+                          scenarios=["boundary_marker"])
     os.utime(rerun2 / "gate.json", (later + 1, later + 1))
     result = cache_gate.check(repo, base=base, report_root=reports)
     assert result.ok and result.report == full
@@ -323,8 +323,6 @@ def _full_fail_then_rerun(repo, tmp_path, provider, scenario, failure, sequence=
     ("codex", "cch_collision", _fail("append", 0.0)),          # observed 2026-10-15
     ("codex", "boundary_marker", _fail("append", 0.835)),      # observed 2026-10-15, pure append
     ("codex", "reminder_block", _fail("append", 0.0)),         # observed 2026-10-16
-    ("anthropic", "recovery_multi", _fail("tail-block-append", 0.8721)),
-    ("anthropic", "recovery_multi", _fail("tail-block-append", 0.944)),
     ("codex", "baseline", {"status": "PROVIDER-ERROR", "bad_pairs": []}),
 ])
 def test_documented_shapes_accepted_after_rerun(repo, tmp_path, provider, scenario, failure):
@@ -336,7 +334,7 @@ def test_documented_shapes_accepted_after_rerun(repo, tmp_path, provider, scenar
     ("anthropic", "boundary_marker", _fail("append", 0.835), "not a documented"),   # Claude short read is ours
     ("codex", "boundary_marker", _fail("history-changed", 0.0), "not a documented"),
     ("anthropic", "recovery", _fail("tail-block-append", 0.93), "not a documented"),  # wrong scenario
-    ("anthropic", "recovery_multi", _fail("tail-block-append", 0.70), "not a documented"),
+    ("anthropic", "recovery_multi", _fail("tail-block-append", 0.944), "not a documented"),  # no Claude shape is accepted
     ("codex", "baseline", _fail("tools-changed", 0.5), "not a documented"),
     ("codex", "baseline", {"status": "FAIL", "bad_pairs": []}, "without bad pairs"),
     ("codex", "boundary_marker", _fail("append", 0.9), "not a documented"),    # unobserved partial read
@@ -435,14 +433,14 @@ def test_report_missing_a_provider_refused(repo, tmp_path):
 
 # Rerun rule (bead ops-1.11.3): reruns read in time order; no FAIL after a pass, at most one failed
 # rerun (itself a documented shape), then two passes after any FAIL; PROVIDER-ERROR/SKIPPED are no verdict.
-_RM = ("anthropic", "recovery_multi", _fail("tail-block-append", 0.9241))
+_RM = ("codex", "cch_collision", _fail("append", 0.0))
 _GPT0 = ("codex", "boundary_marker", _fail("append", 0.0))
 
 
 @pytest.mark.parametrize("shape,sequence", [
     (_RM, ("PASS", "PASS")),
     (_RM, ("PASS", "PASS", "PASS")),
-    (_RM, (_fail("tail-block-append", 0.8721), "PASS", "PASS")),       # one documented failed rerun
+    (_RM, (_fail("append", 0.0), "PASS", "PASS")),       # one documented failed rerun
     (_RM, ("PASS", "PROVIDER-ERROR", "PASS")),                          # no-verdict rerun skipped
     (_GPT0, ("SKIPPED", "PASS", "PASS")),
     (("codex", "baseline", {"status": "PROVIDER-ERROR", "bad_pairs": []}), ("PASS",)),  # no FAIL seen: one pass
@@ -459,9 +457,9 @@ def test_rerun_rule_accepts(repo, tmp_path, shape, sequence):
     # observed 2026-10-16 on 2a1eb44: full FAIL 0.9241, rerun 1 FAIL without bad pairs, rerun 2 PASS
     (_RM, ({"status": "FAIL", "bad_pairs": []}, "PASS"), "rerun FAIL: FAIL without bad pairs"),
     (_RM, ({"status": "FAIL", "bad_pairs": []}, "PASS", "PASS"), "rerun FAIL: FAIL without bad pairs"),
-    (_RM, ("PASS", _fail("tail-block-append", 0.9), "PASS", "PASS"), "after a passing rerun"),
-    (_RM, ("PASS", "PASS", _fail("tail-block-append", 0.9)), "after a passing rerun"),
-    (_RM, (_fail("tail-block-append", 0.9),) * 2 + ("PASS", "PASS"), "2 failed reruns"),
+    (_RM, ("PASS", _fail("append", 0.0), "PASS", "PASS"), "after a passing rerun"),
+    (_RM, ("PASS", "PASS", _fail("append", 0.0)), "after a passing rerun"),
+    (_RM, (_fail("append", 0.0),) * 2 + ("PASS", "PASS"), "2 failed reruns"),
     (_RM, (_fail("history-changed", 0.5), "PASS", "PASS"), "rerun FAIL: history-changed"),
     (_RM, (_fail("tail-block-append", 0.70), "PASS", "PASS"), "not a documented"),
     (_GPT0, ("PASS", _fail("append", 0.0), "PASS"), "after a passing rerun"),

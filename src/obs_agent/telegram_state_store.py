@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import time
@@ -16,6 +17,8 @@ def _route_key(chat_id: int, thread_id: int | None) -> str:
     thread_token = "none" if thread_id is None else str(thread_id)
     return f"{chat_id}:{thread_token}"
 
+
+logger = logging.getLogger("obs_agent.telegram_state_store")
 
 @dataclass(frozen=True)
 class PersistedRouteState:
@@ -36,6 +39,12 @@ class PersistedRouteState:
     explicit_env_json: str | None = None
     spark_night_pi: bool = False
     idle_reset_pending: bool = False
+    # The stored choice as given (an alias follows the newest version at each new
+    # session); model_override keeps the resolved id the session runs on, which
+    # scripts outside OBS read.
+    model_request: str | None = None
+    # The model_override value written together with model_request (rollback detection).
+    model_request_for: str | None = None
 
 
 @dataclass(frozen=True)
@@ -428,6 +437,16 @@ class TelegramStateStore:
         )
         self._ensure_column_exists(
             table="route_state",
+            column="model_request",
+            declaration="TEXT",
+        )
+        self._ensure_column_exists(
+            table="route_state",
+            column="model_request_for",
+            declaration="TEXT",
+        )
+        self._ensure_column_exists(
+            table="route_state",
             column="user_hooks_json",
             declaration="TEXT",
         )
@@ -474,6 +493,84 @@ class TelegramStateStore:
             WHERE notify_on_completion != 1
             """
         )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS session_model (session_id TEXT PRIMARY KEY, model TEXT NOT NULL, recorded_at REAL NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS session_effort (session_id TEXT PRIMARY KEY, effort TEXT NOT NULL, recorded_at REAL NOT NULL)"
+        )
+        self._migrate_model_requests_once()
+
+    # Versions that an alias resolved to before 2026-12-23 and the alias that now
+    # follows their line. Rows stored with one of these became pinned only because
+    # OBS stored the resolved id; the one-time migration below gives them their alias
+    # back, so they move to the newest version at their next new session (Daniel
+    # 2026-12-12: "I want default to always be latest model"). A running session keeps
+    # its version (SessionManager.effective_model). Anything else stays pinned.
+    _LEGACY_ALIAS_TARGETS = {
+        "claude-opus-5-5": "opus",
+        "claude-opus-5-6": "opus",
+        "claude-sonnet-5-5": "sonnet",
+        "claude-sonnet-5-6": "sonnet",
+        "claude-haiku-5-5": "haiku",
+        "claude-fable-5-2": "fable",
+        "claude-mythos-5-2": "mythos",
+        "gpt-6.1-terra": "terra",
+        "gpt-6.2-sol": "sol",
+        "gpt-6-luna": "luna",
+        "gpt-6.3-astra": "astra",
+        "gemini-4-hydrogen": "gemini",
+        "local-sparks-glm-5.3-flash-uncensored": "glm",
+    }
+
+    def _migrate_model_requests_once(self) -> None:
+        conn = self._require_conn()
+        conn.execute("CREATE TABLE IF NOT EXISTS obs_migration (name TEXT PRIMARY KEY, done_at REAL NOT NULL)")
+        name = "model_request_aliases_20261223"
+        if conn.execute("SELECT 1 FROM obs_migration WHERE name=?", (name,)).fetchone():
+            return
+        from obs_agent.config import split_context_suffix
+
+        moved = 0
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # A route whose launch named a full id chose that version on purpose: it stays pinned.
+            from obs_agent.config import is_floating_alias
+
+            deliberate: set[str] = set()
+            for row in conn.execute(
+                "SELECT t.child_chat_id, t.child_thread_id, a.requested_model FROM launch_attempt a "
+                "JOIN task_handle_state t ON t.task_id = a.task_id WHERE a.requested_model IS NOT NULL"
+            ):
+                requested = str(row["requested_model"]).strip()
+                if requested and requested.lower() not in ("inherit", "source") and not is_floating_alias(requested):
+                    deliberate.add(_route_key(int(row["child_chat_id"]), row["child_thread_id"]))
+            rows = conn.execute(
+                "SELECT route_key, model_override FROM route_state "
+                "WHERE model_request IS NULL AND model_override IS NOT NULL"
+            ).fetchall()
+            for row in rows:
+                stored = str(row["model_override"])
+                if row["route_key"] in deliberate:
+                    continue
+                try:
+                    clean, _ctx = split_context_suffix(stored)
+                except ValueError:
+                    continue
+                alias = self._LEGACY_ALIAS_TARGETS.get(clean.strip().lower())
+                if alias is None:
+                    continue
+                conn.execute(
+                    "UPDATE route_state SET model_request=?, model_request_for=? WHERE route_key=?",
+                    (alias + stored.strip()[len(clean.strip()):], stored, row["route_key"]),
+                )
+                moved += 1
+            conn.execute("INSERT INTO obs_migration (name, done_at) VALUES (?, ?)", (name, time.time()))
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        logger.info("[model_request] one-time alias migration: %d routes follow their alias", moved)
 
     def _ensure_column_exists(self, *, table: str, column: str, declaration: str) -> None:
         conn = self._require_conn()
@@ -522,7 +619,9 @@ class TelegramStateStore:
                 effort_override,
                 explicit_env_json,
                 spark_night_pi,
-                idle_reset_pending
+                idle_reset_pending,
+                model_request,
+                model_request_for
             FROM route_state
             ORDER BY updated_at ASC
             """
@@ -672,6 +771,8 @@ class TelegramStateStore:
                     if row["model_override"]
                     else None
                 ),
+                model_request=str(row["model_request"]) if row["model_request"] else None,
+                model_request_for=str(row["model_request_for"]) if row["model_request_for"] else None,
                 effort_override=str(row["effort_override"]) if row["effort_override"] else None,
                 user_hooks_json=(
                     str(row["user_hooks_json"])
@@ -887,6 +988,7 @@ class TelegramStateStore:
         explicit_env_json: str | None = None,
         spark_night_pi: bool = False,
         idle_reset_pending: bool = False,
+        model_request: str | None = None,
     ) -> None:
         conn = self._require_conn()
         now = time.time()
@@ -912,8 +1014,10 @@ class TelegramStateStore:
                 explicit_env_json,
                 spark_night_pi,
                 idle_reset_pending,
+                model_request,
+                model_request_for,
                 updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(route_key) DO UPDATE SET
                 session_id=excluded.session_id,
                 topic_title=excluded.topic_title,
@@ -930,6 +1034,8 @@ class TelegramStateStore:
                 explicit_env_json=excluded.explicit_env_json,
                 spark_night_pi=excluded.spark_night_pi,
                 idle_reset_pending=excluded.idle_reset_pending,
+                model_request=excluded.model_request,
+                model_request_for=excluded.model_request_for,
                 updated_at=excluded.updated_at
             """,
             (
@@ -958,8 +1064,47 @@ class TelegramStateStore:
                 explicit_env_json,
                 int(spark_night_pi),
                 int(idle_reset_pending),
+                model_request,
+                model_override if model_request else None,
                 now,
             ),
+        )
+
+    def load_session_effort(self, session_id: str) -> str | None:
+        """The effort a session last ran at, also after its topic moved on."""
+        row = self._require_conn().execute(
+            "SELECT effort FROM session_effort WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        return str(row["effort"]) if row else None
+
+    def save_session_effort(self, session_id: str, effort: str) -> None:
+        self._require_conn().execute(
+            "INSERT INTO session_effort (session_id, effort, recorded_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET effort=excluded.effort, recorded_at=excluded.recorded_at",
+            (session_id, effort, time.time()),
+        )
+
+    def load_session_models(self) -> dict[str, str]:
+        """The model each session runs on (SessionManager.effective_model keeps it for that session)."""
+        conn = self._require_conn()
+        return {str(r["session_id"]): str(r["model"]) for r in conn.execute("SELECT session_id, model FROM session_model")}
+
+    def save_session_models(self, models: dict[str, str]) -> None:
+        conn = self._require_conn()
+        now = time.time()
+        with self.transaction():
+            conn.executemany(
+                "INSERT INTO session_model (session_id, model, recorded_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(session_id) DO NOTHING",
+                [(sid, model, now) for sid, model in models.items()],
+            )
+
+    def save_session_model(self, session_id: str, model: str) -> None:
+        conn = self._require_conn()
+        conn.execute(
+            "INSERT INTO session_model (session_id, model, recorded_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET model=excluded.model, recorded_at=excluded.recorded_at",
+            (session_id, model, time.time()),
         )
 
     def delete_route_state(self, *, chat_id: int, thread_id: int | None) -> None:

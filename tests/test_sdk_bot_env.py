@@ -69,13 +69,14 @@ async def test_real_sdk_spawns_strip_production_tokens(tmp_path, resume, fork, p
         assert all("fixture-prod" not in value for value in env.values())
         assert "OBS_PROD_TELEGRAM_BOT_TOKEN" not in env
         assert "OBS_PROD_TELEGRAM_BOT_TOKENS" not in env
-        assert env["OBS_TEST_TELEGRAM_BOT_TOKEN"] == "fixture-test"
+        # Test bot keys are stripped too (obs-135 env strip, 23 Dec).
+        assert all("fixture-test" not in value for value in env.values())
+        assert "OBS_TEST_TELEGRAM_BOT_TOKEN" not in env
         assert env["OBS_MEDIA_TELEGRAM_BOT_TOKEN"] == "fixture-media"
-        assert env["OBS_TELEGRAM_BOT_TOKENS"] == "fixture-test"
+        assert "OBS_TELEGRAM_BOT_TOKENS" not in env
         assert env["MIXED"] == "fixture-media"
         assert env["OTHER"] == "keep-me"
-        if profile == "test":
-            assert env["OBS_TELEGRAM_BOT_TOKEN"] == "fixture-test"
+        assert "OBS_TELEGRAM_BOT_TOKEN" not in env
 
 
 @pytest.mark.asyncio
@@ -136,3 +137,44 @@ async def test_explicit_env_does_not_mutate_shared_anyio_or_daemon():
         assert dict(os.environ) == parent
     assert calls == [{"KEEP": "fixture-test"}, {"KEEP": "fixture-test"}]
     assert override["ALIAS"] == "fixture-prod"
+
+
+@pytest.mark.asyncio
+async def test_userbot_sessions_and_local_gateway_key_stay_out_of_agents():
+    from claude_agent_sdk._internal.transport import subprocess_cli
+
+    parent = {
+        "OBS_PROFILE": "prod",
+        "OBS_PROD_TELEGRAM_BOT_TOKEN": "fixture-prod",
+        "OBS_TELEGRAM_USERBOT_SESSION": "fixture-session-string",
+        "OBS_TELEGRAM_USERBOT_API_HASH": "fixture-api-hash",
+        "OBS_TELEGRAM_USERBOT_API_ID": "12345",
+        "OBS_PROD_TELEGRAM_USERBOT_SESSION": "fixture-prod-session",
+        "OBS_PROD_TELEGRAM_USERBOT_API_HASH": "fixture-prod-hash",
+        "OBS_TEST_TELEGRAM_SESSION": "fixture-test-session",
+        "OBS_TEST_TELEGRAM_API_HASH": "fixture-test-hash",
+        "OBS_TEST_TELEGRAM_API_ID": "67890",
+        "OBS_LOCAL_LLM_AUTH_TOKEN": "fixture-gateway-key",
+        "COPY": "x fixture-session-string y",
+        "SHORT_ID_TEXT": "port 12345 stays",
+        "KEEP": "keep-me",
+    }
+    # OBS hands the gateway key to local-model children under this name.
+    override = {"ANTHROPIC_AUTH_TOKEN": "fixture-gateway-key"}
+    observed = {}
+
+    async def open_process(*args, **kwargs):
+        observed.update(kwargs["env"])
+
+    with patch.dict(os.environ, parent, clear=True):
+        with patch("anyio.open_process", side_effect=open_process):
+            await subprocess_cli.anyio.open_process(["unused"], env={**parent, **override})
+        assert dict(os.environ) == parent
+    for name in parent:
+        if name.startswith("OBS_") and name != "OBS_PROFILE":
+            assert name not in observed, name
+    assert all("fixture-session" not in v and "hash" not in v for v in observed.values())
+    assert observed["COPY"] == "x  y"
+    assert observed["SHORT_ID_TEXT"] == "port 12345 stays"
+    assert observed["ANTHROPIC_AUTH_TOKEN"] == "fixture-gateway-key"
+    assert observed["KEEP"] == "keep-me"

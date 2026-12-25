@@ -178,3 +178,41 @@ def test_add_beta():
     h2 = {}
     cp._add_beta(h2, cp.MID_EFFORT_BETA)
     assert h2 == {"anthropic-beta": cp.MID_EFFORT_BETA}
+
+
+SONNET = "claude-sonnet-5-6"
+
+
+def test_sonnet_fork_with_other_effort_keeps_parents_top_level(tmp_path):
+    s = store(tmp_path)
+    cp.pin_effort(body([user("a")], "max", model=SONNET), s)
+    fork = body([user("a"), asst("x"), user("b")], None, model=SONNET)
+    cp.pin_effort(fork, s)
+    assert fork["output_config"] == {"effort": "max"}
+    assert sys_msgs(fork) == [(2, "high")]
+
+
+def test_sonnet_first_seen_mid_way_is_not_rewritten(tmp_path):
+    # A conversation running since before Sonnet was pinned was cached at its own top-level effort.
+    b = body([user("a"), asst("x"), user("b")], "max", model=SONNET)
+    assert cp.pin_effort(b, store(tmp_path))["inserted"] == 0
+    assert b["output_config"] == {"effort": "max"}
+
+
+def test_sonnet_5_0_is_not_pinned(tmp_path):
+    # The API rejects per-message effort on claude-sonnet-5 (400).
+    b = body([user("a"), asst("x"), user("b")], "max", model="claude-sonnet-5")
+    before = copy.deepcopy(b)
+    cp.pin_effort(b, store(tmp_path))
+    assert b == before
+
+
+def test_session_effort_is_kept_per_session(tmp_path):
+    from obs_agent.telegram_state_store import TelegramStateStore
+    state = TelegramStateStore(tmp_path / "state.sqlite3")
+    state.initialize()
+    assert state.load_session_effort("s1") is None
+    state.save_session_effort("s1", "max")
+    state.save_session_effort("s2", "high")
+    state.save_session_effort("s1", "xhigh")
+    assert (state.load_session_effort("s1"), state.load_session_effort("s2")) == ("xhigh", "high")

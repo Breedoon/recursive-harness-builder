@@ -24,7 +24,7 @@ import logging
 import os
 import time
 import secrets
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
@@ -156,6 +156,126 @@ _CLIENT_CONNECT_ENV_LOCK = asyncio.Lock()
 _CONNECT_ABORT_WAIT_SECONDS = 2.0
 
 
+# CACHE-PREFIX WARNING: the model a session runs on, by session id. An alias resolves to
+# the newest version when a session starts; every later build of that same conversation
+# (resume, restart, reconnect, recovery fork, reply to an older session) must reuse the
+# recorded version, or the API silently re-bills the whole history. Persisted by the
+# Telegram transport (TelegramStateStore.session_model); see docs/cache-proxy-safety.md.
+_SESSION_MODELS: dict[str, str] = {}
+_SESSION_MODEL_SAVER: "Callable[[str, str], None] | None" = None
+_NO_TRANSCRIPT_MODEL: set[str] = set()
+
+
+def install_session_model_store(models: dict[str, str], saver: "Callable[[str, str], None] | None") -> None:
+    global _SESSION_MODEL_SAVER
+    _SESSION_MODELS.update(models)
+    _SESSION_MODEL_SAVER = saver
+
+
+def seed_session_models(models: dict[str, str]) -> dict[str, str]:
+    """Add records for sessions that have none (no save); returns the ones added."""
+    from obs_agent.config import split_context_suffix
+
+    added: dict[str, str] = {}
+    for session_id, model in models.items():
+        if not session_id or not model or session_id in _SESSION_MODELS:
+            continue
+        try:
+            clean = split_context_suffix(model)[0].strip()
+        except ValueError:
+            continue
+        _SESSION_MODELS[session_id] = added[session_id] = clean
+    return added
+
+
+def record_session_model(session_id: str | None, model: str | None, *, replace: bool = False) -> None:
+    """Record the version a session runs on; an existing record wins unless ``replace``."""
+    from obs_agent.config import split_context_suffix
+
+    if not session_id or not model:
+        return
+    try:
+        clean = split_context_suffix(model)[0].strip()
+    except ValueError:
+        return
+    if not replace and session_id in _SESSION_MODELS:
+        return
+    if _SESSION_MODELS.get(session_id) == clean:
+        return
+    _SESSION_MODELS[session_id] = clean
+    _NO_TRANSCRIPT_MODEL.discard(session_id)
+    if _SESSION_MODEL_SAVER is not None:
+        try:
+            _SESSION_MODEL_SAVER(session_id, clean)
+        except Exception:
+            logger.warning("could not persist session model session=%s", session_id, exc_info=True)
+
+
+# The effort each session ran at, so that a fork of a session whose topic has moved on
+# keeps it (obs-145). Read back through TelegramStateStore.load_session_effort.
+_SESSION_EFFORT_SAVER: "Callable[[str, str], None] | None" = None
+
+
+def install_session_effort_saver(saver: "Callable[[str, str], None] | None") -> None:
+    global _SESSION_EFFORT_SAVER
+    _SESSION_EFFORT_SAVER = saver
+
+
+def _deep_transcript_model(path: Path, limit: int = 64 * 1024 * 1024) -> str | None:
+    """The last assistant row's model, reading backwards in blocks (a large last row hides it)."""
+    block = 1024 * 1024
+    with Path(path).open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        end = pos = fh.tell()
+        carry = b""
+        while pos > 0 and end - pos < limit:
+            start = max(0, pos - block)
+            fh.seek(start)
+            chunk = fh.read(pos - start) + carry
+            pos = start
+            lines = chunk.split(b"\n")
+            carry = lines.pop(0) if pos > 0 else b""
+            for raw in reversed(lines):
+                if b'"assistant"' not in raw or b'"model"' not in raw:
+                    continue
+                try:
+                    row = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or row.get("type") != "assistant":
+                    continue
+                message = row.get("message")
+                model = message.get("model") if isinstance(message, dict) else None
+                if isinstance(model, str) and model and not model.startswith("<"):
+                    return model
+    return None
+
+
+def session_model(session_id: str, vault_path: "Path | str | None" = None) -> str | None:
+    """The recorded version of a session; for an unrecorded one, read once from its transcript.
+
+    The transcript covers sessions this process never built: forks and recovery copies of
+    an older conversation, or a session a reply brings back.
+    """
+    found = _SESSION_MODELS.get(session_id)
+    if found or vault_path is None or session_id in _NO_TRANSCRIPT_MODEL:
+        return found
+    try:
+        from obs_agent.context_jsonl import find_session_jsonl
+        from obs_agent.fork_model import jsonl_model
+
+        path = find_session_jsonl(session_id=session_id, cwd=Path(vault_path))
+        found = (jsonl_model(path) or _deep_transcript_model(path)) if path is not None else None
+    except Exception:
+        logger.debug("transcript model lookup failed session=%s", session_id, exc_info=True)
+        found = None
+    if found:
+        record_session_model(session_id, found)
+    else:
+        _NO_TRANSCRIPT_MODEL.add(session_id)
+    return found
+
+
 class SessionConnectStopped(Exception):
     """A stop arrived while this turn waited for a CLI slot or its CLI was starting (vault-twd7d.3)."""
 
@@ -179,6 +299,8 @@ class SessionManager:
         # CLI-cap reservation is released.
         self._connecting_client: ClaudeSDKClient | None = None
         self._session_id: str | None = None
+        # The model the last client was built with; recorded for the session id the CLI reports.
+        self._built_model: str | None = None
         self._turn_priority_key = secrets.token_hex(16)
         self._spark_route_key = secrets.token_hex(16)
         # P0 2026-12-03: a turn for a direct human message never waits on the live-CLI cap.
@@ -232,8 +354,20 @@ class SessionManager:
     def session_id(self) -> str | None:
         return self._session_id
 
+    def pin_session_model(self, session_id: str | None, model: str | None) -> None:
+        """Record the version a session runs on (it keeps it while that conversation lasts)."""
+        record_session_model(session_id, model, replace=True)
+
     def set_session_id(self, session_id: str) -> None:
         """Store the session ID from SDK init and record activity."""
+        if self._built_model:
+            # A new or re-keyed session keeps the model its client was built with.
+            record_session_model(session_id, self._built_model)
+            if _SESSION_EFFORT_SAVER is not None and session_id:
+                try:
+                    _SESSION_EFFORT_SAVER(session_id, self.effective_effort)
+                except Exception:
+                    logger.warning("could not persist session effort session=%s", session_id, exc_info=True)
         self._session_id = session_id
         self.last_activity = time.time()
         pending, self._pending_cli_runtime = self._pending_cli_runtime, None
@@ -301,9 +435,47 @@ class SessionManager:
         return self._sdk_env_overrides
 
     @property
+    def requested_model(self) -> str:
+        """The stored choice: an alias (follows the newest version) or a pinned id, with any budget.
+
+        Copy this, not effective_model, when another route inherits the choice.
+        """
+        if self.model_override:
+            return self.model_override
+        default = getattr(self.config, "default_model", None)
+        if default:
+            from obs_agent.config import model_request, resolve_model
+
+            try:
+                if resolve_model(default) == self.config.model:
+                    return model_request(default)
+            except ValueError:
+                pass
+        return self.config.model
+
+    @property
     def effective_model(self) -> str:
-        """Return the requested OBS model/budget, before CLI capacity translation."""
-        return self.model_override or self.config.model
+        """The resolved OBS model/budget for this session, before CLI capacity translation.
+
+        An alias resolves to the newest version when a session starts, and a running
+        session keeps the version it began on (Daniel 2026-12-12, trunk 2026-12-23: a
+        model change mid-conversation re-bills its whole cache), until /clear, a reset
+        or a checkpoint starts a new session.
+        """
+        from obs_agent.config import is_floating_alias, model_line, resolve_model, split_context_suffix
+
+        requested = self.requested_model
+        try:
+            resolved = resolve_model(requested)
+        except ValueError:
+            return requested
+        if not self._session_id or not is_floating_alias(requested):
+            return resolved
+        recorded = session_model(self._session_id, self.config.vault_path)
+        clean, _ctx = split_context_suffix(resolved)
+        if not recorded or recorded == clean or model_line(recorded) != model_line(clean):
+            return resolved
+        return recorded + resolved[len(clean):]
 
     @property
     def effective_effort(self) -> str:
@@ -635,6 +807,7 @@ class SessionManager:
                 resolved_model, context_tokens=model_window_tokens(resolved_model.model)
             )
         clean_model = resolved_model.model
+        self._built_model = clean_model
         context_tokens = resolved_model.context_tokens
         requested_model = resolved_model.model_with_context
         is_local_provider = clean_model.lower().startswith("local-")
@@ -1121,6 +1294,9 @@ class SessionManager:
                     raise AgyError(f"Antigravity connection failed: {exc}") from exc
                 self._client = client
                 self._connected = True
+                # So the session keeps this model when the "gemini" alias moves (vault-077ki).
+                self._built_model = client.model
+                self.pin_session_model(client.session_id, client.model)
                 self.hook_state.client_interrupter = client.interrupt
                 self._entry_file_context_pending = self._session_id is None
                 return client
@@ -1212,6 +1388,7 @@ class SessionManager:
     def reset(self) -> None:
         """Reset for a fresh start after memory flush."""
         self._session_id = None
+        self._built_model = None
         self.last_activity = None
         # Mark client as stale — next get_client() will create fresh
         self._connected = False
@@ -1292,6 +1469,9 @@ class SessionManager:
                 target.health.first_unsafe_tail_uuid,
                 target.health.first_poison_uuid,
             )
+            old_model = session_model(old_session_id)
+            if old_model:
+                record_session_model(new_session_id, old_model, replace=True)  # same conversation, same model
             self._session_id = new_session_id
             self.last_activity = time.time()
             _event_tap.emit("recovery", source="poisoned_session", outcome="forked", old_session_id=old_session_id, session_id=new_session_id, reason=target.health.unsafe_tail_reason, agent_name=self._sdk_env_overrides.get("CLAUDE_CODE_AGENT_NAME"), team=self._sdk_env_overrides.get("CLAUDE_CODE_TEAM_NAME"))
@@ -1310,4 +1490,5 @@ class SessionManager:
         """Async reset that also disconnects the client cleanly."""
         await self.disconnect()
         self._session_id = None
+        self._built_model = None
         self.last_activity = None

@@ -3961,6 +3961,23 @@ class TestCommands:
         )
         assert json.loads(persisted.user_hooks_json or "null") == default_hooks
 
+    def test_default_hooks_come_from_obs_settings_before_settings_json(self, config):
+        def write(name, spec):
+            (config.vault_path / ".claude" / name).write_text(
+                json.dumps({"obs": {"sessions": {"defaults": {"hooks": {"PreToolUse": spec}}}}}),
+                encoding="utf-8",
+            )
+
+        def loaded():
+            bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
+            return bot._default_new_chat_hooks
+
+        write("settings.json", "old.py::check")
+        assert loaded() == {"PreToolUse": "old.py::check"}
+        write("obs-settings.json", "new.py::check")
+        assert loaded() == {"PreToolUse": "new.py::check"}
+
+    @pytest.mark.asyncio
     async def test_agenttask_child_does_not_receive_root_default_hooks(self, config):
         default_hooks = {
             "PreToolUse": "Projects/Personal Projects/Agentic/Agentic Fractals/hooks/new_chat_guard.py::check"
@@ -5441,7 +5458,7 @@ class TestCommands:
         assert f"- Chat ID: {chat_id}" in text
         assert f"- Topic thread ID: {thread_id}" in text
         assert f"- Trigger message ID: {trigger_message_id}" in text
-        assert "https://t.me/c/555666777/321/42" in text
+        assert "tg://privatepost?channel=555666777&post=42&thread=321" in text  # the report is a file
         assert "- Runtime log file: /tmp/runtime.log" in text
         assert "- Active route session ID: sid-root" in text
         assert "- Active route head UUID: head-uuid" in text
@@ -6009,7 +6026,9 @@ class TestForkTaskRuntime:
         assert launch_text.index("team_name:") < launch_text.index("agentId:")
         task_id = launch_text.split("agentId: ", 1)[1].splitlines()[0]
         assert "output_file (trusted internal record-derived):" in launch_text
-        assert "telegram_topic: https://t.me/c/67890/321/900" in launch_text
+        assert "telegram_topic: https://t.me/c/67890/321/900 (use this in Telegram messages)" in launch_text
+        assert ("telegram_topic_for_notes: tg://privatepost?channel=67890&post=900&thread=321 "
+                "(use this in notes and files)") in launch_text
         assert task_id in bot._fork_tasks_by_id
         record = bot._fork_tasks_by_id[task_id]
         assert record.child_route == TelegramRoute(chat_id=-10067890, thread_id=321)
@@ -6151,7 +6170,8 @@ class TestForkTaskRuntime:
 
         child_state = bot._get_state(TelegramRoute(chat_id=-10067890, thread_id=334))
         assert child_state is not None
-        assert child_state.session_manager.model_override == "gpt-6.1-terra"
+        assert child_state.session_manager.model_override == "gpt"
+        assert child_state.session_manager.effective_model == "gpt-6.1-terra"
         child_options = child_state.session_manager.create_options()
         assert child_options.model == "gpt-6.1-terra[1m]"
         assert child_options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "500000"  # obs-115
@@ -6192,7 +6212,8 @@ class TestForkTaskRuntime:
 
         child_state = bot._get_state(TelegramRoute(chat_id=-10067890, thread_id=335))
         assert child_state is not None
-        assert child_state.session_manager.model_override == "gpt-6.1-terra[200k]"
+        assert child_state.session_manager.model_override == "gpt[200k]"
+        assert child_state.session_manager.effective_model == "gpt-6.1-terra[200k]"
         child_options = child_state.session_manager.create_options()
         assert child_options.model == "gpt-6.1-terra[200k]"
         assert child_options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "200000"
@@ -6233,7 +6254,8 @@ class TestForkTaskRuntime:
 
         child_state = bot._get_state(TelegramRoute(chat_id=-10067890, thread_id=336))
         assert child_state is not None
-        assert child_state.session_manager.model_override == "gpt-6.1-terra"
+        assert child_state.session_manager.model_override == "terra"
+        assert child_state.session_manager.effective_model == "gpt-6.1-terra"
         child_options = child_state.session_manager.create_options()
         assert child_options.model == "gpt-6.1-terra[1m]"
         assert child_options.env["OBS_CONTEXT_WINDOW_ESTIMATE_TOKENS"] == "500000"  # obs-115
@@ -6279,8 +6301,9 @@ class TestForkTaskRuntime:
         )
         child_state = bot._get_state(TelegramRoute(chat_id=-10067890, thread_id=336))
         assert child_state is not None
+        assert child_state.session_manager.model_override == "qwen-fn"
         assert (
-            child_state.session_manager.model_override
+            child_state.session_manager.effective_model
             == "local-sparks-qwen3.8-flash-next-abliterated"
         )
         env = child_state.session_manager.create_options().env
@@ -6659,11 +6682,13 @@ class TestForkTaskRuntime:
         assert "<task-notification>" in queued
         assert "<status>idle</status>" in queued
         assert "SECRET-42" in queued
-        assert "https://t.me/c/67890/321/910" in queued
+        assert "Telegram topic: https://t.me/c/67890/321/910 (use this in Telegram messages)" in queued
+        assert "tg://privatepost?channel=67890&post=910&thread=321 (use this in notes and files)" in queued
         send_calls = fake_bot.send_message.await_args_list
         assert "subtask: fork went idle" in send_calls[0].kwargs["text"]
         assert "open child idle notice" in send_calls[1].kwargs["text"]
         assert "https://t.me/c/67890/321/910" in send_calls[1].kwargs["text"]
+        assert "tg://" not in send_calls[1].kwargs["text"]
         run_text = run_mock.await_args.kwargs["user_text"]
         assert run_text == (
             '<prompt_file_context path="context.md">\n'
