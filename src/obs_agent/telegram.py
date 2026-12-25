@@ -29,6 +29,7 @@ from dataclasses import dataclass, field, replace as _dc_replace
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -101,7 +102,9 @@ from obs_agent import fork_model as _fork_model
 from obs_agent import fleet_health as _fleet_health
 from obs_agent import r38_gate as _r38
 from obs_agent import r38_title as _r38_title
-from obs_agent.telegram_ingest import TelegramInboundNormalizer
+from obs_agent.telegram_ingest import (
+    LONG_VOICE_SECONDS, NormalizedInbound, TelegramInboundNormalizer, voice_seconds,
+)
 from obs_agent.telegram_state_store import TelegramStateStore
 from obs_agent.telegram_userbot import TelegramUserbotProvisioner
 
@@ -331,6 +334,10 @@ def _drain_queue(queue: asyncio.Queue) -> list[QueuedMessage]:
 # A task notice carries the child's last answer, never its whole run: one notice once
 # held a whole skill text and another a compaction summary (2026-12-21, trunk compaction).
 _NOTICE_RESULT_MAX_CHARS = 8000
+
+
+# A voice message still not transcribed after this long is reported to its agent.
+_VOICE_ALERT_SECONDS = float(os.environ.get("OBS_VOICE_ALERT_SECONDS", "600"))
 
 
 def _cap_notice_result(text: str) -> str:
@@ -1129,6 +1136,7 @@ class TelegramBot:
         self._normalizer = TelegramInboundNormalizer(
             temp_root=config.telegram_temp_root,
             transcription_script=config.telegram_transcription_script,
+            voice_root=config.telegram_state_db_path.parent / "telegram-voice",
         )
 
         self._route_locks: dict[TelegramRoute, asyncio.Lock] = {}
@@ -1270,6 +1278,7 @@ class TelegramBot:
         self._schedule_limit_streak: dict[str, int] = {}
         self._primary_bot: Any | None = None
         self._media_group_receipt_ids: dict[tuple[int, int, int | None, str], list[int]] = {}
+        self._voice_notices: set[asyncio.Task[None]] = set()
         self._settings_payload = self._load_settings_payload()
         self._schedule_retry_max_attempts, self._schedule_retry_delay_seconds = (
             self._load_schedule_retry_policy(self._settings_payload)
@@ -11549,9 +11558,8 @@ class TelegramBot:
 
         try:
             if message.voice is not None:
-                normalized = await self._normalizer.normalize_update(
-                    update,
-                    transcription_progress=report_transcription_progress,
+                normalized = await self._normalize_voice(
+                    update, context, report_transcription_progress,
                 )
             else:
                 normalized = await self._normalizer.normalize_update(update)
@@ -11574,6 +11582,91 @@ class TelegramBot:
             pre_sent_status_message_ids=receipt_message_ids,
             user_warnings=normalized.user_warnings,
         )
+
+    async def _normalize_voice(
+        self, update: Update, context: Any, progress: Callable[[str], Awaitable[None]],
+    ) -> NormalizedInbound:
+        """Transcribe a voice message so that a long wait or a restart cannot hide it.
+
+        The update is saved until its text is ready, so the next start resumes it.
+        The agent is told at once about a long one, and again if any is still not
+        ready after ten minutes.
+        """
+        message = update.effective_message
+        root = self._normalizer.voice_root
+        pending = None
+        to_dict = getattr(update, "to_dict", None)
+        if root is not None and to_dict is not None:
+            folder = root / str(message.chat_id) / str(message.message_id)
+            folder.mkdir(parents=True, exist_ok=True)
+            pending = folder / "pending.json"
+            staged = folder / "pending.json.part"
+            staged.write_text(json.dumps(to_dict()), encoding="utf-8")
+            staged.replace(pending)
+
+        def notify(text: str) -> None:
+            # A system notice, not his words: queued like any background update,
+            # so a busy agent sees it mid-turn and an idle one is woken.
+            state = self._get_state(self._route_for_message(message))
+            if state is None:
+                return
+            where = f" Audio is saved under {pending.parent}." if pending else ""
+            state.hook_state.enqueue(QueuedMessage(
+                text=f"<system-note>\n{text}{where} The text follows as a separate message.\n</system-note>"
+            ))
+
+        work = asyncio.create_task(self._normalizer.normalize_update(
+            update, transcription_progress=progress,
+        ))
+        try:
+            seconds = voice_seconds(message.voice)
+            if seconds > LONG_VOICE_SECONDS:
+                notify(f"A long voice message, {round(seconds / 60)} min, has arrived and is being transcribed.")
+            done, _ = await asyncio.wait({work}, timeout=_VOICE_ALERT_SECONDS)
+            if not done:
+                notify(
+                    f"A voice message ({round(seconds / 60)} min) is still not transcribed after "
+                    f"{round(_VOICE_ALERT_SECONDS / 60)} minutes."
+                )
+            normalized = await work
+        finally:
+            work.cancel()
+        # From here it is an ordinary input, held like any typed message.
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+        return normalized
+
+    def resume_pending_voice(self, bot: Any) -> None:
+        """Finish the voice messages a restart interrupted."""
+        root = self._normalizer.voice_root
+        if root is None:
+            return
+        for pending in sorted(root.glob("*/*/pending.json"), key=lambda p: int(p.parent.name)):
+            task = asyncio.create_task(self._resume_voice(pending, bot))
+            self._voice_notices.add(task)
+            task.add_done_callback(self._voice_notices.discard)
+
+    async def _resume_voice(self, pending: Path, bot: Any) -> None:
+        try:
+            update = Update.de_json(json.loads(pending.read_text(encoding="utf-8")), bot)
+            context = SimpleNamespace(bot=bot)
+            message = update.effective_message
+            # Telegram may hand the same update over again; take it once.
+            self._pending_inbound_message_ids_by_route.setdefault(
+                self._route_for_message(message), set(),
+            ).add(message.message_id)
+            logger.info("[voice] resuming transcription interrupted by a restart: %s", pending.parent)
+
+            async def quiet(_text: str) -> None:
+                return
+
+            normalized = await self._normalize_voice(update, context, quiet)
+            await self._process_message(
+                normalized.agent_text, update, context,
+                inbound_admitted=True, user_warnings=normalized.user_warnings,
+            )
+        except Exception:
+            logger.exception("[voice] could not resume %s; its audio stays there", pending.parent)
 
     def _routes_in_chat(self, chat_id: int) -> list[TelegramRoute]:
         return [route for route in self._states_by_route if route.chat_id == chat_id]
@@ -19671,6 +19764,8 @@ async def _run_telegram_bot_once(config: OBSConfig, *, first_start: bool = True)
         resume_crash = not _PROCESS_CRASH_RESUME_ATTEMPTED
         _PROCESS_CRASH_RESUME_ATTEMPTED = True
         tg_bot.start_maintenance_resume(include_crash=resume_crash)
+        if resume_crash:
+            tg_bot.resume_pending_voice(app.bot)
         tg_bot.start_crash_snapshot_writer()
         if resume_crash:
             _start_orphan_cli_reaper()

@@ -44,6 +44,15 @@ _DEFAULT_GPU_READY_URL = "http://obs-transcription:8765/ready"
 _CPU_TRANSCRIPTION_PROGRESS = "GPU busy; transcribing on CPU"
 _CPU_OUTER_TIMEOUT_SECONDS = 1800.0
 _GPU_FULL_OUTER_TIMEOUT_SECONDS = 5700.0
+# A recording this long would outlive the CPU cap (a 79-minute note was killed
+# at 30 minutes on 2026-12-25), so it waits for the GPU first.
+LONG_VOICE_SECONDS = 600.0
+
+
+def voice_seconds(voice: Any) -> float:
+    value = getattr(voice, "duration", 0) or 0
+    total = getattr(value, "total_seconds", None)
+    return float(total() if total else value)
 
 
 def _probe_gpu_ready_now() -> bool:
@@ -76,6 +85,7 @@ class DownloadedAttachment:
     message_id: int | None = None
     media_group_id: str | None = None
     unsupported_detail: str | None = None
+    duration_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -106,8 +116,11 @@ class TelegramInboundNormalizer:
         cpu_script: Path | None = None,
         gpu_ready_probe: Callable[[], bool] | None = None,
         gpu_fallback_after_seconds: float | None = None,
+        voice_root: Path | None = None,
     ) -> None:
         self._temp_root = temp_root
+        # Voice audio and transcripts outlive restarts; the temp root does not.
+        self._voice_root = voice_root
         self._transcription_script = transcription_script
         self._cpu_python = cpu_python or Path(
             os.environ.get("OBS_TRANSCRIPTION_CPU_PYTHON", _DEFAULT_CPU_PYTHON)
@@ -128,6 +141,10 @@ class TelegramInboundNormalizer:
     @property
     def temp_root(self) -> Path:
         return self._temp_root
+
+    @property
+    def voice_root(self) -> Path | None:
+        return self._voice_root
 
     @property
     def boot_root(self) -> Path:
@@ -391,9 +408,20 @@ class TelegramInboundNormalizer:
         dest_dir: Path,
         transcription_progress: TranscriptionProgress | None,
     ) -> DownloadedAttachment:
+        if spec.kind == "voice" and self._voice_root is not None:
+            dest_dir = self._voice_root / str(message.chat_id) / str(message.message_id)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+        kept = dest_dir / self._sanitize_filename(
+            spec.original_filename, suffix=Path(spec.original_filename).suffix,
+        )
         try:
-            telegram_file = await spec.source.get_file()
-            stored_path = await self._download_file(telegram_file, dest_dir, spec)
+            # A voice message resumed after a restart is already here.
+            if (spec.kind == "voice" and self._voice_root is not None and kept.is_file()
+                    and kept.stat().st_size == spec.size_bytes):
+                stored_path = kept
+            else:
+                telegram_file = await spec.source.get_file()
+                stored_path = await self._download_file(telegram_file, dest_dir, spec)
         except Exception as exc:
             detail = _normalize_whitespace(str(exc)) or type(exc).__name__
             return DownloadedAttachment(
@@ -423,6 +451,7 @@ class TelegramInboundNormalizer:
         transcript_path = stored_path.with_suffix(".md")
         title = transcript_path.stem
         correlation_id = uuid.uuid4().hex
+        duration = voice_seconds(spec.source)
         try:
             transcription_kwargs: dict[str, Any] = {
                 "audio_file": stored_path,
@@ -430,10 +459,16 @@ class TelegramInboundNormalizer:
                 "dest_dir": dest_dir,
                 "correlation_id": correlation_id,
             }
+            if duration > 0:
+                transcription_kwargs["duration"] = duration
             if transcription_progress is not None:
                 transcription_kwargs["transcription_progress"] = transcription_progress
-            await self._run_transcription(**transcription_kwargs)
-            transcript_text = transcript_path.read_text(encoding="utf-8", errors="replace").strip()
+            if not (self._voice_root is not None and transcript_path.is_file()
+                    and _has_complete_status(transcript_path.read_text(encoding="utf-8", errors="replace"))):
+                await self._run_transcription(**transcription_kwargs)
+            transcript_text = _agent_transcript(
+                transcript_path.read_text(encoding="utf-8", errors="replace"), duration
+            )
             return DownloadedAttachment(
                 kind=downloaded.kind,
                 original_filename=downloaded.original_filename,
@@ -445,6 +480,7 @@ class TelegramInboundNormalizer:
                 transcription_correlation_id=correlation_id,
                 message_id=downloaded.message_id,
                 media_group_id=downloaded.media_group_id,
+                duration_seconds=duration,
             )
         except Exception as exc:
             detail = _normalize_whitespace(str(exc)) or type(exc).__name__
@@ -480,8 +516,12 @@ class TelegramInboundNormalizer:
         dest_dir: Path,
         correlation_id: str,
         transcription_progress: TranscriptionProgress | None = None,
+        duration: float = 0.0,
     ) -> None:
-        """GPU when it is free now, else CPU; full GPU wait only if CPU also fails."""
+        """GPU when it is free now, else CPU; full GPU wait only if CPU also fails.
+
+        A long recording waits for the GPU first and uses CPU only if that fails.
+        """
 
         async def report_progress(text: str) -> None:
             if transcription_progress is None:
@@ -499,12 +539,22 @@ class TelegramInboundNormalizer:
             "report_progress": report_progress,
         }
         errors: list[str] = []
-        gpu_ready = await asyncio.to_thread(self._gpu_ready_probe)
-        if gpu_ready:
+        long = duration > LONG_VOICE_SECONDS
+        if long:
             try:
                 await self._run_gpu_transcription(
                     **kwargs,
-                    outer_timeout=self._gpu_fallback_after_seconds,
+                    outer_timeout=_GPU_FULL_OUTER_TIMEOUT_SECONDS,
+                    wait_for_slot=True,
+                )
+                return
+            except Exception as exc:
+                errors.append(f"GPU (full wait): {_normalize_whitespace(str(exc)) or type(exc).__name__}")
+        elif await asyncio.to_thread(self._gpu_ready_probe):
+            try:
+                await self._run_gpu_transcription(
+                    **kwargs,
+                    outer_timeout=max(self._gpu_fallback_after_seconds, duration * 0.2),
                     wait_for_slot=False,
                 )
                 return
@@ -515,12 +565,16 @@ class TelegramInboundNormalizer:
 
         try:
             await report_progress(_CPU_TRANSCRIPTION_PROGRESS)
-            await self._run_cpu_transcription(**kwargs)
+            await self._run_cpu_transcription(
+                **kwargs, timeout=max(_CPU_OUTER_TIMEOUT_SECONDS, duration * 1.5)
+            )
             return
         except Exception as exc:
             errors.append(f"CPU: {_normalize_whitespace(str(exc)) or type(exc).__name__}")
 
         try:
+            if long:
+                raise RuntimeError("already tried")
             await self._run_gpu_transcription(
                 **kwargs,
                 outer_timeout=_GPU_FULL_OUTER_TIMEOUT_SECONDS,
@@ -539,6 +593,7 @@ class TelegramInboundNormalizer:
         dest_dir: Path,
         correlation_id: str,
         report_progress: Callable[[str], Awaitable[None]],
+        timeout: float = _CPU_OUTER_TIMEOUT_SECONDS,
     ) -> None:
         if not self._cpu_python.is_file() or not self._cpu_script.is_file():
             raise FileNotFoundError(
@@ -556,7 +611,7 @@ class TelegramInboundNormalizer:
         slot_path.parent.mkdir(parents=True, exist_ok=True)
         slot = slot_path.open("a+")
         try:
-            await _flock_wait(slot, timeout=_CPU_OUTER_TIMEOUT_SECONDS)
+            await _flock_wait(slot, timeout=timeout)
             child_env = {
                 **os.environ,
                 "OBS_TRANSCRIPTION_CORRELATION_ID": correlation_id,
@@ -577,7 +632,7 @@ class TelegramInboundNormalizer:
             )
             try:
                 stdout, _ = await asyncio.wait_for(
-                    proc.communicate(), timeout=_CPU_OUTER_TIMEOUT_SECONDS
+                    proc.communicate(), timeout=timeout
                 )
             except BaseException:
                 if proc.returncode is None:
@@ -787,6 +842,9 @@ class TelegramInboundNormalizer:
                 lines.append(f"MIME type: {attachment.mime_type}")
             if attachment.size_bytes is not None:
                 lines.append(f"Size bytes: {attachment.size_bytes}")
+            seconds = attachment.duration_seconds
+            if seconds >= 60:
+                lines.append(f"Duration: {round(seconds / 60)} min")
             if attachment.transcript_path is not None:
                 lines.append(f"Transcript path: {attachment.transcript_path}")
             if attachment.transcription_correlation_id:
@@ -895,6 +953,31 @@ def _has_complete_status(transcript: str) -> bool:
     return any(
         f'transcription_status: "{status}"' in transcript for status in ("ok", "degraded")
     )
+
+
+_SEGMENT_RE = re.compile(r"^- `([\d.]+)-[\d.]+` (.*)$", re.MULTILINE)
+
+
+def _agent_transcript(markdown: str, duration: float) -> str:
+    """The words once, with a time mark about every minute.
+
+    The file holds them twice (whole, and per segment) plus metadata; all of it
+    stays on disk, the agent gets one copy. Warnings are kept.
+    """
+    _, found, body = markdown.partition("# Transcript")
+    if not found:
+        return markdown.strip()
+    body, _, segment_block = body.partition("\n## Segments")
+    body = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL).strip()
+    segments = _SEGMENT_RE.findall(segment_block)
+    if segments and max(duration, float(segments[-1][0])) > 60:
+        minutes: dict[int, list[str]] = {}
+        for start, words in segments:
+            minutes.setdefault(int(float(start) // 60), []).append(words.strip())
+        marked = [f"[{minute}:00] {' '.join(words)}" for minute, words in minutes.items()]
+        warnings = [line for line in body.splitlines() if line.startswith(">")]
+        body = "\n\n".join(marked) + ("\n\n" + "\n".join(warnings) if warnings else "")
+    return f"# Transcript\n\n{body}"
 
 
 def _normalize_whitespace(text: str) -> str:
