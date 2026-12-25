@@ -36,7 +36,8 @@ class Obs:
         (self.work / "ready").unlink(missing_ok=True)
         clean = {**os.environ, "OBS_SHUTDOWN_SENTINEL": str(self.work / "shutdown-sentinel"),
                  "HOME": str(self.work / "home"),
-                 "OBS_ALERT_ROUTES": str(self.work / "alert-routes.json"), **env}
+                 "OBS_ALERT_ROUTES": str(self.work / "alert-routes.json"),
+                 "OBS_UPDATE_TABLE_MODE_FILE": str(self.work / "mode"), **env}
         clean.pop("CLAUDE_CONFIG_DIR", None)
         with (self.work / "obs.log").open("a") as out:
             self.process = subprocess.Popen(
@@ -111,6 +112,7 @@ class Obs:
 @pytest.fixture
 def obs(tmp_path):
     lane = Obs(tmp_path)
+    (tmp_path / "mode").write_text("on\n")
     yield lane
     lane.stop()
 
@@ -247,11 +249,13 @@ def test_commands_are_not_run_again(obs):
 
 
 def test_a_message_that_crashes_obs_is_given_up_after_three_resends(obs):
-    obs.start(CRASH_ON="M-BOOM")
+    # With no snapshot writer a first turn stays the table's; with one, resume's own limit applies.
+    no_snapshot = {"CRASH_ON": "M-BOOM", "OBS_CRASH_RESUME_SNAPSHOT_SECONDS": "0"}
+    obs.start(**no_snapshot)
     update = obs.say("M-BOOM")
     for _ in range(4):
         obs.until(lambda: obs.process.poll() is not None, "it crashes OBS")
-        obs.start(CRASH_ON="M-BOOM")
+        obs.start(**no_snapshot)
     obs.until(lambda: obs.state_of(update) == "done", "given up")
     obs.until(lambda: obs.sent("given up") == 1, "Daniel is told which")
     time.sleep(3)
@@ -426,3 +430,48 @@ def test_a_new_file_saves_again(obs, harm):
     harm(_db(obs))
     update = obs.say("SLOW after")
     obs.until(lambda: obs.state_of(update) == "done", "written to the file that is there now")
+
+
+@pytest.mark.parametrize("how", [signal.SIGUSR1, signal.SIGKILL])
+def test_a_new_chats_first_message_is_not_doubled_while_its_turn_starts(obs, how):
+    obs.start(SLOW_START="1", OBS_CRASH_RESUME_SNAPSHOT_SECONDS="60")
+    update = obs.say("M-FIRST")
+    obs.until(lambda: obs.state_of(update) == "done", "start written down")
+    assert obs.received() == []
+    obs.process.send_signal(how)
+    obs.until(lambda: obs.process.poll() is not None, "gone")
+    obs.start()
+    obs.until(lambda: obs.got("M-FIRST") >= 1, "resume brings it")
+    time.sleep(3)
+    assert obs.got("M-FIRST") == 1
+
+
+def test_a_message_answered_with_an_error_does_not_come_back(obs):
+    obs.start(OBS_CRASH_RESUME_SNAPSHOT_SECONDS="0")  # so only the error marks it
+    obs.say("M-SETUP")
+    obs.until(lambda: obs.got("M-SETUP") == 1, "a turn")
+    update = obs.say("M-FAILS")
+    obs.until(lambda: obs.state_of(update) == "done", "answered with the error")
+    obs.kill()
+    obs.start(OBS_CRASH_RESUME_SNAPSHOT_SECONDS="0")
+    time.sleep(3)
+    assert obs.got("M-FAILS") == 0
+
+
+@pytest.mark.parametrize("mode", [None, "watch\n"])
+def test_watch_mode_names_what_it_would_deliver_and_delivers_nothing(obs, mode):
+    (obs.work / "mode").unlink()
+    if mode:
+        (obs.work / "mode").write_text(mode)
+    (obs.work / "alert-routes.json").write_text('{"trunk": {"team": "t", "agent": "alarmed"}}')
+    obs.start()
+    update = obs.say("M-SECRET")
+    obs.until(lambda: obs.confirmed(update), "saved")
+    obs.kill()
+    obs.start()
+    obs.until(lambda: any((obs.work / "home").rglob("alarmed.json")), "trunk is told")
+    time.sleep(3)
+    assert obs.received() == [] and obs.state_of(update) == "done"
+    alert = next((obs.work / "home").rglob("alarmed.json")).read_text()
+    assert "message_id=100" in alert and "M-SECRET" not in alert
+    assert "would have delivered" in (obs.work / "obs.log").read_text()

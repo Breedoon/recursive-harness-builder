@@ -60,6 +60,18 @@ def _stamp(at: float) -> str:
     return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
+def delivering() -> bool:
+    """False is watch mode, the default: everything is written down, nothing is sent again or held.
+
+    ``on`` in the mode file switches delivery on; read at every use, so no restart is needed.
+    """
+    path = os.environ.get("OBS_UPDATE_TABLE_MODE_FILE") or "/workspace/runtime/state/obs-update-table-mode"
+    try:
+        return Path(path).read_text().strip() == "on"
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def command_of(message: dict) -> str | None:
     """The command a raw message starts with (as PTB's COMMAND filter sees it), without @bot."""
     text = message.get("text")
@@ -169,11 +181,12 @@ class UpdateTable:
             if not self._damaged():
                 return  # the binary was here first
             name = f"{self._path.name}.damaged-{_stamp(time.time()).replace(':', '')}"
+            # The marker first: a crash between the two must not leave an empty database unannounced.
+            (home / "door.damaged").write_text(f"{name}\n{why}\n")
             self._path.replace(home / name)
             journal = home / f"{self._path.name}-journal"
             if journal.exists():
                 journal.replace(home / f"{name}-journal")
-            (home / "door.damaged").write_text(f"{name}\n{why}\n")
         self._trouble(f"damaged; put aside as {name}, starting empty")
 
     def _trouble(self, what: str) -> None:
@@ -192,9 +205,13 @@ class UpdateTable:
                 try:
                     if self._conn is not None and self._conn.in_transaction:
                         self._conn.execute("ROLLBACK")
-                    if attempt == 1 and self._damaged():
+                    broken = isinstance(exc, sqlite3.DatabaseError) and not isinstance(exc, sqlite3.OperationalError)
+                    if attempt == 1 and broken and self._damaged():
                         self.close()
                         self._put_aside(exc)
+                        continue
+                    if attempt == 1 and "no such table" in str(exc):
+                        self.close()  # opening again makes it
                         continue
                 except Exception:
                     logger.warning("[update_table] recovery failed", exc_info=True)

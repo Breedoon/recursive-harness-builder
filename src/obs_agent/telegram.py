@@ -3300,7 +3300,10 @@ class TelegramBot:
                 continue
             restored: list[QueuedMessage] = []
             held = 0
-            stopped_leads = self._update_table.stopped_leads() if self._update_table is not None else set()
+            delivering = _updates.delivering()
+            stopped_leads = (
+                self._update_table.stopped_leads() if delivering and self._update_table is not None else set()
+            )
             for item in entry.queued:
                 inbox_key = tuple(item.inbox_key) if item.inbox_key else None
                 message = QueuedMessage(
@@ -3312,7 +3315,9 @@ class TelegramBot:
                     teammate=_restore_teammate(item),
                     inbox_key=inbox_key,
                 )
-                if message.is_human and (item.held or (entry.chat_id, item.telegram_message_id) in stopped_leads):
+                if delivering and message.is_human and (
+                    item.held or (entry.chat_id, item.telegram_message_id) in stopped_leads
+                ):
                     message = _dc_replace(message, stopped=True)
                 restored.append(message)
                 if item.held:
@@ -11552,7 +11557,7 @@ class TelegramBot:
         self._repeated_updates.discard(update.update_id)
         # Dropped only when it is dealt with or already on its way: without the
         # table Telegram's own redelivery would have been handled.
-        if repeated and self._update_table is not None and (
+        if repeated and self._update_table is not None and _updates.delivering() and (
             update.update_id in self._sent_again or self._update_table.is_done(update.update_id)
         ):
             logger.info("[update_table] repeated update dropped id=%s", update.update_id)
@@ -11588,7 +11593,7 @@ class TelegramBot:
 
     def _same_side_of_stop(self, first: Update, following: Update) -> bool:
         """Parts from before and after a /stop never become one message."""
-        if self._update_table is None:
+        if self._update_table is None or not _updates.delivering():
             return True
         sides = [
             self._update_table.facts(u.effective_message.chat_id, u.effective_message.message_id)[0]
@@ -11598,7 +11603,7 @@ class TelegramBot:
 
     def _update_history(self, state: TelegramSessionState, message_id: int) -> tuple[bool, str]:
         """(it came before a stop or hold, the note it is delivered with)."""
-        if self._update_table is None:
+        if self._update_table is None or not _updates.delivering():
             return False, ""
         stopped, came, tries = self._update_table.facts(state.route.chat_id, message_id)
         latched = state.hook_state.stop_latched_at
@@ -11618,23 +11623,41 @@ class TelegramBot:
         self._snapshot_after_stop()
         self._updates_done(state.route.chat_id, message_ids, "turn_began")
 
+    def _updates_first_turn(self, state: TelegramSessionState, message_id: int | None) -> None:
+        """No session file yet: the message is done once the crash snapshot holds it for resume."""
+        if message_id is None or self._crash_snapshot_task is None or self._crash_snapshot_task.done():
+            return
+        try:
+            written = self.write_crash_snapshot()
+        except Exception as exc:
+            logger.warning("Snapshot at a first turn failed error=%s", type(exc).__name__)
+            return
+        if written is not None:
+            self._updates_done(state.route.chat_id, [message_id], "turn_started")
+
     def _update_table_trouble(self, what: str) -> None:
         """Tell the agents who look after OBS, at most once an hour."""
         now = time.time()
         if now - getattr(self, "_update_table_alarm_at", 0.0) < 3600:
             return
+        self._alert_agents(
+            "Telegram message table is failing",
+            f"OBS could not use its table of Telegram updates (door.db): {what}. Messages are still "
+            "handled, but a hard crash may now lose one. Check the file and the disk.",
+            f"update-table:{int(now // 3600)}",
+        )
+        self._update_table_alarm_at = now
+
+    def _alert_agents(self, summary: str, text: str, delivery_id: str) -> None:
         routes = json.loads(Path(os.environ.get(
             "OBS_ALERT_ROUTES", "/workspace/runtime/state/alert-routes.json")).read_text())
         owner = routes.get("routes", {}).get("update-table") or routes["trunk"]
         from obs_agent.tools import append_inbox_entry_once
 
         task = asyncio.get_running_loop().create_task(append_inbox_entry_once(owner["team"], owner["agent"], {
-            "from": "OBS", "summary": "Telegram message table is failing",
-            "text": (f"OBS could not use its table of Telegram updates (door.db): {what}. Messages are still "
-                     "handled, but a hard crash may now lose one. Check the file and the disk."),
+            "from": "OBS", "summary": summary, "text": text,
             "timestamp": datetime.now(timezone.utc).isoformat(), "read": False,
-        }, delivery_id=f"update-table:{int(now // 3600)}"))
-        self._update_table_alarm_at = now
+        }, delivery_id=delivery_id))
         self._detached_wake_tasks.add(task)
         task.add_done_callback(self._detached_wake_tasks.discard)
 
@@ -11692,6 +11715,9 @@ class TelegramBot:
         table = self._update_table
         if table is None:
             return
+        if not _updates.delivering():
+            self._report_undelivered()
+            return
         for row in table.open_rows():
             try:
                 raw = json.loads(row["raw"])
@@ -11742,6 +11768,32 @@ class TelegramBot:
                 logger.exception("[update_table] could not send update again id=%s", row["id"])
         if sent:
             logger.warning("[update_table] sending %d saved update(s) again", sent)
+
+    def _report_undelivered(self) -> None:
+        """Watch mode: name what would have been delivered again (no text), then drop it."""
+        table = self._update_table
+        voice_root = self._normalizer.voice_root
+        found: list[str] = []
+        for row in table.open_rows():
+            chat, number = row["chat"], row["message"]
+            if (chat, row["lead"]) in self._resume_brings or (
+                voice_root is not None and (voice_root / str(chat) / str(number) / "pending.json").exists()
+            ):
+                continue  # OBS's own resume brings it
+            found.append(f"chat={chat} came={row['came']} message_id={number} state={row['state']}")
+            logger.warning("[update_table] watch: would have delivered %s", found[-1])
+            table.done_update(row["id"], "watched")
+        if not found:
+            return
+        shown = "; ".join(found[:30]) + (f"; and {len(found) - 30} more in the log" if len(found) > 30 else "")
+        try:
+            self._alert_agents(
+                "Messages a crash or restart left undelivered",
+                f"Watch mode: OBS would have delivered {len(found)} message(s) again, and did not. {shown}",
+                f"update-table-watch:{int(time.time())}",
+            )
+        except Exception:
+            logger.warning("[update_table] could not send the watch alert", exc_info=True)
 
     def _tell(self, bot: Any, route: TelegramRoute, message_id: int, text: str) -> None:
         async def tell() -> None:
@@ -14175,6 +14227,8 @@ class TelegramBot:
         state.answer_pending = human_input_delivered
         state.inflight_user_text = user_text
         state.inflight_first_turn = not state.session_id
+        if state.inflight_first_turn and trigger_message is not None:
+            self._updates_first_turn(state, trigger_message.telegram_message_id)
         try:
             if state.pending_obs_bootstrap is None and not self._session_heads.get(state.session_id or ""):
                 had_lineage = state.agent_lineage is not None
@@ -14644,6 +14698,8 @@ class TelegramBot:
             logger.info("[run_and_send] stopped before the CLI connected route=%s", state.route)
         except Exception as exc:
             logger.exception("Error in ConversationRunner")
+            if trigger_message is not None:  # obs-145: he gets the error; not sent again
+                self._updates_done(state.route.chat_id, [trigger_message.telegram_message_id], "turn_failed")
             await flush_candidate(final=False)
 
             error_detail = f"{type(exc).__name__}: {exc}"

@@ -76,6 +76,13 @@ def test_a_healthy_file_the_binary_just_made_is_not_moved(tmp_path):
     assert len(table.open_rows()) == 1
 
 
+def test_a_dropped_table_is_made_again(tmp_path):
+    table = UpdateTable(tmp_path / "door.db", "1")
+    table._conn.execute("DROP TABLE telegram")
+    table.put([_raw(1, 1)])
+    assert [row["id"] for row in table.open_rows()] == [1]
+
+
 async def test_the_alarm_reaches_the_inbox_of_the_agents(config, tmp_path, monkeypatch):
     routes = tmp_path / "routes.json"
     routes.write_text('{"trunk": {"team": "t", "agent": "a"}}')
@@ -149,7 +156,9 @@ def test_stop_scopes(tmp_path):
     assert {r["id"]: r["state"] for r in table.open_rows()} == {1: "stopped", 2: "new", 5: "new"}
 
 
-def test_a_message_from_before_an_agent_task_stop_does_not_lift_it(config, tmp_path):
+def test_a_message_from_before_an_agent_task_stop_does_not_lift_it(config, tmp_path, monkeypatch):
+    (tmp_path / "mode").write_text("on")
+    monkeypatch.setenv("OBS_UPDATE_TABLE_MODE_FILE", str(tmp_path / "mode"))
     bot = _bot(config, tmp_path)
     bot._update_table.put([_raw(1, 100)])
     state = bot._get_state(tg.TelegramRoute(CHAT, None))
