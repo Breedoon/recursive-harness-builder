@@ -214,14 +214,14 @@ async def test_one_place_for_three(lane):
 async def test_memory(lane):
     """Asked for: a new session with a saved text, and the message that came meanwhile. Then, at rest, only a text."""
     memory = {"name": "memory", "at": ["before_request", "idle"], "at_socket": "memory", "env": True,
-              "set": {"folder": f"{FOLDER}/memory", "from_tokens": 1, "before_cold_s": 3590, "at_least": 50, "at_rest": "save", "returns": 99}}
+              "set": {"folder": f"{FOLDER}/memory", "from_tokens": 1, "before_cold_s": 3590, "at_least": 5, "at_rest": "save", "returns": 99}}
     topic, n = await lane.new_topic(), _nonce()
     first = await _say(lane, topic, f"Remember this codeword for later: K{n}. Reply with exactly: NOTED", "NOTED")
     old = first.end["session_id"]
     await _hooks(lane, memory)
     try:
         await _write(lane, f"{FOLDER}/memory/asks/{old}", "")
-        sent = await lane.send(topic, "What is the codeword? Reply with only the codeword.")
+        sent = await lane.send(topic, "What is the codeword? Put it on a line of its own, and answer everything else I ask as well.")
         await asyncio.sleep(1)  # obs-e2e-lint: allow (the message has to come while the memory is written)
         await lane.send(topic, f"One more thing: reply with exactly LATE-{n}")
         await _seen(lane, topic, f"K{n}", sent, 180)
@@ -229,7 +229,8 @@ async def test_memory(lane):
         rows = await _rows(lane, old)
         new = [r["in"] for r in rows if r.get("in")]
         errors = await lane.exec("sh", "-c", f"cd {FOLDER}/memory/jobs && tail -n 5 *.err *.code *.out | head -c 3000")
-        assert new, (errors.get("stdout"), [r for r in rows if r["type"] in ("obs-state", "obs-alert")])
+        if not new:
+            raise AssertionError(errors.get("stdout"))  # whole, as pytest shortens what an assert compares
         third = await _say(lane, topic, f"Reply in two lines: the codeword, then this code: C-{n}", f"C-{n}")
         assert third.end["session_id"] == new[-1]
         for _ in range(90):
