@@ -33,7 +33,7 @@ from obs_agent.agy_client import AGY_BINARY, AgyError, AgyResultMessage, agy_hom
 
 logger = logging.getLogger(__name__)
 
-ACP_MODELS = {"gemini-4-hydrogen"}
+ACP_MODELS = {"gemini-4-hydrogen", "gemini-helium"}
 # OBS tools an Antigravity agent gets through its tool server (obs_agent.agy_mcp). Forks stay out:
 # an Antigravity conversation cannot be forked.
 ACP_OBS_TOOLS = ("SendInboxMessage", "ReadInbox", "search_team", "session_lineage", "AgentTask",
@@ -393,7 +393,7 @@ class AcpAgyClient:
             # A previous turn is still open (e.g. a cancel not yet honoured): reconnecting and
             # resuming is the clean way on.
             raise AcpProcessGone("Antigravity is still finishing the previous turn")
-        note = (f"OBS provider note: you are an OBS agent on Gemini 4 through Antigravity, with your own file "
+        note = (f"OBS provider note: you are an OBS agent on a Gemini model through Antigravity, with your own file "
                 f"and shell tools. Your workspace is {self.workspace}; the vault is {self.vault}. OBS answers "
                 "tool permission prompts: reads of Daniel's recordings and anything derived from them are "
                 "refused (R38), as is the Antigravity login. OBS's own tools (SendInboxMessage, ReadInbox, "

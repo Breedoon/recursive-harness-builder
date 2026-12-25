@@ -74,10 +74,11 @@ MODEL_RESOLUTION: dict[str, str] = {
     "openai": "gpt-6.1-terra",
     "chatgpt": "gpt-6.1-terra",
     # Google tiers
-    # Gemini 4 Hydrogen with Antigravity's own tools over ACP (ops-826.4; Daniel
-    # 2026-12-01 916de1e9:926c3632: "not just reasoning only"). Flash stays reachable
-    # by its own alias.
-    "gemini": "gemini-4-hydrogen",
+    # Gemini 4 models run with Antigravity's own tools over ACP (ops-826.4; Daniel
+    # 2026-12-01 916de1e9:926c3632: "not just reasoning only"). "gemini" is the newest,
+    # Helium (vault-2334.2); Hydrogen and Flash stay reachable by their own aliases.
+    "gemini": "gemini-helium",
+    "helium": "gemini-helium",
     "hydrogen": "gemini-4-hydrogen",
     "gemini-4": "gemini-4-hydrogen",
     "gemini-pro": "gemini-3.1-pro-preview",
@@ -277,6 +278,8 @@ def model_request(shorthand: str) -> str:
 _LINE_RES = (
     re.compile(r"^(claude-[a-z]+)-\d[\w.-]*$"),  # claude-opus-5-6 -> claude-opus
     re.compile(r"^gpt-[\d.]+-([a-z]+)$"),  # gpt-6.1-terra -> terra
+    # One line, so a running "gemini" session keeps its model when the alias moves (vault-077ki).
+    re.compile(r"^(gemini)-(?:\d+-)?(?:hydrogen|helium)$"),
 )
 
 

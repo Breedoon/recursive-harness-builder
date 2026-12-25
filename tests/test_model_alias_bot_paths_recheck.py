@@ -89,3 +89,15 @@ async def test_gemini_routes_follow_a_new_gemini(config):
 
 async def test_opus_routes_follow_a_new_opus(config):
     assert await _restart_after_remap(config, "opus", NEW, "claude-opus-5-7") == ("opus", "claude-opus-5-7")
+
+async def test_running_hydrogen_session_keeps_hydrogen_when_gemini_is_helium(config):
+    old = "gemini-4-hydrogen"
+    from obs_agent import config as c
+    with patch.dict(c.MODEL_RESOLUTION, {"gemini": old}):
+        bot = mk(config); st = running(bot, "s-1", alias="gemini", version=old)
+        bot._persist_state_for_route(st.route); await bot.shutdown()
+    b2 = mk(config)
+    if b2._get_state(st.route, create=False) is None: b2._restore_state_from_store()
+    m = b2._get_state(st.route, create=False).session_manager
+    assert m.effective_model == old
+    m.reset(); assert m.effective_model == "gemini-helium"

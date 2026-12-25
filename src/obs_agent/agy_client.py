@@ -13,7 +13,8 @@ AGY_BINARY = "/workspace/runtime/antigravity-cli/antigravity"
 AGY_HOME = "/workspace/runtime/antigravity-cli/home"
 # Gemini 3.8 Flash runs reasoning-only through this headless adapter; Gemini 4 models run
 # with tools over ACP (obs_agent.acp_client). AgentTask accepts both sets.
-AGY_MODELS = {"gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high", "gemini-4-hydrogen"}
+AGY_MODELS = {"gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high",
+              "gemini-4-hydrogen", "gemini-helium"}
 
 
 def agy_home() -> Path:

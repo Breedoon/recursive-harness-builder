@@ -1279,6 +1279,9 @@ class SessionManager:
                     raise AgyError(f"Antigravity connection failed: {exc}") from exc
                 self._client = client
                 self._connected = True
+                # So the session keeps this model when the "gemini" alias moves (vault-077ki).
+                self._built_model = client.model
+                self.pin_session_model(client.session_id, client.model)
                 self.hook_state.client_interrupter = client.interrupt
                 self._entry_file_context_pending = self._session_id is None
                 return client
