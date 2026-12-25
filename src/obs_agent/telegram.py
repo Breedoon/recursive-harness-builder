@@ -11892,6 +11892,8 @@ class TelegramBot:
                 reply_to_message_id=message.message_id,
                 text="Voice message received; transcribing." if message.voice is not None else "received",
             )
+            if message.voice is not None and receipt_message_ids:
+                self._outbox.prioritize(route, active=False)
         except Exception:
             logger.debug("Failed to send attachment receipt marker", exc_info=True)
 
@@ -11907,6 +11909,7 @@ class TelegramBot:
             status_id = self._sent_message_id(sent)
             if status_id is not None:
                 receipt_message_ids.append(status_id)
+                self._outbox.prioritize(route, active=False)
 
         try:
             if message.voice is not None:

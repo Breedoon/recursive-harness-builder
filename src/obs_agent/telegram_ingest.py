@@ -40,7 +40,7 @@ TranscriptionProgress = Callable[[str], Awaitable[None]]
 logger = logging.getLogger(__name__)
 _DEFAULT_FAST_VOICE = "/workspace/runtime/bin/voice-asr"
 _FAST_MAX_SECONDS = 185.0
-_FAST_CALL_TIMEOUT = 8.0
+_FAST_CALL_TIMEOUT = 12.0
 _DEFAULT_CPU_PYTHON = "/workspace/runtime/transcription/venv/bin/python"
 _DEFAULT_CPU_SCRIPT = "/workspace/runtime/transcription/transcribe_faster_whisper.py"
 _CPU_TRANSCRIPTION_PROGRESS = "GPU transcription unavailable; using CPU. This will take longer."
@@ -759,22 +759,6 @@ class TelegramInboundNormalizer:
             (dest_dir / _RUNNER_MARK).write_text(str(proc.pid))
             communicate_task = asyncio.create_task(proc.communicate())
 
-            async def progress_loop() -> None:
-                while True:
-                    await asyncio.sleep(30.0)
-                    await report_progress("still waiting for GPU or transcribing")
-
-            progress_task: asyncio.Task[None] | None = asyncio.create_task(progress_loop())
-
-            async def stop_progress() -> None:
-                if progress_task is None:
-                    return
-                progress_task.cancel()
-                try:
-                    await progress_task
-                except asyncio.CancelledError:
-                    pass
-
             async def terminate_group() -> None:
                 if proc.returncode is None:
                     try:
@@ -798,23 +782,20 @@ class TelegramInboundNormalizer:
                         pass
 
             try:
-                try:
-                    stdout, _ = await asyncio.wait_for(
-                        asyncio.shield(communicate_task),
-                        timeout=outer_timeout,
-                    )
-                except TimeoutError as exc:
-                    await terminate_group()
-                    transcript_path.unlink(missing_ok=True)
-                    raise RuntimeError(
-                        f"GPU voice transcription exceeded its {outer_timeout:.0f}-second bound"
-                    ) from exc
-                except BaseException:
-                    await terminate_group()
-                    transcript_path.unlink(missing_ok=True)
-                    raise
-            finally:
-                await stop_progress()
+                stdout, _ = await asyncio.wait_for(
+                    asyncio.shield(communicate_task),
+                    timeout=outer_timeout,
+                )
+            except TimeoutError as exc:
+                await terminate_group()
+                transcript_path.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"GPU voice transcription exceeded its {outer_timeout:.0f}-second bound"
+                ) from exc
+            except BaseException:
+                await terminate_group()
+                transcript_path.unlink(missing_ok=True)
+                raise
 
             if proc.returncode != 0:
                 transcript_path.unlink(missing_ok=True)
