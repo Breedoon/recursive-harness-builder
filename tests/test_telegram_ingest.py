@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from obs_agent import telegram_ingest
 from obs_agent.telegram_ingest import TelegramInboundNormalizer
 
 
@@ -89,7 +90,7 @@ def normalizer(tmp_path: Path) -> TelegramInboundNormalizer:
     instance = TelegramInboundNormalizer(
         temp_root=tmp_path / "obs-agent",
         transcription_script=tmp_path / "transcribe.sh",
-        gpu_ready_probe=lambda: True,
+        fast_voice_script=tmp_path / "absent-fast-voice",
     )
     instance.initialize()
     return instance
@@ -193,7 +194,7 @@ class TestTelegramInboundNormalizer:
         normalizer = TelegramInboundNormalizer(
             temp_root=tmp_path / "obs-agent-progress",
             transcription_script=script,
-            gpu_ready_probe=lambda: True,
+            fast_voice_script=tmp_path / "absent-fast-voice",
         )
         normalizer.initialize()
         voice = _FakeAttachment(
@@ -409,7 +410,6 @@ class TestVoiceTranscriptionFallback:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         *,
-        gpu_ready: bool = True,
         gpu_sleep: float = 0.0,
         gpu_fail: bool = False,
         cpu_fail: bool = False,
@@ -421,6 +421,7 @@ class TestVoiceTranscriptionFallback:
         monkeypatch.setenv("FAKE_MARKER_DIR", str(markers))
         monkeypatch.setenv("OBS_TRANSCRIPTION_NORMALIZER_SLOT_LOCK", str(tmp_path / "gpu-slot.lock"))
         monkeypatch.setenv("OBS_TRANSCRIPTION_NORMALIZER_CPU_SLOT_LOCK", str(tmp_path / "cpu-slot.lock"))
+        monkeypatch.setattr(telegram_ingest, "_GPU_FULL_OUTER_TIMEOUT_SECONDS", budget)
         instance = TelegramInboundNormalizer(
             temp_root=tmp_path / "obs-agent",
             transcription_script=_write_fake(
@@ -428,8 +429,7 @@ class TestVoiceTranscriptionFallback:
             ),
             cpu_python=Path(sys.executable),
             cpu_script=_write_fake(tmp_path / "cpu.py", kind="cpu", fail=cpu_fail),
-            gpu_ready_probe=lambda: gpu_ready,
-            gpu_fallback_after_seconds=budget,
+            fast_voice_script=tmp_path / "absent-fast-voice",
         )
         instance.initialize()
         return instance
@@ -451,7 +451,7 @@ class TestVoiceTranscriptionFallback:
         # vault-g7h: "degraded" (no speech despite audio energy) is complete; pass it through.
         n = self._normalizer(tmp_path, monkeypatch, gpu_status="degraded")
         out = await n.normalize_update(_make_update(_voice_message(7, "g")))
-        assert 'transcription_status: "degraded"' in out.agent_text
+        assert 'transcription_status: "degraded"' in out.attachments[0].transcript_path.read_text()
         assert out.attachments[0].transcription_error is None
         assert self._ran(tmp_path) == {"gpu"}
 
@@ -463,8 +463,8 @@ class TestVoiceTranscriptionFallback:
         assert "gpu words" not in out.agent_text
         assert self._ran(tmp_path) == {"gpu", "cpu"}
 
-    async def test_gpu_busy_goes_straight_to_cpu(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        n = self._normalizer(tmp_path, monkeypatch, gpu_ready=False)
+    async def test_cpu_fallback_reports_longer_wait(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        n = self._normalizer(tmp_path, monkeypatch, gpu_fail=True)
         progress: list[str] = []
 
         async def report(text: str) -> None:
@@ -472,11 +472,12 @@ class TestVoiceTranscriptionFallback:
 
         out = await n.normalize_update(_make_update(_voice_message(2, "b")), transcription_progress=report)
         assert "cpu words" in out.agent_text
-        assert 'device: "cpu"' in out.agent_text
+        assert 'device: "cpu"' in out.attachments[0].transcript_path.read_text()
         assert out.user_warnings == []
         assert "retry later" not in out.agent_text
-        assert progress == ["GPU busy; transcribing on CPU"]
-        assert self._ran(tmp_path) == {"cpu"}
+        assert progress == ["Waiting for the GPU transcription queue.",
+                            "GPU transcription unavailable; using CPU. This will take longer."]
+        assert self._ran(tmp_path) == {"gpu", "cpu"}
 
     async def test_gpu_failure_falls_back_to_cpu(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         n = self._normalizer(tmp_path, monkeypatch, gpu_fail=True)
@@ -508,21 +509,13 @@ class TestVoiceTranscriptionFallback:
             assert out.user_warnings == []
             assert "words" in out.agent_text
             assert "retry later" not in out.agent_text
-        assert self._ran(tmp_path) == {"gpu", "cpu"}
+        assert self._ran(tmp_path) == {"gpu"}
 
-    async def test_cpu_failure_falls_back_to_full_gpu_wait(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        n = self._normalizer(tmp_path, monkeypatch, gpu_ready=False, cpu_fail=True)
-        out = await n.normalize_update(_make_update(_voice_message(5, "e")))
-        assert "gpu words" in out.agent_text
-        assert out.user_warnings == []
-
-    async def test_everything_failing_reports_every_path(
+    async def test_everything_failing_reports_both_fallback_paths(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         n = self._normalizer(tmp_path, monkeypatch, gpu_fail=True, cpu_fail=True)
         out = await n.normalize_update(_make_update(_voice_message(6, "f")))
         error = out.attachments[0].transcription_error or ""
-        assert "GPU:" in error and "CPU:" in error and "GPU (full wait):" in error
+        assert "GPU:" in error and "CPU:" in error
         assert out.user_warnings

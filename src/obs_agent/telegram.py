@@ -105,7 +105,7 @@ from obs_agent import held_texts
 from obs_agent import r38_gate as _r38
 from obs_agent import r38_title as _r38_title
 from obs_agent.telegram_ingest import (
-    LONG_VOICE_SECONDS, NormalizedInbound, TelegramInboundNormalizer, voice_seconds,
+    LONG_VOICE_SECONDS, NormalizedInbound, TelegramInboundNormalizer, voice_seconds, write_voice_stage,
 )
 from obs_agent.telegram_state_store import TelegramStateStore
 from obs_agent.telegram_userbot import TelegramUserbotProvisioner
@@ -10980,11 +10980,12 @@ class TelegramBot:
         route: TelegramRoute,
         bot,
         reply_to_message_id: int | None,
+        text: str = "received",
     ) -> list[int]:
         receipt_message = await self._send_system_message(
             route=route,
             bot=bot,
-            text="received",
+            text=text,
             disable_notification=True,
             reply_to_message_id=reply_to_message_id,
             max_attempts=1,
@@ -11889,28 +11890,38 @@ class TelegramBot:
                 route=route,
                 bot=context.bot,
                 reply_to_message_id=message.message_id,
+                text="Voice message received; transcribing." if message.voice is not None else "received",
             )
         except Exception:
             logger.debug("Failed to send attachment receipt marker", exc_info=True)
 
         async def report_transcription_progress(text: str) -> None:
             try:
-                status_id = await self._send_system_message(
-                    chat_id=route.chat_id,
-                    text=text,
-                    route=route,
+                sent = await self._send_system_message(
+                    route=route, bot=context.bot, text=text,
+                    disable_notification=True, reply_to_message_id=message.message_id,
                 )
             except Exception:
                 logger.debug("Failed to send transcription progress", exc_info=True)
                 return
-            if isinstance(status_id, int):
+            status_id = self._sent_message_id(sent)
+            if status_id is not None:
                 receipt_message_ids.append(status_id)
 
         try:
             if message.voice is not None:
+                root = self._normalizer.voice_root
+                folder = root / str(message.chat_id) / str(message.message_id) if root is not None else None
+                if folder is not None:
+                    folder.mkdir(parents=True, exist_ok=True)
+                    write_voice_stage(folder, "receipt_processed", telegram_sent_at=message.date.timestamp(),
+                                      telegram_sender_id=user_id, receipt_enqueued=bool(receipt_message_ids))
                 normalized = await self._normalize_voice(
                     update, context, report_transcription_progress,
                 )
+                if folder is not None:
+                    current = self._get_state(route)
+                    write_voice_stage(folder, "route_handoff", agent_busy=bool(current and current.busy))
             else:
                 normalized = await self._normalizer.normalize_update(update)
         except BaseException as exc:
