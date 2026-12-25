@@ -9,6 +9,7 @@ while a step is open.
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -105,6 +106,11 @@ def _in_use(file: Path) -> bool:
         return False
 
 
+def _full(exc: BaseException) -> bool:
+    return getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL or (
+        isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT))
+
+
 class Refused(RuntimeError):
     """The turn that wants to launch this agent was stopped."""
 
@@ -180,10 +186,22 @@ class Door:
                         db.execute("ROLLBACK")
                     except sqlite3.Error:
                         pass
+                if write and _full(exc) and self._makes_room():
+                    return self.step(work)
                 if isinstance(exc, (sqlite3.Error, FileNotFoundError)):
                     self.close()
                     raise DoorClosed(f"the door's database: {exc}") from exc
                 raise
+
+    def _makes_room(self) -> bool:
+        """The disk is full: gives back the space that the core has set aside, 64 MB for each folder."""
+        for reserve in self.home.glob("*/.obs-reserve"):
+            try:
+                reserve.unlink()
+                return True
+            except OSError:
+                pass
+        return False
 
     def close(self) -> None:
         with self._lock:
@@ -262,6 +280,8 @@ class Door:
     @staticmethod
     def _put(db: sqlite3.Connection, agent: str, messages: list[Message],
              also: Callable[[sqlite3.Connection], None] | None = None) -> None:
+        if messages and not db.execute("SELECT 1 FROM agent WHERE id = ?", (agent,)).fetchone():
+            raise DoorClosed(f"{agent}: the door doesn't know this agent any more")
         for m in messages:
             db.execute(
                 # The same as `put` in the core's base.rs: one that only came back after damage waits again.
@@ -284,12 +304,18 @@ class Door:
         )
         if not lines:
             return
-        out = os.open(self.home / "door.txt", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        try:
-            os.write(out, lines.encode())
-            os.fdatasync(out)
-        finally:
-            os.close(out)
+        while True:
+            out = os.open(self.home / "door.txt", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                if os.write(out, lines.encode()) < len(lines.encode()):
+                    raise OSError(errno.ENOSPC, "only a part was written")
+                os.fdatasync(out)
+                return
+            except OSError as exc:
+                if not (_full(exc) and self._makes_room()):
+                    raise DoorClosed(f"door.txt: {exc}") from exc
+            finally:
+                os.close(out)
 
     def stop(self, agents: list[str], by: dict[str, str], first: dict[str, list[Message]] | None = None,
              also: Callable[[sqlite3.Connection], None] | None = None) -> None:
@@ -320,6 +346,25 @@ class Door:
                 also(db)
 
         self.step(work)
+
+    def give_up(self, agent: str) -> list[str]:
+        """The agent goes back to today's binary: its rows are taken away, unless something is still open or
+        waiting. Gives back what it never read, such as messages from before a stop."""
+        def work(db: sqlite3.Connection) -> list[str]:
+            row = db.execute("SELECT running, began FROM agent WHERE id = ?", (agent,)).fetchone()
+            if row is None:
+                raise DoorClosed(f"{agent}: the door doesn't know this agent")
+            if process_runs(row["running"], row["began"]) or db.execute(
+                    "SELECT 1 FROM message WHERE agent = ? AND (state <> 'over' OR (shown = 0 AND read = 1))",
+                    (agent,)).fetchone():
+                raise DoorClosed(f"{agent} still has something to do; stop it or let it finish first")
+            unread = [r["content"] for r in db.execute(
+                "SELECT content FROM message WHERE agent = ? AND read = 0 AND goes <> 'work' ORDER BY n", (agent,))]
+            db.execute("DELETE FROM message WHERE agent = ?", (agent,))
+            db.execute("DELETE FROM agent WHERE id = ?", (agent,))
+            return unread
+
+        return self.step(work)
 
     def has_messages(self, agent: str) -> bool:
         return self.step(lambda db: db.execute("SELECT 1 FROM message WHERE agent = ?", (agent,)).fetchone(),

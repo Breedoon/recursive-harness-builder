@@ -16164,7 +16164,15 @@ class TelegramBot:
                         if s.session_id and (s.busy or s.route in self._pending_resume_entries)}
                 await asyncio.to_thread(core_runner.begins, _maint.max_age_from_env(), keep)
                 self._core_started = True
-            await asyncio.to_thread(core_runner.report_damage)
+            named = await asyncio.to_thread(core_runner.report_damage)
+            if named:
+                self._alert_agents(
+                    "The door's database was damaged; look at what was open or waiting",
+                    "The database that brings messages to agents on the new core (door.db) was damaged. It was put "
+                    "aside and filled again from the conversation files, and new messages get through. What was open or "
+                    f"waiting then doesn't go on by itself: {named} names it. Please see to it that whoever still "
+                    "needs an answer gets one, and find out how it was damaged (door.db.damaged-… beside it).",
+                    f"core-door:{named.name}")
             return await asyncio.to_thread(door.due)
         except core_door.DoorClosed as exc:
             logger.warning("[core] nothing is shown or started now: %s", exc)

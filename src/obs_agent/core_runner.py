@@ -45,17 +45,20 @@ def door() -> Door:
 
 
 def core_of(sessions: SessionManager) -> str | None:
-    """The binary of the core, if this agent's next process is one."""
+    """The binary of the core, if this run is on it. A conversation that is stays there until somebody takes
+    it back (``back_to_today``), whatever the canary file says: its messages are in the door's database."""
     from obs_agent import cli_runtime
 
     state_db = sessions.config.telegram_state_db_path
     canary = cli_runtime.load_canary(cli_runtime.canary_path(state_db))
     record = cli_runtime.get_record(cli_runtime.runtime_db_path(state_db), sessions.session_id)
-    paths = canary.cli_path, record and record.cli_path
-    if not any(map(core_door.is_core_binary, paths)):
-        return None  # today's OBS, without a second look
-    path = sessions._build_options(only_looks=True).cli_path
-    return str(path) if core_door.is_core_binary(path) else None
+    had = record.cli_path if record and core_door.is_core_binary(record.cli_path) else None
+    sessions.core = had if had and os.access(had, os.X_OK) else None
+    if core_door.is_core_binary(canary.cli_path) or had and not sessions.core:
+        path = sessions._build_options(only_looks=True).cli_path
+        if core_door.is_core_binary(path):
+            sessions.core = str(path)
+    return sessions.core
 
 
 def as_message(item: QueuedMessage, chat: int | None, *, timer: str | None = None, spare: str = "") -> Message:
@@ -119,14 +122,35 @@ def nothing_resumes() -> None:
         logger.exception("[core] turns couldn't be stopped before the restart")
 
 
-def report_damage() -> None:
+def report_damage() -> Path | None:
     """The database was damaged and is filled again. What was open or waiting is named in a list, and
-    somebody has to look at it: nothing of it runs by itself."""
+    somebody has to look at it: nothing of it runs by itself. Gives the list's place, once."""
     named = door().home / "door.mend.txt"
     if named.exists() and not door().damaged():
         aside = named.with_name(f"door.mend-{core_door.now().replace(':', '')}.txt")
         named.rename(aside)
         logger.error("[core] ALERT: the door's database was damaged. What was open or waiting then: %s", aside)
+        return aside
+    return None
+
+
+def back_to_today(session: str, state_db: Path | None = None) -> list[str]:
+    """One conversation goes back to today's binary, for good. Gives back the texts that it never read.
+    An agent that the canary file names has to be taken out of it first, or it's on the core again at once."""
+    from obs_agent import cli_runtime
+
+    db = cli_runtime.runtime_db_path(state_db)
+    record = cli_runtime.get_record(db, session)
+    if record is None or not core_door.is_core_binary(record.cli_path):
+        raise DoorClosed(f"{session} isn't on the core")
+    with door()._lock:
+        found = door().step(lambda d: d.execute(core_door._FIND.replace("path = ?1", "path LIKE ?1"),
+                                                (f"%/{session}.jsonl", session)).fetchone(), write=False)
+        if found is None:
+            raise DoorClosed(f"the door doesn't know {session}")
+        unread = door().give_up(found["id"])
+    cli_runtime.put_record(db, session, cli_runtime.BUNDLED_RUNTIME, None, reason="taken back from the core")
+    return unread
 
 
 async def launches(sessions: SessionManager) -> tuple[str, str | None] | None:
@@ -535,6 +559,8 @@ async def start(sessions: SessionManager, said: asyncio.Queue[str] | None = None
     """Starts the process of an agent of the core. It ends by itself when nothing is left to do."""
     if alive(sessions):
         return
+    if not sessions.core and core_of(sessions) is None:
+        raise RuntimeError(f"the core's binary for session={sessions.session_id} is gone")
     await _gives_back(sessions, sessions._client)
     client = await sessions.get_client()
     sessions._entry_file_context_pending = False  # it's in the first message
@@ -564,3 +590,13 @@ async def _gives_back(sessions: SessionManager, client: Any) -> None:
 
 
 _listening: set[asyncio.Task] = set()
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) != 3 or sys.argv[1] != "back":
+        sys.exit("python -m obs_agent.core_runner back SESSION: the conversation goes back to today's binary")
+    for text in back_to_today(sys.argv[2]):
+        print("never read:", text)
+    print("It's on today's binary from its next turn on.")

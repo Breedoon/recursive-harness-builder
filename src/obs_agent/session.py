@@ -334,6 +334,7 @@ class SessionManager:
         # CLI runtime chosen by the last build (obs-22 canary, see cli_runtime);
         # recorded against the session id once the CLI reports it.
         self._pending_cli_runtime: Any = None
+        self.core: str | None = None  # the binary, if this run is on the new core (core_runner.core_of)
         self.cli_runtime: str | None = None
         from obs_agent import cli_runtime as _cli_runtime
 
@@ -653,7 +654,7 @@ class SessionManager:
         options = self._build_base_options()
         before = options.cli_path
         try:
-            self._apply_cli_runtime(options)
+            self._apply_cli_runtime(options, only_looks=only_looks)
         except Exception as exc:  # never let the canary break a session build
             from obs_agent import cli_runtime
 
@@ -678,7 +679,7 @@ class SessionManager:
             )
         return options
 
-    def _apply_cli_runtime(self, options: ClaudeAgentOptions) -> None:
+    def _apply_cli_runtime(self, options: ClaudeAgentOptions, *, only_looks: bool = False) -> None:
         """Choose bundled 2.1.59 or the canary obs-cli for this build (obs-22 inc12).
 
         CACHE-PREFIX WARNING: a different CLI sends different request bytes; see
@@ -689,11 +690,12 @@ class SessionManager:
 
         from obs_agent import cli_runtime
         from obs_agent.config import is_claude_model, resolve_model_context
+        from obs_agent.core_door import is_core_binary
 
         state_db = self.config.telegram_state_db_path
         self._pending_cli_runtime = None
         canary = cli_runtime.load_canary(cli_runtime.canary_path(state_db))
-        if canary.state == "absent":
+        if canary.state == "absent" and not self.core:
             self.cli_runtime = None
             logger.debug("no obs-cli canary file; bundled CLI")
             return
@@ -728,6 +730,12 @@ class SessionManager:
             model=None if "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR" in env else clean_model,
             transcript_path=transcript_path,
         )
+        if not only_looks and (self.core or is_core_binary(selection.cli_path)) and selection.cli_path != self.core:
+            # What was chosen when the run began holds, because each kind of binary has its own runner (obs-137.8).
+            selection = dataclasses.replace(
+                selection, cli_path=self.core, record=bool(self.core), reason="as when the run began",
+                runtime=cli_runtime.runtime_id_for_path(self.core, db_path=cli_runtime.runtime_db_path(state_db))
+                if self.core else cli_runtime.BUNDLED_RUNTIME)
         if selection.cli_path and not cli_runtime.mark_used(selection.cli_path, state_db):
             # Fail closed: a canary whose path cannot be persisted would be invisible to a restarted
             # reaper, so this build stays on the bundled CLI (obs-90.9.4 review).

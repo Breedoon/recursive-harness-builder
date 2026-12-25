@@ -56,7 +56,7 @@ async def main() -> None:
     quick(telegram_outbox)
     logging.basicConfig(level=os.environ.get("CORE_LOG", "WARNING"), format="%(asctime)s %(message)s")
     driver.HTTPXRequest.do_request = do_request
-    SessionManager._apply_cli_runtime = lambda self, options: setattr(options, "cli_path", os.environ["CORE_BIN"])
+    SessionManager._apply_cli_runtime = lambda self, options, **k: setattr(options, "cli_path", os.environ["CORE_BIN"])
     core_runner.core_of = lambda sessions: os.environ["CORE_BIN"]
     core_runner._known_core = lambda: os.environ["CORE_BIN"]
     update_table.MAX_TRIES = 100  # OBS is killed many times within seconds here

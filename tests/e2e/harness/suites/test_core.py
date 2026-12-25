@@ -39,6 +39,14 @@ async def _bash_in_root_chats(lane):
     assert not (done.get("returncode") or done.get("code")), done
 
 
+@pytest.fixture(autouse=True)
+def _named_by_the_canary_file(lane):
+    """With --canary-cli the core is chosen as in production: by the lane's canary file, for new conversations."""
+    if core := lane.manifest.get("canary_cli"):
+        (lane.lane_dir / "state" / "obs-cli-canary.json").write_text(json.dumps({
+            "cli_path": core, "agents": [], "teams": [], "percentage": 100, "models": ["claude-haiku-5-5"]}))
+
+
 def _nonce() -> str:
     return uuid.uuid4().hex[:8].upper()
 
@@ -337,3 +345,23 @@ async def test_stop_tree(lane):
     # It may join the turn that OBS begins about the stopped child, so only the answer is waited for.
     after = await lane.send(topic, f"Reply with exactly: AFTER-{n}")
     await _seen(lane, topic, f"AFTER-{n}", after, 120)
+
+
+async def test_back_to_todays_binary(lane):
+    """A conversation that the core has written goes on with today's binary, and knows what was said."""
+    if not lane.manifest.get("canary_cli"):
+        pytest.skip("run with --canary-cli: OBS_CLI_PATH puts every conversation on the core again")
+    topic, n = await lane.new_topic(), _nonce()
+    first = await _say(lane, topic, f"Remember the word {n}. Run `echo hello` in Bash, then reply with exactly: NOTED-{n}", f"NOTED-{n}")
+    _core_ran(lane, first)
+    for _ in range(20):
+        # Refused as long as its process is still ending.
+        done = await lane.exec("python3", "-m", "obs_agent.core_runner", "back", first.end["session_id"])
+        if not (done.get("returncode") or done.get("code")):
+            break
+        await asyncio.sleep(1)  # obs-e2e-lint: allow (a process end has no event)
+    else:
+        raise AssertionError(done)
+    second = await _say(lane, topic, "Reply with the word I told you to remember, written twice with a plus between.", f"{n}+{n}")
+    assert "core" not in (second.end.get("cli_path") or ""), second.end
+    assert second.end["session_id"] == first.end["session_id"]

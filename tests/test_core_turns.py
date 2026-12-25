@@ -239,7 +239,9 @@ def test_planned_restart(lane):
 
 
 def test_damaged_database(lane):
-    """It's put aside, filled again from the files, and the next message gets through. Nothing starts by itself."""
+    """It's put aside, filled again from the files, and the next message gets through. Nothing starts by itself,
+    and an agent is told."""
+    (lane.work / "alert-routes.json").write_text('{"trunk": {"team": "boss-team", "agent": "boss"}}')
     lane.start()
     lane.say("M1 hello")
     lane.answered(1)
@@ -251,6 +253,36 @@ def test_damaged_database(lane):
     lane.until(lambda: not (lane.home / "door.damaged").exists(), "mended")
     assert len(list(lane.home.glob("door.db.damaged-*"))) == 1
     assert lane.read() == ["M1", "M2"] and lane.told().count("A1") == lane.told().count("A2") == 1
+    inbox = lane.work / "home/.claude/teams/boss-team/inboxes/boss.json"
+    told = lambda: re.findall(r"(\S+/door\.mend-[\w.-]+\.txt)", inbox.read_text()) if inbox.exists() else []
+    lane.until(told, "somebody is told")
+    assert len(told()) == 1 and Path(told()[0]).exists()
+
+
+def test_full_disk(lane):
+    """There's only room once the space that the core has set aside is given back."""
+    shim, flag = lane.work / "full.so", lane.work / "flag"
+    subprocess.run(["gcc", "-shared", "-fPIC", "-O1", "-o", shim, Path(os.environ["CORE_STRESS"]) / "full.c", "-ldl"],
+                   check=True)
+    lane.start(LD_PRELOAD=str(shim), FULL_DIR=str(lane.home), FULL_FLAG=str(flag))
+    lane.say("M1 hello")
+    lane.answered(1)
+    lane.settled()
+    lane.until(lambda: not lane.cores(), "its process has ended")
+    reserve = next(lane.home.glob("*/.obs-reserve"))
+    (lane.home / ".obs-reserve").symlink_to(reserve)
+    flag.write_text("")
+    lane.say("M2 STUCK")
+    lane.until(lambda: "M2" in lane.read(), "it got through")
+    lane.until(lambda: any(r["type"] == "obs-tool" for f in lane.files() for r in kit.rows(f)), "it works")
+    if not reserve.exists():
+        reserve.write_bytes(b"")  # full again
+    lane.say("/stop")
+    lane.settled()
+    flag.unlink()
+    lane.say("M3 after")
+    lane.until(lambda: "A3" in lane.told(), "the next one is answered")
+    assert lane.read() == ["M1", "M2", "M3"]
 
 
 def test_a_time_of_its_own(lane):
@@ -294,7 +326,8 @@ def test_a_child(lane, how, dies):
     """A child answers in its topic, and its parent hears of it once, also when OBS dies in between."""
     lane.start()
     lane.say(f"M1 LAUNCH {how}M5 SLOW")
-    lane.until(lambda: "M5" in lane.read() and len(lane.door("SELECT 1 FROM agent")) == 2, "the child began")
+    # Before that a crash ends the launch, and the parent hears that its child was cut off.
+    lane.until(lambda: len(lane.door("SELECT DISTINCT agent FROM message")) == 2, "the child has its task")
     if dies:
         lane.kill()
         lane.start()
