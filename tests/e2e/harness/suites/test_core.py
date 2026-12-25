@@ -9,6 +9,7 @@ import asyncio
 import base64
 import json
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -294,18 +295,16 @@ async def test_stop_from_the_door(lane):
     start = await lane.wait("turn_start", match={"trigger_message_id": sent.message_id})
     await _until_tool(lane, first.end["session_id"], float(start["ts"]))
     await _door(lane, first, "send", "--after", "--from", "tester", "--team", "e2e", f"Reply with exactly: MSG-{n}-KEPT")
-    stopped = await _door(lane, first, "stop")
-    began = asyncio.get_running_loop().time()
-    state = ""
-    while '"stopped"' not in state:
-        assert asyncio.get_running_loop().time() - began < 5, (stopped, state)
-        state = await _door(lane, first, "status")
-        await asyncio.sleep(0.2)  # obs-e2e-lint: allow (status has no event)
-    took = asyncio.get_running_loop().time() - began
-    assert took < 2, (took, state)
-    assert not [p for p in await lane.procs() if "sleep 300" in str(p.get("cmd") or p.get("argv") or p)]
-    # What waited survives the stop.
+    at = datetime.now(timezone.utc)
+    await _door(lane, first, "stop")
+    # What waited gets its turn right after the stop, so the file is asked when it was stopped.
     await _seen(lane, topic, f"MSG-{n}-KEPT", sent, 90)
+    rows = await _rows(lane, first.end["session_id"])
+    stopped = [r for r in rows if r["type"] == "obs-state" and r.get("state") == "stopped"]
+    assert stopped, rows[-6:]
+    took = (datetime.fromisoformat(stopped[-1]["timestamp"].replace("Z", "+00:00")) - at).total_seconds()
+    assert took < 2, (took, stopped)
+    assert not [p for p in await lane.procs() if "sleep 300" in str(p.get("cmd") or p.get("argv") or p)]
 
 
 async def test_stop_tree(lane):
@@ -326,7 +325,9 @@ async def test_stop_tree(lane):
         raise AssertionError("both commands never ran")
     await lane.command(topic, "/stop_tree")
     began = asyncio.get_running_loop().time()
-    while any(word in str(await lane.procs()) for word in ("sleep 300", "sleep 301")):
+    while "sleep 30" in str(await lane.procs()):
         assert asyncio.get_running_loop().time() - began < 15, (sent, child)
         await asyncio.sleep(0.2)  # obs-e2e-lint: allow (a process end has no event)
-    await _say(lane, topic, f"Reply with exactly: AFTER-{n}", f"AFTER-{n}", 120)
+    # It may join the turn that OBS begins about the stopped child, so only the answer is waited for.
+    after = await lane.send(topic, f"Reply with exactly: AFTER-{n}")
+    await _seen(lane, topic, f"AFTER-{n}", after, 120)
