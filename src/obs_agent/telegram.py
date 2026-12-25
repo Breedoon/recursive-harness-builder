@@ -15268,9 +15268,11 @@ class TelegramBot:
             task.add_done_callback(self._on_detached_wake_done)
         self._replay_parent_owed_wakes_once()
         self._resume_limit_ended_routes_once()
+        sessions = [s.session_id for s in self._states_by_route.values() if s.session_id]
+        doors = await asyncio.to_thread(core_door.doors, sessions, self._config.vault_path)
         for state in list(self._states_by_route.values()):
             self._release_child_held_notices(state)
-            self._queue_core_door_wake(state)
+            self._queue_core_door_wake(state, doors)
             delivery = self._background_delivery_tasks.get(state.route)
             if delivery is not None and not delivery.done():
                 continue
@@ -15307,12 +15309,12 @@ class TelegramBot:
                 lambda done, route=state.route: self._on_background_delivery_done(route, done)
             )
 
-    def _queue_core_door_wake(self, state: TelegramSessionState) -> None:
+    def _queue_core_door_wake(self, state: TelegramSessionState, doors: dict[str, Path]) -> None:
         """A message left at the door of a resting agent of the new core starts a turn for it (obs-137)."""
         session_id = state.session_id
         if not session_id or state.busy or state.hook_state.stop_latched_at is not None:
             return
-        path = core_door.has_door(session_id, self._config.vault_path)
+        path = doors.get(session_id)
         if path is None or self._get_route_lock(state.route).locked():
             return
         seen = self._core_door_seen.get(state.route)

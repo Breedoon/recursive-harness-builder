@@ -8,6 +8,7 @@ the core takes it along with that turn.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from obs_agent.context_jsonl import _encode_project_path, _projects_root
@@ -23,11 +24,16 @@ def is_core_file(path: Path) -> bool:
         return False
 
 
-def has_door(session_id: str, cwd: Path) -> Path | None:
-    """The conversation file of this session if something was ever left for it. One look, no search:
-    OBS asks this for every agent it has, every few seconds."""
-    path = _projects_root(None) / _encode_project_path(cwd) / f"{session_id}.jsonl"
-    return path if (path.with_suffix("") / "door").is_dir() else None
+def doors(session_ids: list[str], cwd: Path) -> dict[str, Path]:
+    """The conversation files of those sessions for which something was ever left. One look each, no
+    search: OBS asks this for every agent it has, every few seconds, off its event loop."""
+    folder = _projects_root(None) / _encode_project_path(cwd)
+    base = str(folder)
+    return {
+        session: folder / f"{session}.jsonl"
+        for session in session_ids
+        if os.path.isdir(f"{base}/{session}/door")
+    }
 
 
 def waiting(path: Path) -> frozenset[str]:
