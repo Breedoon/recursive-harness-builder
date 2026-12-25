@@ -197,3 +197,22 @@ def test_sonnet_first_seen_mid_way_is_not_rewritten(tmp_path):
     b = body([user("a"), asst("x"), user("b")], "max", model=SONNET)
     assert cp.pin_effort(b, store(tmp_path))["inserted"] == 0
     assert b["output_config"] == {"effort": "max"}
+
+
+def test_sonnet_5_0_is_not_pinned(tmp_path):
+    # The API rejects per-message effort on claude-sonnet-5 (400).
+    b = body([user("a"), asst("x"), user("b")], "max", model="claude-sonnet-5")
+    before = copy.deepcopy(b)
+    cp.pin_effort(b, store(tmp_path))
+    assert b == before
+
+
+def test_session_effort_is_kept_per_session(tmp_path):
+    from obs_agent.telegram_state_store import TelegramStateStore
+    state = TelegramStateStore(tmp_path / "state.sqlite3")
+    state.initialize()
+    assert state.load_session_effort("s1") is None
+    state.save_session_effort("s1", "max")
+    state.save_session_effort("s2", "high")
+    state.save_session_effort("s1", "xhigh")
+    assert (state.load_session_effort("s1"), state.load_session_effort("s2")) == ("xhigh", "high")

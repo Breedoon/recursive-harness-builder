@@ -211,6 +211,16 @@ def record_session_model(session_id: str | None, model: str | None, *, replace: 
             logger.warning("could not persist session model session=%s", session_id, exc_info=True)
 
 
+# The effort each session ran at, so that a fork of a session whose topic has moved on
+# keeps it (obs-145). Read back through TelegramStateStore.load_session_effort.
+_SESSION_EFFORT_SAVER: "Callable[[str, str], None] | None" = None
+
+
+def install_session_effort_saver(saver: "Callable[[str, str], None] | None") -> None:
+    global _SESSION_EFFORT_SAVER
+    _SESSION_EFFORT_SAVER = saver
+
+
 def _deep_transcript_model(path: Path, limit: int = 64 * 1024 * 1024) -> str | None:
     """The last assistant row's model, reading backwards in blocks (a large last row hides it)."""
     block = 1024 * 1024
@@ -353,6 +363,11 @@ class SessionManager:
         if self._built_model:
             # A new or re-keyed session keeps the model its client was built with.
             record_session_model(session_id, self._built_model)
+            if _SESSION_EFFORT_SAVER is not None and session_id:
+                try:
+                    _SESSION_EFFORT_SAVER(session_id, self.effective_effort)
+                except Exception:
+                    logger.warning("could not persist session effort session=%s", session_id, exc_info=True)
         self._session_id = session_id
         self.last_activity = time.time()
         pending, self._pending_cli_runtime = self._pending_cli_runtime, None

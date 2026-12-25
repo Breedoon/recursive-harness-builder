@@ -496,6 +496,9 @@ class TelegramStateStore:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS session_model (session_id TEXT PRIMARY KEY, model TEXT NOT NULL, recorded_at REAL NOT NULL)"
         )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS session_effort (session_id TEXT PRIMARY KEY, effort TEXT NOT NULL, recorded_at REAL NOT NULL)"
+        )
         self._migrate_model_requests_once()
 
     # Versions that an alias resolved to before 2026-12-23 and the alias that now
@@ -1067,14 +1070,19 @@ class TelegramStateStore:
             ),
         )
 
-    def session_topic_effort(self, session_id: str) -> str | None:
-        """The /effort selection of the topic a session ran in, also after that topic moved on."""
+    def load_session_effort(self, session_id: str) -> str | None:
+        """The effort a session last ran at, also after its topic moved on."""
         row = self._require_conn().execute(
-            "SELECT r.effort_override FROM message_binding b JOIN route_state r ON r.route_key = b.route_key "
-            "WHERE b.session_id = ? ORDER BY b.updated_at DESC LIMIT 1",
-            (session_id,),
+            "SELECT effort FROM session_effort WHERE session_id = ?", (session_id,)
         ).fetchone()
-        return str(row["effort_override"]) if row and row["effort_override"] else None
+        return str(row["effort"]) if row else None
+
+    def save_session_effort(self, session_id: str, effort: str) -> None:
+        self._require_conn().execute(
+            "INSERT INTO session_effort (session_id, effort, recorded_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET effort=excluded.effort, recorded_at=excluded.recorded_at",
+            (session_id, effort, time.time()),
+        )
 
     def load_session_models(self) -> dict[str, str]:
         """The model each session runs on (SessionManager.effective_model keeps it for that session)."""
