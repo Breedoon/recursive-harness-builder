@@ -3,11 +3,87 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+
+
+# ---------------------------------------------------------------------------
+# Unit tests may not use or write the live system (ops-1193.1, 2026-12-25).
+#
+# Agent shells inherit the production OBS_* settings. A test run staged a
+# shutdown through the inherited OBS_SHUTDOWN_SENTINEL, wrote the live latch,
+# and every outside watcher treated OBS as stopped on purpose for nine hours.
+# So: drop the whole inherited OBS / cache-proxy / team environment, point the
+# live defaults at a scratch directory, and refuse writes under the live trees
+# in this process. The isolated live-test lane sets its own environment and
+# proves it (attestation file), so it is left alone.
+# ---------------------------------------------------------------------------
+_LANE = any(os.environ.get(k) for k in ("OBS_TEST_ATTESTATION", "OBS_LIVE_TEST_ATTESTATION_FILE"))
+_REAL_HOME = os.path.expanduser("~")
+_SCRATCH = tempfile.mkdtemp(prefix="obs-tests-")
+
+
+def _isolate_environment() -> None:
+    keep = ("OBS_TEST_", "OBS_RUN_", "OBS_BROKEN_", "OBS_LIVE_")
+    for key in list(os.environ):
+        if key.startswith(("OBS_", "CACHE_PROXY_", "CACHE_REGRESSION_", "CLAUDE_CODE_", "TELEGRAM_MEDIA_")) \
+                and not key.startswith(keep):
+            del os.environ[key]
+    state = f"{_SCRATCH}/state"
+    home = f"{_SCRATCH}/home"
+    os.makedirs(state, exist_ok=True)
+    os.makedirs(f"{home}/.claude", exist_ok=True)
+    os.environ.update({
+        "HOME": home,
+        "OBS_STATE_DIR": state,
+        "OBS_SHUTDOWN_SENTINEL": f"{state}/obs-telegram-prod.shutdown",
+        "OBS_KILLSWITCH_SENTINEL": f"{state}/obs-telegram-prod.killswitch",
+        "OBS_TELEGRAM_PROD_SHUTDOWN_FILE": f"{state}/obs-telegram-prod.shutdown",
+        "OBS_TELEGRAM_PROD_RECOVERY_DISABLE_FILE": f"{state}/obs-telegram-prod.recovery-disabled",
+        "OBS_CONTROL_DIR": f"{state}/obs-control",
+        "OBS_TURN_PRIORITY_DIR": f"{state}/obs-turn-priority",
+        "OBS_SESSION_REPLAY_PROVENANCE_DIR": f"{state}/session-replay",
+        "OBS_JSONL_TORN_BACKUP_DIR": f"{state}/jsonl-torn-repair",
+        "OBS_START_STEP_LOG": f"{state}/start-step-warnings.jsonl",
+        "CACHE_PROXY_LOG_DIR": f"{_SCRATCH}/cache-proxy",
+    })
+
+
+_LIVE_TREES = tuple(os.path.realpath(p) + os.sep for p in (
+    "/workspace/runtime/state", "/workspace/runtime/logs", "/workspace/runtime/git",
+    f"{_REAL_HOME}/.claude",
+))
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+_PATH_EVENTS = {"os.remove": (0,), "os.rmdir": (0,), "os.mkdir": (0,), "os.truncate": (0,),
+                "os.rename": (0, 1), "os.link": (1,), "os.symlink": (1,), "shutil.rmtree": (0,),
+                "sqlite3.connect": (0,)}
+
+
+def _refuse_live_writes(event: str, args: tuple) -> None:
+    if event == "open":
+        if not (isinstance(args[2], int) and args[2] & _WRITE_FLAGS):
+            return
+        paths = (args[0],)
+    elif event in _PATH_EVENTS:
+        paths = tuple(args[i] for i in _PATH_EVENTS[event])
+    else:
+        return
+    for path in paths:
+        if isinstance(path, bytes):
+            path = os.fsdecode(path)
+        if not isinstance(path, (str, os.PathLike)) or str(path).startswith(("file:", ":memory:")):
+            continue
+        if (os.path.realpath(path) + os.sep).startswith(_LIVE_TREES):
+            raise PermissionError(f"test isolation: refused {event} on live path {path}")
+
+
+if not _LANE:
+    _isolate_environment()
+    sys.addaudithook(_refuse_live_writes)
 
 
 @pytest.fixture
