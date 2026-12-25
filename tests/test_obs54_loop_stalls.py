@@ -11,6 +11,7 @@ Each fix keeps the old result and removes the repeated work:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -573,6 +574,15 @@ def test_team_projection_other_members_upserts_do_not_force_rewrites(config, mon
 # --- launch notices ---------------------------------------------------------
 
 
+_real_sleep = asyncio.sleep
+
+
+async def _no_sleep(*_args, **_kwargs):
+    # The patch is process-wide: a background loop that sleeps must still yield, and nothing may
+    # record its calls (an AsyncMock here grew by 1 GB every 8 s until the host nearly ran out).
+    await _real_sleep(0)
+
+
 async def test_launch_survives_child_notice_timeouts_past_the_old_limit(config):
     bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
     route = TelegramRoute(chat_id=-10067890, thread_id=None)
@@ -585,7 +595,7 @@ async def test_launch_survives_child_notice_timeouts_past_the_old_limit(config):
                      MagicMock(message_id=950), MagicMock(message_id=951), MagicMock(message_id=952)]
     )
     state.session_manager.set_session_id("sid-root")
-    with patch("obs_agent.telegram.asyncio.sleep", new=AsyncMock()), patch.object(
+    with patch("obs_agent.telegram.asyncio.sleep", new=_no_sleep), patch.object(
         bot, "_execute_fork_task", new_callable=AsyncMock,
     ):
         launched = await bot._launch_fork_task(
@@ -610,7 +620,7 @@ async def test_launch_goes_on_when_every_notice_times_out(config, caplog):
     state.last_bot.send_message = AsyncMock(side_effect=TimedOut())
     state.session_manager.set_session_id("sid-root")
     with caplog.at_level(logging.WARNING, logger="obs_agent.telegram"), patch(
-        "obs_agent.telegram.asyncio.sleep", new=AsyncMock(),
+        "obs_agent.telegram.asyncio.sleep", new=_no_sleep,
     ), patch.object(bot, "_execute_fork_task", new_callable=AsyncMock):
         launched = await bot._launch_fork_task(
             route=route,
