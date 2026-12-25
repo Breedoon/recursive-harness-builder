@@ -321,7 +321,7 @@ Any change to one of these (each carries a `CACHE-PREFIX WARNING` comment;
 - `PASS` — every request pair was a pure append with at least 95% cache read.
 - `FAIL` — a cache regression (or a scenario crashed without any provider
   error). The line shows the bad pairs; run `prefix_diff.py` on them.
-  Two known FAIL shapes are not caused by a proxy change and are usually
+  One known FAIL shape is not caused by a proxy change and are usually
   intermittent, so rerun that one scenario before concluding:
   - class `append` on the GPT route with ratio 0, or with ratio exactly 0.835
     (the one observed partial read, an exact point and not a band): our bytes
@@ -349,22 +349,6 @@ Any change to one of these (each carries a `CACHE-PREFIX WARNING` comment;
     after one lucky rerun, so no band is accepted without evidence. The same class on the Claude route is not this
     shape: there a short read can mean a misplaced cache breakpoint, which is
     ours.
-  - class `tail-block-append` with ratio 0.85 to 0.95 in `recovery_multi` on the
-    Claude route. Seen 0.8721, 0.9216, 0.932, 0.9333 and 0.944. It fails only
-    on runs where the recovery target is a tool result (the killed turn had
-    finished a tool round), and passes when the target is a plain user message.
-    Cause (measured 2026-10-16, bead `vault-1r7n.9`): the harness model, Haiku
-    4.5, drops the thinking of earlier assistant turns once a plain-text user
-    turn follows a tool round. That changes the API prompt from that assistant
-    message on, so the cache read stops just before it. This is the API, not
-    OBS. A/B with a fork that ends on a large tool result: Haiku read 0.7394
-    with the CLI's "Continue" block and 0.7396 without it (OBS writing the CLI's
-    own "No response requested." row instead, a pure `append`). Opus 4.6, which
-    keeps earlier thinking, read 1.0 both ways. Production runs on Opus 4.5 or
-    later, which keeps earlier thinking, so production forks do not lose this.
-    Reports: `/workspace/runtime/cache-regression/20261016T-p1forktail-*`; the
-    rejected fork-tail patch and the A/B scenario are in obs-artifacts
-    `Drafts/Artifacts/2026-10-16-opus-p1-fixes/fork-tail/`.
   Any other class (`history-changed`, `system-changed`, `config-changed`,
   `tools-changed`, missing breakpoint), any other ratio, a different
   scenario for the second shape, or a FAIL with no recorded bad pairs is a
@@ -377,8 +361,6 @@ Any change to one of these (each carries a `CACHE-PREFIX WARNING` comment;
   rule below:
   - GPT route, any scenario, class `append`, ratio 0.0 to 0.0 (exactly 0).
   - GPT route, any scenario, class `append`, ratio 0.835 to 0.835 (exactly 0.835).
-  - Claude route, scenario `recovery_multi`, class `tail-block-append`,
-    ratio 0.85 to 0.95.
   `PROVIDER-ERROR` and `SKIPPED` scenarios (no cache verdict) are also
   accepted under the rerun rule.
   Rerun rule: the gate reads every later same-code rerun of the scenario in
@@ -406,6 +388,14 @@ Any change to one of these (each carries a `CACHE-PREFIX WARNING` comment;
   but widened the GPT row to "below 0.95" on that single observation; the branch
   D verifier judged that a relaxation beyond the evidence, and the row was
   narrowed to ratio 0 plus the single observed point 0.835 (vault-3px5).
+- `recovery_multi` runs on Sonnet, not the harness's Haiku (`SCENARIO_MODELS` in the
+  runner), and has no accepted low ratio. With Haiku it failed on and off
+  (0.85-0.95, `tail-block-append`): Haiku drops the thinking of earlier turns once
+  a plain user message follows a tool round, so the read stops there. Whether a run
+  hit that depended on where the harness's kill landed (25 December 2026: 5 of 8
+  runs failed, on the live code too). The API does that, not OBS. Models that keep
+  earlier thinking read 0.9999 on the same shape, and no real conversation broke
+  that day outside test runs (obs-145).
 - `PROVIDER-ERROR` — the scenario failed or timed out while the upstream API
   returned 5xx errors. Usually provider overload, not our code. It is not a
   pass: rerun that route later.

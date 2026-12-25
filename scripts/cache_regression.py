@@ -99,14 +99,22 @@ def scenario_names(provider: str) -> list[str]:
     return [n for n in names if provider == "anthropic" or n not in ANTHROPIC_ONLY]
 
 
+# Claude scenarios that need a model of their own instead of the harness's Haiku. recovery_multi
+# appends a plain user message after a tool round, and Haiku then drops earlier thinking from the
+# prompt (API behaviour), so its ratio depended on where the kill landed. Production models keep
+# earlier thinking; this one read 0.9999 on the same shape (2026-12-25, obs-145).
+SCENARIO_MODELS = {"recovery_multi": "claude-sonnet-5-6"}
+
+
 def run_one(args, provider: str, name: str, out_dir: Path) -> dict:
     json_out = out_dir / f"{provider}-{name}.json"
     cmd = [sys.executable, str(PREFIX_REPRO), name, "--provider", provider,
            "--base-url", args.base_url, "--log-dir", args.log_dir,
            "--threshold", str(args.threshold), "--scenario-timeout", str(args.scenario_timeout),
            "--json-out", str(json_out)]
-    if args.model and provider == "anthropic":
-        cmd += ["--model", args.model]
+    model = args.model or SCENARIO_MODELS.get(name)
+    if model and provider == "anthropic":
+        cmd += ["--model", model]
     if getattr(args, "codex_model", None) and provider == "codex":  # None = prefix_repro's own default (sol)
         cmd += ["--model", args.codex_model]
     if getattr(args, "cli_path", None) and provider == "anthropic":  # the canary applies to the Claude route only
