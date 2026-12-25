@@ -926,9 +926,17 @@ class ConversationRunner:
 
                 await self._client.query(envelope())
                 self._notices.sent(prompt)
+                self._accepted(items)
                 return
         await self._client.query(prompt)
         self._notices.sent(prompt)
+        self._accepted(items)
+
+    def _accepted(self, items) -> None:
+        """obs-145: tell the adapter which queued input the backend now has."""
+        callback = getattr(self, "on_accepted", None)
+        if callback is not None:
+            callback(items)
 
     def _queue_delivery_enabled(self) -> bool:
         return self._hook_state.queue_delivery_enabled()
