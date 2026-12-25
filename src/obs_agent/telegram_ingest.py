@@ -104,6 +104,33 @@ class _AttachmentSpec:
     size_bytes: int | None
 
 
+# Names the process transcribing a voice message, beside its audio. A restart
+# ends OBS alone, so the next start has to stop the transcription left running.
+_RUNNER_MARK = "transcribing.pid"
+
+
+async def _stop_left_over(folder: Path) -> None:
+    try:
+        pid = int((folder / _RUNNER_MARK).read_text())
+        command = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except (OSError, ValueError):
+        return
+    if pid <= 1 or os.fsencode(f"{folder}/") not in command:
+        return  # finished, or the number now belongs to something else
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pid, sig)
+        except ProcessLookupError:
+            return
+        for _ in range(50):
+            await asyncio.sleep(0.1)
+            try:
+                if not Path(f"/proc/{pid}/cmdline").read_bytes():
+                    return
+            except OSError:
+                return
+
+
 class TelegramInboundNormalizer:
     """Normalizes Telegram updates into one agent-facing string."""
 
@@ -411,6 +438,7 @@ class TelegramInboundNormalizer:
         if spec.kind == "voice" and self._voice_root is not None:
             dest_dir = self._voice_root / str(message.chat_id) / str(message.message_id)
             dest_dir.mkdir(parents=True, exist_ok=True)
+            await _stop_left_over(dest_dir)
         kept = dest_dir / self._sanitize_filename(
             spec.original_filename, suffix=Path(spec.original_filename).suffix,
         )
@@ -630,6 +658,7 @@ class TelegramInboundNormalizer:
                 start_new_session=True,
                 env=child_env,
             )
+            (dest_dir / _RUNNER_MARK).write_text(str(proc.pid))
             try:
                 stdout, _ = await asyncio.wait_for(
                     proc.communicate(), timeout=timeout
@@ -718,6 +747,7 @@ class TelegramInboundNormalizer:
                 start_new_session=True,
                 env=child_env,
             )
+            (dest_dir / _RUNNER_MARK).write_text(str(proc.pid))
             communicate_task = asyncio.create_task(proc.communicate())
 
             async def progress_loop() -> None:

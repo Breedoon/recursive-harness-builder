@@ -1278,7 +1278,7 @@ class TelegramBot:
         self._schedule_limit_streak: dict[str, int] = {}
         self._primary_bot: Any | None = None
         self._media_group_receipt_ids: dict[tuple[int, int, int | None, str], list[int]] = {}
-        self._voice_notices: set[asyncio.Task[None]] = set()
+        self._voice_resumes: set[asyncio.Task[None]] = set()
         self._settings_payload = self._load_settings_payload()
         self._schedule_retry_max_attempts, self._schedule_retry_delay_seconds = (
             self._load_schedule_retry_policy(self._settings_payload)
@@ -10315,7 +10315,7 @@ class TelegramBot:
                 await self._external_agents.stop()
             except Exception:
                 logger.warning("external agents stop failed", exc_info=True)
-        for task in [self._name_refresh_task, *self._idle_kill_tasks, self._crash_snapshot_task, self._idle_evict_task, self._cli_hang_task, *self._stop_escalation_tasks]:
+        for task in [self._name_refresh_task, *self._idle_kill_tasks, self._crash_snapshot_task, self._idle_evict_task, self._cli_hang_task, *self._stop_escalation_tasks, *self._voice_resumes]:
             if task is not None and not task.done():
                 task.cancel()
                 try:
@@ -11643,8 +11643,8 @@ class TelegramBot:
             return
         for pending in sorted(root.glob("*/*/pending.json"), key=lambda p: int(p.parent.name)):
             task = asyncio.create_task(self._resume_voice(pending, bot))
-            self._voice_notices.add(task)
-            task.add_done_callback(self._voice_notices.discard)
+            self._voice_resumes.add(task)
+            task.add_done_callback(self._voice_resumes.discard)
 
     async def _resume_voice(self, pending: Path, bot: Any) -> None:
         try:
@@ -19764,8 +19764,7 @@ async def _run_telegram_bot_once(config: OBSConfig, *, first_start: bool = True)
         resume_crash = not _PROCESS_CRASH_RESUME_ATTEMPTED
         _PROCESS_CRASH_RESUME_ATTEMPTED = True
         tg_bot.start_maintenance_resume(include_crash=resume_crash)
-        if resume_crash:
-            tg_bot.resume_pending_voice(app.bot)
+        tg_bot.resume_pending_voice(app.bot)
         tg_bot.start_crash_snapshot_writer()
         if resume_crash:
             _start_orphan_cli_reaper()
