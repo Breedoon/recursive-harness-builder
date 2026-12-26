@@ -26,6 +26,8 @@ def ready(hooks_dir: str | Path, settings_path: str | Path, guards_program: str 
     hooks_dir, settings_path, guards_program = map(Path, (hooks_dir, settings_path, guards_program))
     if not hooks_dir.is_absolute() or not settings_path.is_absolute() or not guards_program.is_absolute():
         return False, "guard and settings paths must be absolute"
+    if len(os.fsencode(hooks_dir / "run" / "obs-settings-guards-00000000.sock")) > 107:
+        return False, "the settings guard's Unix socket path is too long"
     if shutil.which("python3") is None:
         return False, "python3 is unavailable"
     try:
