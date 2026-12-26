@@ -486,6 +486,35 @@ def test_telegram_does_not_confirm_a_batch_when_the_door_is_busy(lane):
     lane.answered(2)
 
 
+def test_scoped_stop_does_not_cover_a_later_door_message(lane):
+    import signal
+
+    lane.server.steps[0] = kit.silence(30, True)
+    lane.start(HOLD_SECOND_STOP="1")
+    lane.say("M1 interrupted")
+    lane.until(lambda: len(lane.server.asked) == 1, "first request is in flight")
+    pid, = lane.cores()
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        stop_id = lane.say("/stop all")
+        lane.until(lambda: (lane.work / "between-stops").exists(), "scoped door stop has committed")
+        assert lane.door("SELECT stop FROM message WHERE state='open'")[0]["stop"] is not None
+        subprocess.run([os.environ["CORE_BIN"], "send", str(lane.files()[0]), "--id", "later-peer",
+                        "--from", "peer", "M2 after the scoped stop"],
+                       check=True, timeout=8, env={**os.environ, "HOME": str(lane.work / "home")})
+        (lane.work / "release-stop").touch()
+        lane.until(lambda: lane.state_of(stop_id) == "done", "the scoped stop was handled")
+        assert lane.door("SELECT stop FROM message WHERE id='later-peer'") == [{"stop": None}]
+    finally:
+        if pid in lane.cores():
+            os.kill(pid, signal.SIGCONT)
+    lane.answered(2)
+    lane.settled()
+    assert lane.read() == ["M1", "M2"] and len(lane.server.asked) == 2
+    assert [r["how"] for r in lane.door("SELECT how FROM message WHERE goes <> 'work' ORDER BY n")] == [
+        "stopped", "answered"]
+
+
 @pytest.mark.parametrize("seed", range(int(os.environ.get("ROUNDS", 3))))
 def test_killed_at_any_moment(lane, seed):
     """OBS, the core or both die while messages and stops come. Each message once, in order; each answer once."""

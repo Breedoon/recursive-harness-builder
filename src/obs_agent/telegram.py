@@ -8396,7 +8396,7 @@ class TelegramBot:
     ) -> dict[str, int]:
         counts = {"interrupted": 0, "already_inactive": 0, "failed": 0}
         seen_routes: set[TelegramRoute] = set()
-        await self._stop_on_core(states)  # a tree in one step, before anything is asked one by one
+        legacy_routes = {state.route for state in await self._stop_on_core(states)}
         for state in states:
             if state.route in seen_routes:
                 continue
@@ -8404,7 +8404,7 @@ class TelegramBot:
             state.last_bot = bot
             was_active = bool(state.busy or state.hook_state.execution_active)
             try:
-                sent = await self._request_route_interrupt(state)
+                sent = await self._request_route_interrupt(state, on_core=state.route not in legacy_routes)
                 self._mark_child_task_terminal_request(state.route, "stopped")
                 if sent:
                     counts["interrupted"] += 1
@@ -8597,9 +8597,10 @@ class TelegramBot:
             logger.warning("[stop_escalation] stopped client teardown unavailable route=%s", state.route, exc_info=True)
         _event_tap.emit_route("stop_cleanup", self, state.route, state=state, outcome="disconnected", owned=len(owned), owned_identities=lambda: dict(owned), captured_owned_identities=lambda: captured_owned, survivors=lambda: sum(1 for p, s in _maint.refresh_process_tree(dict(owned)).items() if _maint.process_identity_matches(p, s)))
 
-    async def _request_route_interrupt(self, state: TelegramSessionState) -> bool:
-        """Set interrupt intent and attempt SDK interrupt for one route."""
-        on_core = not await self._stop_on_core([state])
+    async def _request_route_interrupt(self, state: TelegramSessionState, *, on_core: bool | None = None) -> bool:
+        """Set interrupt intent; a scoped stop has already marked the core routes."""
+        if on_core is None:
+            on_core = not await self._stop_on_core([state])
         state.hook_state.interrupt_flag = True
         state.hook_state.interrupt_requested = bool(
             state.busy or state.hook_state.execution_active

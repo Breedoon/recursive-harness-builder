@@ -82,6 +82,16 @@ async def main() -> None:
             return await handle(self, update, context)
 
         tg.TelegramBot.handle_message = hold_message
+    if os.environ.get("HOLD_SECOND_STOP"):
+        interrupt = tg.TelegramBot._request_route_interrupt
+
+        async def hold_interrupt(self, state, **kwargs):
+            (WORK / "between-stops").touch()
+            while not (WORK / "release-stop").exists():
+                await asyncio.sleep(0.02)
+            return await interrupt(self, state, **kwargs)
+
+        tg.TelegramBot._request_route_interrupt = hold_interrupt
     driver.telegram_ingest.TelegramInboundNormalizer.normalize_update = driver.normalize_update
     driver.telegram_ingest.TelegramInboundNormalizer.normalize_media_group = driver.normalize_media_group
     vault = WORK / "vault"
