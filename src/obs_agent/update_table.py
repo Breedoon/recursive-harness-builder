@@ -26,7 +26,7 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 
-from obs_agent.core_door import ROUTES, Door, DoorClosed, note_damage, reclaim_reserve
+from obs_agent.core_door import ROUTES, STARTS, Door, DoorClosed, note_damage, reclaim_reserve
 
 logger = logging.getLogger("obs_agent.update_table")
 
@@ -114,6 +114,7 @@ class UpdateTable:
     def __init__(self, path: Path, bot_id: str, on_trouble=None) -> None:
         self._path = Path(path)
         self._bot = bot_id
+        self.owner = os.urandom(16).hex()
         self._on_trouble = on_trouble
         self._conn: sqlite3.Connection | None = None
         self._inode: tuple[int, int] | None = None
@@ -150,6 +151,7 @@ class UpdateTable:
             if not conn.execute("PRAGMA user_version").fetchone()[0]:
                 conn.executescript(SCHEMA)
             conn.execute(ROUTES)
+            conn.execute(STARTS)
             conn.execute('CREATE INDEX IF NOT EXISTS by_telegram_message ON telegram(bot,chat,message)')
         except BaseException:
             conn.close()
@@ -229,26 +231,31 @@ class UpdateTable:
         conn.execute("COMMIT")
         return repeats
 
-    def route(self, chat: int, lead: int) -> bool:
-        """Release a normalized group for routing only in this topic's poll order.
+    def route(self, chat: int, lead: int) -> bool | None:
+        """Claim once. False: wait for a predecessor. None: no unclaimed input.
 
-        'routed' is not a receipt. The raw update survives until the writer
-        transfers it to message or today's runner accepts the input.
+        Telegram may randomize update_id after a quiet week. Only compare
+        insertion positions inside a transaction, never cache a rowid.
+        The same dispatcher may queue behind its own preflight, not another's.
         """
         def work(db):
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT id,topic FROM telegram WHERE bot=? AND chat=? AND message=? AND state<>\'done\'',
-                             (self._bot, chat, lead)).fetchone()
+            row = db.execute(f"SELECT rowid,topic FROM telegram WHERE bot=? AND chat=? AND message=? "
+                             f"AND state!='done' AND why IS NOT 'routed' AND {_LEAD}=?",
+                             (self._bot, chat, lead, lead)).fetchone()
+            claimed = None
             if row is not None:
-                if db.execute("SELECT 1 FROM telegram WHERE bot=? AND chat=? AND topic IS ? AND id<? "
-                              "AND state<>'done' AND why IN ('normalizing','transcribing') LIMIT 1",
-                              (self._bot, chat, row['topic'], row['id'])).fetchone():
-                    db.execute('COMMIT')
-                    return False
-                db.execute("UPDATE telegram SET why='routed' WHERE bot=? AND chat=? AND state<>'done' "
-                           f"AND {_LEAD}=?", (self._bot, chat, lead))
+                busy = db.execute("SELECT 1 FROM telegram WHERE bot=? AND chat=? AND topic IS ? AND rowid<? "
+                                  "AND state!='done' AND (why IN ('normalizing','transcribing') OR "
+                                  "(why='routed' AND json_extract(raw,'$.obs_owner') IS NOT ?)) LIMIT 1",
+                                  (self._bot, chat, row['topic'], row['rowid'], self.owner)).fetchone()
+                claimed = not busy
+                if claimed:
+                    db.execute("UPDATE telegram SET why='routed',raw=json_set(raw,'$.obs_owner',?) "
+                               f"WHERE bot=? AND chat=? AND state!='done' AND {_LEAD}=?",
+                               (self.owner, self._bot, chat, lead))
             db.execute('COMMIT')
-            return True
+            return claimed
         return self._run('routing input', work, False)
 
     def _write(self, sql: str, args: Iterable) -> bool:
@@ -294,13 +301,15 @@ class UpdateTable:
         """Re-reserve raw inputs in poll order. A joined group always replays intact."""
         def work(db):
             db.execute('BEGIN IMMEDIATE')
-            rows = db.execute(f"SELECT *, {_LEAD} AS lead FROM telegram WHERE bot=? AND state!='done' ORDER BY id",
+            rows = db.execute(f"SELECT *, {_LEAD} AS lead FROM telegram WHERE bot=? AND state!='done' ORDER BY rowid",
                               (self._bot,)).fetchall()
             for row in rows:
                 if (row['chat'], row['lead']) in carried:
-                    continue
-                if row['why'] == 'routed':
-                    db.execute("UPDATE telegram SET why=CASE WHEN json_extract(raw,'$.message.voice') IS NULL THEN 'normalizing' "
+                    db.execute("UPDATE telegram SET why='routed',raw=json_set(raw,'$.obs_owner',?) WHERE bot=? AND id=?",
+                               (self.owner, self._bot, row['id']))
+                elif row['why'] == 'routed':
+                    db.execute("UPDATE telegram SET raw=json_remove(raw,'$.obs_owner'), "
+                               "why=CASE WHEN json_extract(raw,'$.message.voice') IS NULL THEN 'normalizing' "
                                "ELSE 'transcribing' END WHERE bot=? AND id=?", (self._bot, row['id']))
             db.execute('COMMIT')
             return rows
@@ -308,13 +317,12 @@ class UpdateTable:
 
     def can_join(self, first: int, following: int) -> bool:
         """Never combine across an intervening stop, voice or other sender's message."""
-        rows = self._read(
-            "SELECT t.state,json_extract(t.raw,'$.message.from.id'),json_extract(t.raw,'$.message.media_group_id'),"
-            "json_type(t.raw,'$.message.text') FROM telegram t JOIN telegram a ON a.bot=t.bot AND a.id=? "
-            "AND a.chat=t.chat AND a.topic IS t.topic WHERE t.bot=? AND t.id BETWEEN ? AND ?",
-            (first, self._bot, first, following),
-        )
-        return len(rows) >= 2 and all(tuple(r) == tuple(rows[0]) for r in rows)
+        return bool(self._read(
+            "SELECT 1 FROM telegram a JOIN telegram b ON a.bot=b.bot AND a.chat=b.chat AND a.topic IS b.topic "
+            "WHERE a.bot=? AND a.id=? AND b.id=? AND a.rowid<b.rowid AND a.state=b.state AND a.state!='done' "
+            "AND NOT EXISTS (SELECT 1 FROM telegram t WHERE t.bot=a.bot AND t.chat=a.chat AND t.topic IS a.topic "
+            "AND t.rowid>a.rowid AND t.rowid<b.rowid)", (self._bot, first, following),
+        ))
 
     def group(self, chat: int, lead: int, messages: Iterable[int]) -> None:
         """Commit exactly the members the normalizer received, all or none."""
@@ -339,12 +347,25 @@ class UpdateTable:
             if topic is not ANY_TOPIC:
                 scope += ' AND coalesce(topic,0)=?'
                 args.append(topic or 0)
-        db.execute("UPDATE telegram SET state='stopped' WHERE state='new' AND id<? AND why IS NOT 'core_stop' AND "
-                   + scope, (before, *args))
+        position = db.execute('SELECT rowid FROM telegram WHERE bot=? AND id=?', (bot, before)).fetchone()
+        # Only legacy callers can supply a cutoff without a persisted command.
+        earlier = 'rowid<?' if position else 'id<?'
+        db.execute("UPDATE telegram SET state='stopped' WHERE state='new' AND why IS NOT 'core_stop' AND "
+                   + earlier + ' AND ' + scope, (position[0] if position else before, *args))
         if at_poll:
+            db.execute('UPDATE obs_start SET cut=1 WHERE ' + scope, args)
             at = _stamp(time.time())
             for row in db.execute('SELECT agent FROM obs_route WHERE ' + scope, args).fetchall():
                 Door.cut(db, row[0], json.dumps({'person': 'Telegram'}), at)
+
+    def reserve(self, chat: int, topic: int | None, mid: str) -> None:
+        """An OBS source gets a place in the same writer order as Telegram's stops."""
+        self._run('reserving input', lambda db: db.execute(
+            'INSERT OR IGNORE INTO obs_start(id,bot,chat,topic) VALUES(?,?,?,?)',
+            (mid, self._bot, chat, topic or 0)), None, intake=True)
+
+    def release(self, mid: str) -> None:
+        self._write('DELETE FROM obs_start WHERE id=?', (mid,))
 
     def stop(self, *, chat: int | None, topic: object, before: int) -> None:
         self._run('stopping', lambda db: self.cut(db, self._bot, chat, topic, before), None)
@@ -367,7 +388,7 @@ class UpdateTable:
     def open_rows(self) -> list[sqlite3.Row]:
         """Every new or stopped update, in the order Telegram gave them."""
         return self._read(
-            f"SELECT *, {_LEAD} AS lead FROM telegram WHERE bot=? AND state!='done' ORDER BY id", (self._bot,)
+            f"SELECT *, {_LEAD} AS lead FROM telegram WHERE bot=? AND state!='done' ORDER BY rowid", (self._bot,)
         )
 
     def count_try(self, update_id: int) -> bool:

@@ -301,7 +301,9 @@ class CoreRunner:
 
     def __init__(self, session_manager: SessionManager, hook_state: Any, *, core: str, chat: int | None,
                  pending_messages: list[QueuedMessage | str] | None = None, trigger: QueuedMessage | None = None,
-                 timer: str | None = None, source_id: str | None = None, topic: int | None = None) -> None:
+                 timer: str | None = None, source_id: str | None = None, topic: int | None = None,
+                 owner: str | None = None) -> None:
+        self._owner = owner
         self._route = (_bot_id(session_manager), chat, topic or 0) if chat is not None else None
         self._source_id = source_id
         self._sessions = session_manager
@@ -311,6 +313,11 @@ class CoreRunner:
         self._pending = [coerce_queued_message(m) for m in pending_messages or []]
         self._trigger = trigger
         self._timer = timer
+        # A first-turn snapshot must carry the typed source, not a second,
+        # unkeyed copy of its text under the recovery notice's message id.
+        self.has_source = bool(timer or (not source_id and trigger and (trigger.telegram_message_id or 0) > 0))
+        if self.has_source and trigger and not any(item is trigger for item in self._pending):
+            self._pending.append(trigger)
         self._items: dict[str, QueuedMessage] = {}
         self.telegram_ids: dict[str, int] = {}
         self._accepted: set[str] = set()
@@ -404,6 +411,11 @@ class CoreRunner:
                     return
                 yield StatusEvent("status", f"waiting: {exc}")
                 await asyncio.sleep(2)
+        if self._new_path and not await asyncio.to_thread(door().agent, self._new_path):
+            # The snapshot preceded the transfer. Nothing to follow yet;
+            # durable polling or the interrupted timer will supply the input.
+            yield DoneEvent()
+            return
         at: str | None = None
         to, noted, held, waits = 0, None, None, None
         late: dict[str, int] = {}
@@ -539,7 +551,9 @@ class CoreRunner:
             if own:
                 message.id = self._source_id or message.id
                 self._own, message.text = message.id, text
-            if self._chat is not None and item.telegram_message_id is not None:
+            if own and self._source_id:
+                message.sender = {'timer': self._timer} if self._timer else {'obs': 'task launch'}
+            elif self._chat is not None and (item.telegram_message_id or 0) > 0:
                 sources[message.id] = (_bot_id(self._sessions), self._chat, item.telegram_message_id)
             self._items[message.id] = item
             messages.append(message)
@@ -547,16 +561,16 @@ class CoreRunner:
             messages[0].text = f"{self.note}\n\n{messages[0].text}"
         messages[0].first = self._first
         try:
-            await asyncio.to_thread(door().put, self._agent, messages,
-                                    _updates_done(self._sessions, [(self._chat, i) for i in group]),
-                                    self._new_path, self._caller, telegram=sources, route=self._route)
+            accepted = await asyncio.to_thread(door().put, self._agent, messages, path=self._new_path,
+                                               turn=self._caller, telegram=sources, route=self._route, owner=self._owner)
         except core_door.Refused:
             self._sessions.launched_by = None
             raise
-        self._accepted.update(m.id for m in messages)
+        self._accepted.update(accepted)
         for item in group:
             self._spare.pop(id(item), None)
-        self._caller = self._new_path = self._sessions.launched_by = None
+        if accepted:
+            self._caller = self._new_path = self._sessions.launched_by = None
         self._pending, self._first, self.note = rest, None, ""
 
     async def _pause(self, seconds: float) -> None:

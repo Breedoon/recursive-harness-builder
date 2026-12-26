@@ -490,6 +490,7 @@ class _PendingFragment:
     last_seen: float = 0.0
     last_part_length: int = 0
     update: Update | None = None  # The first update (for reply context)
+    last_update: Update | None = None  # Only consecutive poll positions can join.
     context: ContextTypes.DEFAULT_TYPE | None = None
     message_ids: list[int] = field(default_factory=list)
 
@@ -954,11 +955,18 @@ class FragmentBuffer:
         now = time.monotonic()
         key = (chat_id, user_id, getattr(update.effective_message, "message_thread_id", None))
 
-        pending = self._pending.get(key)
-
-        if pending is not None:
+        # A flush can await the whole turn. Check again afterwards rather
+        # than overwrite a group that another handler started meanwhile.
+        while (pending := self._pending.get(key)) is not None:
+            now = time.monotonic()
             within_gap = (now - pending.last_seen) < self._gap
-            if within_gap and (self._may_join is None or self._may_join(pending.update, update)):
+            if message_id < pending.last_message_id:
+                # The later handler cannot be flushed synchronously: it may be
+                # waiting on this very row at the door.
+                await self._on_complete(text, update, context, last_message_id=message_id)
+                return
+            if within_gap and (self._may_join is None or self._may_join(pending.last_update or pending.update, update)):
+                pending.last_update = update
                 is_fragment = (
                     message_id == pending.last_message_id + 1
                     and pending.last_part_length >= _FRAGMENT_MIN_PART_LENGTH
@@ -3090,7 +3098,7 @@ class TelegramBot:
             active_launch = record is not None and record.status == "launched"
             session_id = state.session_id
             inflight_prompt: str | None = None
-            if not session_id or state.inflight_first_turn:
+            if (not session_id or state.inflight_first_turn) and not getattr(state.active_runner, 'has_source', False):
                 # No transcript to resume yet, or maybe none: a new session's id
                 # is known from the CLI's init message (vault-1i53), but until the
                 # CLI writes the turn's first rows `--resume` fails. Keep the
@@ -14047,6 +14055,19 @@ class TelegramBot:
         if extra_pending:
             pending_messages.extend(extra_pending)
 
+        if fork_turn_task_id and not _maint.is_resume_note(user_text):
+            record = self._fork_tasks_by_id[fork_turn_task_id]
+            source_id = core_door.message_id('launch', fork_turn_task_id, record.launch_parent_message_id,
+                                             record.launch_child_message_id)
+        starts = []
+        if self._update_table and _updates.delivering():
+            starts = [core_runner.as_message(item, state.route.chat_id).id for item in pending_messages
+                      if item.callback_id or item.inbox_key]
+            if source_id:
+                starts.append(source_id)
+            for mid in starts:
+                self._update_table.reserve(state.route.chat_id, state.route.thread_id, mid)
+
         proceed, reply_to_message_id = await self._resolve_session_for_trigger(
             state=state,
             trigger_message=trigger_message,
@@ -14106,6 +14127,9 @@ class TelegramBot:
         if takeover:
             self._restore_rechecks(takeover, saved_queue)
         core = await asyncio.to_thread(core_runner.core_of, state.session_manager)
+        if not core:
+            for mid in starts:
+                self._update_table.release(mid)
         if core and state.hook_state.post_stop_messages:
             pending_messages.extend(state.hook_state.post_stop_messages)
             state.hook_state.post_stop_messages = []
@@ -14113,6 +14137,7 @@ class TelegramBot:
         runner = core_runner.CoreRunner(
             state.session_manager, state.hook_state, core=core, chat=state.route.chat_id, topic=state.route.thread_id,
             pending_messages=pending_messages, trigger=trigger_message, timer=triggered_schedule_id, source_id=source_id,
+            owner=self._update_table.owner if self._update_table and _updates.delivering() else None,
         ) if core else ConversationRunner(
             state.session_manager,
             state.hook_state,
@@ -14275,14 +14300,17 @@ class TelegramBot:
             timer, tool_group_timer = tool_group_timer, None
             if timer is not None and timer is not asyncio.current_task():
                 timer.cancel()  # still sleeping: a timer that woke has already cleared itself
-            items, ids = tool_group, tool_group_ids
-            tool_group, tool_group_ids = [], []
             async with tool_group_lock:
-                if items:
+                if tool_group:
+                    # Release only the committed prefix. A failed timer leaves
+                    # everything for the next flush, including the final one.
+                    items, ids = list(tool_group), tuple(tool_group_ids)
                     await self._flush_turn(
-                        state=state, bot=bot, turn_items=items, members=tuple(ids),
+                        state=state, bot=bot, turn_items=items, members=ids,
                         jsonl_uuid=ids[-1] if ids else None, deferred_bindings=deferred_bindings,
                     )
+                    del tool_group[:len(items)]
+                    del tool_group_ids[:len(ids)]
 
         self._tool_group_flushers[state.route] = flush_tool_group
 
@@ -15315,8 +15343,10 @@ class TelegramBot:
         if inbound_admitted and self._update_table is not None and _updates.delivering():
             # Slow normalization holds this topic only. No turn lock is held;
             # the poller and stops can still make progress while we wait.
-            while not self._update_table.route(route.chat_id, message_id):
+            while (claim := self._update_table.route(route.chat_id, message_id)) is False:
                 await asyncio.sleep(0.1)
+            if claim is None:
+                return
         last_seen = self._last_inbound_message_id_by_route.get(route)
         if not inbound_admitted and isinstance(last_seen, int) and message_id <= last_seen:
             logger.info(
@@ -15520,9 +15550,9 @@ class TelegramBot:
     ) -> None:
         if not updates:
             return
-        updates = sorted(updates, key=lambda u: u.update_id)
+        updates = sorted(updates, key=lambda u: u.effective_message.message_id)
         for i, part in enumerate(updates[1:], 1):
-            if not self._same_side_of_stop(updates[0], part):
+            if not self._same_side_of_stop(updates[i-1], part):
                 await self._process_media_group(updates[:i], context)
                 await self._process_media_group(updates[i:], context)
                 return

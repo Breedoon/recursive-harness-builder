@@ -141,6 +141,8 @@ class Refused(RuntimeError):
 _FIND = "SELECT id FROM agent WHERE path = ?1 OR id = ?2 ORDER BY path = ?1 DESC"
 ROUTES = ('CREATE TABLE IF NOT EXISTS obs_route(bot TEXT, chat INTEGER, topic INTEGER, agent TEXT, '
           'PRIMARY KEY(bot,chat,topic))')
+STARTS = ('CREATE TABLE IF NOT EXISTS obs_start(id TEXT PRIMARY KEY, bot TEXT, chat INTEGER, topic INTEGER, '
+          'cut INTEGER DEFAULT 0)')
 
 
 class Door:
@@ -205,6 +207,7 @@ class Door:
             # A handback removes the executable rows, not their receipts or
             # the distinction between a completed turn and a stopped one.
             db.execute(ROUTES)
+            db.execute(STARTS)
             db.execute('CREATE TABLE IF NOT EXISTS withdrawn(session TEXT PRIMARY KEY)')
             db.execute('CREATE TABLE IF NOT EXISTS retired(id TEXT, agent TEXT, how TEXT, cut INTEGER, '
                        'PRIMARY KEY(id,agent))')
@@ -296,9 +299,36 @@ class Door:
         return row["id"] if row else None
 
     def put(self, agent: str, messages: list[Message], also=None, path=None, turn=None, *, telegram=None,
-            route: tuple[str, int, int] | None = None) -> None:
+            route: tuple[str, int, int] | None = None, owner: str | None = None) -> set[str]:
         """A new agent, its first messages and the receipts all commit together. Copies start after the copied rows."""
         def work(db):
+            orders, stopped, stale = {}, set(), set()
+            for mid, source in (telegram or {}).items():
+                row = db.execute("SELECT rowid,topic,state,json_extract(raw,'$.obs_owner') AS owner "
+                                 "FROM telegram WHERE bot=? AND chat=? AND message=?", source).fetchone()
+                if row is None:
+                    if owner:
+                        stale.add(mid)
+                    continue
+                if row['state'] == 'done' or (owner and row['owner'] != owner):
+                    stale.add(mid)
+                    continue
+                orders[mid] = row['rowid']
+                if row['state'] == 'stopped':
+                    stopped.add(mid)
+            if orders:
+                # No later writer can commit across a hole in the topic, even
+                # if it finished preflight first or selected a different agent.
+                bot, chat, _ = telegram[next(iter(orders))]
+                leads = {telegram[mid][2] for mid in orders}
+                prior = db.execute("SELECT coalesce(json_extract(raw,'$.obs_lead'),message) FROM telegram "
+                                   "WHERE bot=? AND chat=? AND topic IS (SELECT topic FROM telegram WHERE rowid=?) "
+                                   "AND state!='done' AND why IN ('normalizing','transcribing','routed') AND rowid<?",
+                                   (bot, chat, max(orders.values()), max(orders.values())))
+                if any(r[0] not in leads for r in prior):
+                    raise DoorClosed('an earlier input has not transferred yet')
+            if messages and all(m.id in stale for m in messages):
+                return set()
             if path is not None:
                 if db.execute('SELECT 1 FROM withdrawn WHERE session IN (?,?)', (agent, Path(path).stem)).fetchone():
                     raise Withdrawn(path)
@@ -309,23 +339,22 @@ class Door:
                 if file.exists() and not db.execute("SELECT 1 FROM message WHERE agent=?", (agent,)).fetchone():
                     db.execute("UPDATE agent SET shown_in=path, shown_to=? WHERE id=? AND shown_in IS NULL",
                                (file.stat().st_size, agent))
-            # Telegram has already reserved these positions, before preflight
-            # or transcription. Never infer their order or cut from the queue.
-            orders, stopped = {}, set()
-            for mid, source in (telegram or {}).items():
-                row = db.execute('SELECT id,state FROM telegram WHERE bot=? AND chat=? AND message=?', source).fetchone()
-                if row:
-                    orders[mid] = row['id']
-                    if row['state'] == 'stopped':
-                        stopped.add(mid)
             ordered = iter(sorted((m for m in messages if m.id in orders), key=lambda m: orders[m.id]))
-            batch = [next(ordered) if m.id in orders else m for m in messages]
+            batch = [next(ordered) if m.id in orders else m for m in messages if m.id not in stale]
+            for m in batch:
+                start = db.execute('DELETE FROM obs_start WHERE id=? RETURNING cut', (m.id,)).fetchone()
+                if start and start[0]:
+                    stopped.add(m.id)
             self._put(db, agent, batch, also, stopped=stopped)
+            if orders:
+                from obs_agent.update_table import mark_done
+                mark_done(db, bot, chat, leads, 'in_door')
             if route is not None:
                 db.execute('INSERT OR REPLACE INTO obs_route VALUES(?,?,?,?)', (*route, agent))
             self._list(agent, batch)
+            return {m.id for m in batch}
 
-        self.step(work, caller=turn)
+        return self.step(work, caller=turn)
 
     @staticmethod
     def _put(db: sqlite3.Connection, agent: str, messages: list[Message],
@@ -443,7 +472,7 @@ class Door:
                 raise DoorClosed(f'{agent} has unread input, a hold or scheduled work')
             db.executemany('INSERT OR IGNORE INTO withdrawn VALUES(?)',
                            [(sid,) for sid in self._sessions(agent, row['path'])])
-            db.execute("INSERT INTO retired SELECT id,agent,how,cut FROM message WHERE agent=? AND goes<>'work'",
+            db.execute("INSERT OR REPLACE INTO retired SELECT id,agent,how,cut FROM message WHERE agent=? AND goes<>'work'",
                        (agent,))
             db.execute('DELETE FROM obs_route WHERE agent=?', (agent,))
             db.execute("DELETE FROM message WHERE agent = ?", (agent,))
