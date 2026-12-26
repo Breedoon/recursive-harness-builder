@@ -11543,6 +11543,8 @@ class TelegramBot:
         self._update_table = _updates.UpdateTable(
             _updates.door_path(), token.split(":", 1)[0] or "bot", self._update_table_trouble,
         )
+        logger.info("[update_table] start mode=%s available=%s",
+                    "on" if _updates.delivering() else "watch", self._update_table.available)
 
     def record_updates(self, updates: list[dict]) -> None:
         """getUpdates returned: write them all before the library sees, and so confirms, any.
@@ -11580,8 +11582,24 @@ class TelegramBot:
             self._update_table.done_update(update.update_id, "handled")
 
     def _updates_done(self, chat_id: int, message_ids, why: str) -> None:
-        if self._update_table is not None:
-            self._update_table.done_messages(chat_id, message_ids, why)
+        table = self._update_table
+        if table is None:
+            return
+        ids = tuple(mid for mid in message_ids if isinstance(mid, int))
+        if not ids or table.done_messages(chat_id, ids, why):
+            return
+
+        # Already delivered. Retry only the acknowledgement, never the input,
+        # so a transient writer lock need not turn into a replay at next boot.
+        async def retry() -> None:
+            for delay in (0.1, 0.5, 1, 1, 5, 15, 30):
+                await asyncio.sleep(delay)
+                if table.done_messages(chat_id, ids, why):
+                    return
+
+        task = asyncio.get_running_loop().create_task(retry())
+        self._detached_wake_tasks.add(task)
+        task.add_done_callback(self._detached_wake_tasks.discard)
 
     def _updates_stopped(self, chat_id: int | None, topic: object, *, before: int) -> None:
         if self._update_table is not None:

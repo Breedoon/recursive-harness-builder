@@ -68,6 +68,33 @@ def test_a_locked_table_is_not_put_aside(tmp_path):
     assert alarms and not list(tmp_path.glob("door.db.damaged-*"))
 
 
+def test_bad_row_cannot_block_delivery_or_acknowledgements(tmp_path):
+    alarms = []
+    table = UpdateTable(tmp_path / "door.db", "1", alarms.append)
+    table.put([_raw(1, 1), _raw(2, 2)])
+    table._conn.execute("UPDATE telegram SET raw='{', came='broken' WHERE id=1")
+    assert table.facts(CHAT, 1) == (False, None, 0) and alarms
+    assert table.facts(CHAT, 2)[1] is not None
+    assert table.done_messages(CHAT, [2], "turn_began")
+    assert [r["id"] for r in table.open_rows()] == [1]
+
+
+async def test_busy_ack_is_retried_without_blocking_the_loop(config, tmp_path):
+    bot = _bot(config, tmp_path)
+    table = bot._update_table
+    table.put([_raw(1, 1)])
+    assert table._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 0
+    other = sqlite3.connect(tmp_path / "u.sqlite3", isolation_level=None)
+    other.execute("BEGIN EXCLUSIVE")
+    try:
+        bot._updates_done(CHAT, [1], "turn_began")
+        assert bot._detached_wake_tasks
+    finally:
+        other.close()
+    await asyncio.wait_for(asyncio.gather(*bot._detached_wake_tasks), 2)
+    assert table.is_done(1)
+
+
 def test_a_healthy_file_the_binary_just_made_is_not_moved(tmp_path):
     table = UpdateTable(tmp_path / "door.db", "1")
     table.put([_raw(1, 1)])

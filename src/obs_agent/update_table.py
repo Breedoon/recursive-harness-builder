@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS telegram(
 CREATE INDEX IF NOT EXISTS undone ON telegram(bot) WHERE state <> 'done';
 """
 # The message a row belongs to: itself, or the one it was joined to.
-_LEAD = "COALESCE(json_extract(raw, '$.obs_lead'), message)"
+# A single torn payload must not prevent acknowledging other messages in the chat.
+_LEAD = "COALESCE(CASE WHEN json_valid(raw) THEN json_extract(raw, '$.obs_lead') END, message)"
 
 
 def door_path() -> Path:
@@ -122,6 +123,10 @@ class UpdateTable:
         self._inode: tuple[int, int] | None = None
         self._run("open", lambda conn: None, None)
 
+    @property
+    def available(self) -> bool:
+        return self._conn is not None
+
     def _current(self) -> tuple[int, int] | None:
         try:
             found = os.stat(self._path)
@@ -138,7 +143,9 @@ class UpdateTable:
             self._trouble("the file was deleted or replaced; opened the one that is there now")
         self._path.parent.mkdir(parents=True, exist_ok=True)
         os.close(os.open(self._path, os.O_CREAT | os.O_WRONLY, 0o600))  # it holds what people said
-        conn = sqlite3.connect(self._path, timeout=0.5, isolation_level=None)
+        # The poller and every handler use this connection on the event loop.
+        # Never sleep there for SQLite's busy timeout, even when reopening.
+        conn = sqlite3.connect(self._path, timeout=0, isolation_level=None)
         try:
             conn.row_factory = sqlite3.Row
             # As the binary opens it (not WAL). Telegram forgets an update once we
@@ -163,7 +170,7 @@ class UpdateTable:
         if not self._path.is_file():
             return False
         try:
-            conn = sqlite3.connect(f"{self._path.resolve().as_uri()}?mode=rw", uri=True, timeout=0.5)
+            conn = sqlite3.connect(f"{self._path.resolve().as_uri()}?mode=rw", uri=True, timeout=0)
             try:
                 return conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
             finally:
@@ -276,9 +283,14 @@ class UpdateTable:
             (why, self._bot, update_id),
         )
 
-    def done_messages(self, chat: int, leads: Iterable, why: str) -> None:
+    def done_messages(self, chat: int, leads: Iterable, why: str) -> bool:
         leads = list(leads)
-        self._run("a write", lambda conn: mark_done(conn, self._bot, chat, leads, why), None)
+
+        def finish(conn: sqlite3.Connection) -> bool:
+            mark_done(conn, self._bot, chat, leads, why)
+            return True
+
+        return self._run("a write", finish, False)
 
     def done_topic(self, chat: int, topic: int | None, why: str) -> None:
         self._write(
@@ -317,8 +329,12 @@ class UpdateTable:
             (self._bot, chat, lead, lead),
         )
         row = rows[0] if rows else (None, None, None)
-        came = datetime.fromisoformat(row[1]).timestamp() if row[1] else None
-        return bool(row[0]), came, int(row[2] or 0)
+        try:
+            came = datetime.fromisoformat(row[1]).timestamp() if row[1] else None
+            return bool(row[0]), came, int(row[2] or 0)
+        except (TypeError, ValueError, OverflowError, OSError):
+            self._trouble("invalid message history; handling without its timestamp or retry count")
+            return bool(row[0]), None, 0
 
     def stopped_leads(self) -> set[tuple[int, int]]:
         rows = self._read(f"SELECT chat, {_LEAD} FROM telegram WHERE bot=? AND state='stopped'", (self._bot,))
