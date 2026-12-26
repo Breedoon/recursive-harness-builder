@@ -260,12 +260,14 @@ def observe(path, session, rows):
         for row in rows:
             msg = row.get('message') or {}
             usage = msg.get('usage') or {}
-            model, mid = msg.get('model', ''), msg.get('id')
-            if not mid or not model.startswith(('gpt-', 'claude-')) or not usage:
+            if row.get('sessionId') not in (None, session):
+                continue
+            model, mid = msg.get('model', ''), row.get('requestId') or msg.get('id')
+            if not mid or not model.startswith(('gpt-', 'claude-')):
                 continue
             read = usage.get('cache_read_input_tokens')
-            if read is None:
-                if usage.get('input_tokens'):
+            if read is None or usage.get('input_tokens') is None:
+                if row.get('type') == 'obs-usage' or usage.get('input_tokens'):
                     _alarm(db, 'provider did not report cache reads; cache coverage incomplete', session, False)
                 continue
             total = read + (usage.get('input_tokens') or 0) + (usage.get('cache_creation_input_tokens') or 0)
@@ -299,12 +301,14 @@ class Watch:
         self.reported = False
 
     def rows(self, home, agent, standing, batch):
-        usage = {}
+        usage, metered = {}, set()
         for file, _, row in batch:
             kind = row.get('type')
             if kind == 'user':
                 self.seen.add(row.get('uuid'))
-            if kind == 'assistant':
+            if kind == 'obs-usage':
+                metered.add(row['requestId'])
+            if kind == 'obs-usage' or (kind == 'assistant' and row.get('requestId') not in metered):
                 usage.setdefault(Path(file).stem, []).append(row)
             if kind == 'obs-hook':
                 for check in row.get('asked', []):
