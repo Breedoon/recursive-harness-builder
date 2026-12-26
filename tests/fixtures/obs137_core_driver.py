@@ -61,7 +61,17 @@ async def main() -> None:
     logging.basicConfig(level=os.environ.get("CORE_LOG", "WARNING"), format="%(asctime)s %(message)s")
     driver.HTTPXRequest.do_request = do_request
     SessionManager._apply_cli_runtime = lambda self, options, **k: setattr(options, "cli_path", os.environ["CORE_BIN"])
-    core_runner.core_of = lambda sessions: os.environ["CORE_BIN"]
+
+    def fixture_core(sessions):
+        from obs_agent import cli_runtime
+        if not sessions.session_id:
+            # The real selector records the choice as soon as the first
+            # session id is assigned. Recovery consults that record.
+            sessions._pending_cli_runtime = cli_runtime.Selection(
+                'review', os.environ['CORE_BIN'], True, 'private pinned selection', 'core:draw')
+        return os.environ['CORE_BIN']
+
+    core_runner.core_of = fixture_core
     core_runner._known_core = lambda: os.environ["CORE_BIN"]
     start = core_runner.start
 
