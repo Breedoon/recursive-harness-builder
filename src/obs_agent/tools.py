@@ -65,17 +65,19 @@ _EXTERNAL_NAME_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def _external_outbox_path(name: str) -> Path:
-    from obs_agent.control import control_dir
+    from obs_agent.control import daemon_control_dir
 
+    directory = daemon_control_dir()
+    if directory is None:
+        raise PermissionError("external replies require a private OBS_CONTROL_DIR outside production")
     safe = _EXTERNAL_NAME_UNSAFE.sub("-", name).strip(".-") or "unnamed"
-    return control_dir() / "external-replies" / f"{safe}.jsonl"
+    return directory / "external-replies" / f"{safe}.jsonl"
 
 
 def _deliver_external_reply(
     *, name: str, team_name: str, sender: str, content: str, summary: str | None
 ) -> dict:
     """Append an agent's reply to an ``external:NAME`` sender's outbox (obs-12)."""
-    path = _external_outbox_path(name)
     row = {
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "team_name": team_name,
@@ -85,11 +87,12 @@ def _deliver_external_reply(
         "text": content,
     }
     try:
+        path = _external_outbox_path(name)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, ensure_ascii=True) + "\n")
     except OSError as exc:
-        logger.warning("external reply outbox write failed path=%s", path, exc_info=True)
+        logger.warning("external reply outbox write failed name=%s", name, exc_info=True)
         reason = f"external reply could not be stored: {exc}"
         return {
             "content": [{"type": "text", "text": f"message underdelivered: {reason}"}],

@@ -42,14 +42,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import datetime as dt
+import errno
+import fcntl
 import hmac
 import json
 import os
 import re
 import secrets
 import socket
+import stat
 import struct
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -58,8 +62,42 @@ OPS = ("ping", "message", "launch", "stop", "new_tree", "agent_tools", "agent_to
 _CALLER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
+PRODUCTION_DIR = Path("/workspace/runtime/state/obs-control")
+
+
 def control_dir() -> Path:
-    return Path(os.environ.get("OBS_CONTROL_DIR") or "/workspace/runtime/state/obs-control")
+    # External CLI clients still reach production by default.
+    return Path(os.environ.get("OBS_CONTROL_DIR") or PRODUCTION_DIR)
+
+
+def _production_daemon() -> bool:
+    # A load trial can inherit the production environment, even the Supervisor name.
+    # Only the actual telegram_main child of the supervised wrapper owns this path.
+    if os.environ.get("SUPERVISOR_PROCESS_NAME") != "obs-telegram-prod":
+        return False
+    parent = Path("/proc") / str(os.getppid())
+    try:
+        return (
+            Path("/proc/self/cmdline").read_bytes().split(b"\0")[1:4]
+            == [b"-m", b"obs_agent.telegram_main", b"--prod"]
+            and parent.joinpath("cmdline").read_bytes().split(b"\0")[1:2]
+            == [b"/workspace/runtime/bin/obs-telegram-prod-wrapper.sh"]
+            and b"PPid:\t1" in parent.joinpath("status").read_bytes().splitlines()
+            and Path("/proc/1/comm").read_text().strip() == "supervisord"
+        )
+    except OSError:
+        return False
+
+
+def daemon_control_dir() -> Path | None:
+    """Test daemons opt in with a private directory, never the live one."""
+    if not os.environ.get("OBS_CONTROL_DIR"):
+        return PRODUCTION_DIR if _production_daemon() else None
+    directory = control_dir().resolve()
+    production = PRODUCTION_DIR.resolve()
+    if directory.is_relative_to(production) or (directory.exists() and production.exists() and directory.samefile(production)):
+        return production if directory == production and _production_daemon() else None
+    return directory
 
 
 def socket_path() -> Path:
@@ -71,7 +109,10 @@ def token_path() -> Path:
 
 
 def audit_path() -> Path:
-    return control_dir() / "audit.jsonl"
+    directory = daemon_control_dir()
+    if directory is None:
+        raise PermissionError("control audit requires a private OBS_CONTROL_DIR outside production")
+    return directory / "audit.jsonl"
 
 
 def _now() -> str:
@@ -158,29 +199,67 @@ class ControlServer:
         self._dispatch = dispatch
         self._server: asyncio.AbstractServer | None = None
         self._token = ""
+        self._owner_fd: int | None = None
         self._results: dict[str, dict[str, Any]] = {}
 
     async def start(self) -> None:
-        directory = control_dir()
-        directory.mkdir(parents=True, exist_ok=True)
-        os.chmod(directory, 0o700)
-        self._token = secrets.token_hex(32)
-        tmp = token_path().with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            fh.write(self._token)
-        os.replace(tmp, token_path())
-        path = socket_path()
-        if path.exists() or path.is_symlink():
-            path.unlink()
-        self._server = await asyncio.start_unix_server(self._handle, path=str(path), limit=MAX_REQUEST_BYTES)
-        os.chmod(path, 0o600)
+        directory = daemon_control_dir()
+        if directory is None:
+            raise PermissionError("a non-production OBS listener requires a private OBS_CONTROL_DIR")
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = directory / "control.sock"
+        owner = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            # Serialize stale recovery and bind, including the bound-but-not-listening window.
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if path.exists() or path.is_symlink():
+                previous = path.lstat()
+                if not stat.S_ISSOCK(previous.st_mode):
+                    raise FileExistsError(f"not a control socket: {path}")
+                # Older daemons don't take the lock. A bound socket can refuse connections
+                # before listen(), so on Linux also rule out a live kernel owner.
+                with Path("/proc/net/unix").open(errors="surrogateescape") as entries:
+                    if any(line.rstrip("\n").split(maxsplit=7)[7:] == [str(path)] for line in entries):
+                        raise OSError(errno.EADDRINUSE, "control socket owned", str(path))
+                with socket.socket(socket.AF_UNIX) as probe:
+                    probe.setblocking(False)
+                    if probe.connect_ex(str(path)) != errno.ECONNREFUSED:
+                        raise OSError(errno.EADDRINUSE, "control socket in use", str(path))
+                if not os.path.samestat(previous, path.lstat()):
+                    raise FileExistsError(f"control socket changed: {path}")
+                path.unlink()
+            os.fchmod(owner, 0o700)
+            # asyncio's path= unlinks existing sockets. Bind ourselves so a conflict fails.
+            listener = socket.socket(socket.AF_UNIX)
+            try:
+                listener.bind(str(path))
+                os.chmod(path, 0o600)
+                server = await asyncio.start_unix_server(self._handle, sock=listener, limit=MAX_REQUEST_BYTES)
+            except BaseException:
+                listener.close()
+                raise
+            try:
+                self._token = secrets.token_hex(32)
+                with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as tmp:
+                    tmp.write(self._token)
+                os.replace(tmp.name, directory / "token")
+            except BaseException:
+                server.close()
+                raise
+        except BaseException:
+            os.close(owner)
+            raise
+        self._server = server
+        self._owner_fd = owner
 
     async def close(self) -> None:
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+            if self._owner_fd is not None:
+                os.close(self._owner_fd)
+                self._owner_fd = None
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:

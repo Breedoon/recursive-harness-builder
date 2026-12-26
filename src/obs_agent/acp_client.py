@@ -367,10 +367,15 @@ class AcpAgyClient:
         """The OBS tool server, when OBS gave this session an identity and token."""
         if not self.obs_tools:
             return []
+        from obs_agent.control import daemon_control_dir
+
+        directory = daemon_control_dir()
+        if directory is None:
+            return []
         source = str(Path(__file__).resolve().parents[1])
         env = {"OBS_AGY_TEAM": self.obs_tools["team"], "OBS_AGY_AGENT": self.obs_tools["agent"],
                "OBS_AGY_TOOL_TOKEN": self.obs_tools["token"], "PYTHONPATH": source,
-               "OBS_CONTROL_DIR": os.environ.get("OBS_CONTROL_DIR") or "/workspace/runtime/state/obs-control"}
+               "OBS_CONTROL_DIR": str(directory)}
         return [{"name": "obs", "command": sys.executable, "args": ["-m", "obs_agent.agy_mcp"],
                  "env": [{"name": k, "value": v} for k, v in env.items()]}]
 

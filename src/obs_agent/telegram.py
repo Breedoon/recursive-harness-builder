@@ -9195,10 +9195,13 @@ class TelegramBot:
 
     async def _start_control_server(self) -> None:
         """Start the external control socket (vault-h667); a failure never affects the bot."""
-        from obs_agent.control import ControlServer
+        from obs_agent.control import ControlServer, daemon_control_dir
 
-        server = ControlServer(self._control_dispatch)
         try:
+            if daemon_control_dir() is None:
+                logger.info("external control disabled: no private OBS_CONTROL_DIR for this daemon")
+                return
+            server = ControlServer(self._control_dispatch)
             await server.start()
         except Exception:
             logger.warning("external control channel failed to start", exc_info=True)
@@ -9569,8 +9572,11 @@ class TelegramBot:
 
     async def _control_stop_child(self, args: dict[str, Any]) -> dict[str, Any]:
         """Stop one pinned child generation without waking a model; retain cleanup evidence."""
-        from obs_agent.control import control_dir, tool_result_to_control
+        from obs_agent.control import daemon_control_dir, tool_result_to_control
 
+        directory = daemon_control_dir()
+        if directory is None:
+            return {"ok": False, "error": "no private OBS_CONTROL_DIR for this daemon"}
         parent = self._control_agent_state(str(args["parent_team"]).strip(), str(args["parent_agent"]).strip())
         if parent is None:
             return {"ok": False, "error": "parent agent has no current route binding"}
@@ -9611,7 +9617,7 @@ class TelegramBot:
                         "capture_known": error is None and (bool(owned) or
                             (child is not None and not active and record.terminal_request != "stopped"))}
 
-            path = control_dir() / f"stop-{key}.json"
+            path = directory / f"stop-{key}.json"
             try:
                 receipt = json.loads(path.read_text())
             except FileNotFoundError:
