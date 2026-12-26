@@ -113,12 +113,13 @@ async def test_rollout_return(lane):
     assert on_core(fresh) != sid
 
 
-async def test_rollout_midway_and_stop(lane):
+async def test_rollout_midway(lane):
     topic, n = await lane.new_topic(), _nonce()
     first = await _say(lane, topic, 'Reply exactly READY.', 'READY')
     sid = on_core(first)
-    sent = await lane.send(topic, 'Make 24 separate sequential calls of the obs-agent session_info tool. '
-                           'Keep going even if interrupted by a message, include any requested word, and finish with DONE.')
+    sent = await lane.send(topic, 'Measure growth over 24 successive responses. In each response make just ONE '
+                           'obs-agent session_info call. Wait for its result before making another. Never batch. '
+                           'Keep going if a message arrives, include any requested word and finish with DONE.')
     start = await lane.wait('turn_start', match={'trigger_message_id': sent.message_id})
     await _until_tool(lane, sid, float(start['ts']), 'mcp__obs-agent__session_info')
     later = await lane.send(topic, f'Include this word in the final answer: MID-{n}. Continue to 24 calls.')
@@ -132,7 +133,8 @@ async def test_rollout_midway_and_stop(lane):
     [mid] = [i for i,r in enumerate(rows) if r['type'] == 'user' and 'MID-'+n in str(r.get('message'))]
     tools = [i for i,r in enumerate(rows) if r['type'] == 'assistant' for b in r['message']['content']
              if b.get('type') == 'tool_use' and b.get('name','').endswith('session_info')]
-    assert len(tools) >= 20 and tools[0] < mid < tools[-1], (mid, tools)
+    assert len(set(tools)) >= 20 and tools[0] < mid < tools[-1], (mid, tools)
+    assert not any(r['type'] == 'obs-turn' for r in rows[tools[0]:tools[-1]]), 'two turns, not midway input'
 
 
 async def test_rollout_stop(lane):
@@ -173,6 +175,7 @@ async def test_rollout_timer(lane):
     await _seen(lane, topic, 'TIMER-RANG', first.sent, 120)
     inputs = [r for r in await _rows(lane, sid) if r['type'] == 'user' and 'Reply exactly TIMER-RANG' in str(r['message'])]
     assert len(inputs) == 2, 'expected original instruction and one scheduled delivery'
+    await replay_calls(lane, 'timer', [sid], ('limits_hook',))
 
 
 async def test_rollout_inbox(lane):
@@ -190,11 +193,15 @@ async def test_rollout_inbox(lane):
     child = await lane.wait('turn_end', after=mark, timeout=90, match=lambda e: (
         e.get('chat_id') == topic.chat_id and e.get('topic_id') not in (None, topic.topic_id)))
     assert child['cli_path'] == first.end['cli_path'] and not child['failed']
-    # Replay only the two conversations created above, from inside the isolated
-    # lane. This exercises the matchers that the recorded Bash corpus misses.
+    await replay_calls(lane, 'inbox', [first.end['session_id'], child['session_id']],
+                       ('launch_guard', 'autoreg', 'limits_hook', 'try_first'))
+
+
+async def replay_calls(lane, scope, sessions, required):
+    # Only transcripts generated within this lane, never real users' files.
     from .test_core import FIND
     inputs = []
-    for sid in (first.end['session_id'], child['session_id']):
+    for sid in sessions:
         found = await lane.exec('python3', '-c', FIND, sid)
         assert found['rc'] == 0 and found['stdout'].strip()
         inputs.append(found['stdout'].strip())
@@ -203,9 +210,9 @@ async def test_rollout_inbox(lane):
                              '/workspace/runtime/git/obs-vault-active/.claude/settings.json',
                              *inputs, timeout=300, env={'OBS_GUARD_PARITY_ISOLATED': '1'})
     proof = json.loads(result['stdout'])
-    (lane.lane_dir / 'guard-inbox-verdicts.json').write_text(json.dumps(proof, indent=2))
+    (lane.lane_dir / f'guard-{scope}-verdicts.json').write_text(json.dumps(proof, indent=2))
     assert result['rc'] == 0 and not proof['mismatches'], proof
-    for hook in ('launch_guard', 'autoreg', 'limits_hook', 'try_first'):
+    for hook in required:
         assert proof['comparisons_by_hook'].get('PreToolUse:' + hook + '.py', 0) > 0, hook
 
 
@@ -238,6 +245,7 @@ async def test_rollout_protected_edits(lane):
     assert target.read_text() == 'fixture'
     assert any('Write needs a permission OBS does not grant' in str(row.get('message'))
                for row in rows if row['type'] == 'user'), 'no protected-path denial from OBS'
+    await replay_calls(lane, 'edits', [child['session_id']], ('recording_privacy', 'shared_guard', 'locked_file_hook'))
 
 
 async def test_rollout_checkpoint(lane):
