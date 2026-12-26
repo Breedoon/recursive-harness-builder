@@ -37,7 +37,7 @@ def store(path):
             CREATE TABLE IF NOT EXISTS misses(id TEXT PRIMARY KEY, at REAL);
             CREATE TABLE IF NOT EXISTS alarms(id INTEGER PRIMARY KEY, at REAL, reason TEXT,
                 session TEXT, stop INTEGER, sent INTEGER DEFAULT 0, cleared INTEGER DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS previous(session TEXT PRIMARY KEY, model TEXT, at REAL, id TEXT, tokens INTEGER);
+            CREATE TABLE IF NOT EXISTS previous(session TEXT PRIMARY KEY, model TEXT, at REAL, id TEXT, tokens INTEGER, cached INTEGER);
         ''')
         db.execute('BEGIN IMMEDIATE')
         yield db
@@ -75,7 +75,7 @@ def _pending(path):
     routes = json.loads(Path(os.environ.get('OBS_ALERT_ROUTES', '/workspace/runtime/state/alert-routes.json')).read_bytes())
     owners = routes.get('routes', {})
     owner = owners.get('core-rollout') or owners.get('cache-health') or routes['trunk']
-    return [(owner, *row) for row in rows]
+    return [(owner, routes['trunk'], *row) for row in rows]
 
 
 def _sent(path, n):
@@ -83,13 +83,20 @@ def _sent(path, n):
         db.execute('UPDATE alarms SET sent=1 WHERE id=?', (n,))
 
 
-async def deliver(state):
+async def deliver(state, route_status):
     # The daemon owns inbox locks. A hook process only leaves an alarm here;
     # a crash after the inbox write is harmless thanks to the delivery id.
     from obs_agent.tools import append_inbox_entry_once
     path = database(state)
     try:
-        for owner, n, at, reason, session, stop in await asyncio.to_thread(_pending, path):
+        for primary, trunk, n, at, reason, session, stop in await asyncio.to_thread(_pending, path):
+            # The normal unread-inbox poller wakes idle workers and root topics.
+            # A file for an unknown name has no poller, so never mark it sent.
+            owner = next((candidate for candidate in (primary, trunk)
+                          if isinstance(candidate, dict) and candidate.get('team') and candidate.get('agent')
+                          and route_status(team_name=candidate['team'], agent_name=candidate['agent']).get('deliverable')), None)
+            if not owner:
+                return  # retry when route bindings are restored
             summary = 'Core rollout stopped' if stop else 'Core rollout warning'
             detail = 'New conversations use the previous binary. ' if stop else ''
             await append_inbox_entry_once(owner['team'], owner['agent'], {
@@ -161,7 +168,8 @@ def choose(sessions, canary, record, *, draining=False):
         return None
     try:
         rule = prior if draining else _rule(canary.core, family, agent, team, prior)
-        if not rule or (not draining and paused(path)):
+        # A stop closes new admissions; withdrawing an existing chat is an explicit pin change.
+        if not rule or (not prior and paused(path)):
             return None
         binary = record.cli_path if prior else str(Path(cli.RELEASES_ROOT) / ('core-' + canary.core['release']) / 'obs-cli')
         if not binary or not cli.is_release_path(binary) or not is_core_binary(binary) or not os.access(binary, os.X_OK):
@@ -225,20 +233,27 @@ def observe(path, session, rows):
             msg = row.get('message') or {}
             usage = msg.get('usage') or {}
             model, mid = msg.get('model', ''), msg.get('id')
-            if not mid or not model.startswith(('gpt-', 'claude-')) or 'cache_read_input_tokens' not in usage:
+            if not mid or not model.startswith(('gpt-', 'claude-')) or not usage:
                 continue
-            read = usage['cache_read_input_tokens']
+            read = usage.get('cache_read_input_tokens')
+            if read is None:
+                if usage.get('input_tokens'):
+                    _alarm(db, 'provider did not report cache reads; cache coverage incomplete', session, False)
+                continue
             total = read + (usage.get('input_tokens') or 0) + (usage.get('cache_creation_input_tokens') or 0)
             at = datetime.fromisoformat(row['timestamp'].replace('Z', '+00:00')).timestamp()
-            prev = db.execute('SELECT model,at,id,tokens FROM previous WHERE session=?', (session,)).fetchone()
+            prev = db.execute('SELECT model,at,id,tokens,cached FROM previous WHERE session=?', (session,)).fetchone()
             if not total or (prev and (at < prev[1] or mid == prev[2])):
                 continue
-            db.execute('INSERT OR REPLACE INTO previous VALUES(?,?,?,?,?)', (session, model, at, mid, total))
-            window = 300 if model.startswith('gpt-') else 270 if 'haiku' in model else 3300
+            db.execute('INSERT OR REPLACE INTO previous VALUES(?,?,?,?,?,?)', (session, model, at, mid, total, read))
+            from obs_agent.cache_readiness import DEFAULT_TTLS
+            window = DEFAULT_TTLS['gpt'] if model.startswith('gpt-') else 270 if 'haiku' in model else 3300
             if not prev or prev[0] != model or at-prev[1] >= window or not now-3600 < at <= now+5:
                 continue
             known = prev[3]
-            if total < .9 * known or known-read <= max(10000, .05 * known):
+            # Even a short prefix is demonstrably cacheable once the provider has read it.
+            lost_warm_prefix = prev[4] > 0 and read == 0
+            if total < .9 * known or (not lost_warm_prefix and known-read <= max(10000, .05 * known)):
                 continue
             db.execute('INSERT OR IGNORE INTO misses VALUES(?,?)', (mid, at))
             if db.execute('SELECT count(*) FROM misses WHERE at>?', (now-3600,)).fetchone()[0] >= 3:
@@ -263,6 +278,9 @@ class Watch:
                 self.seen.add(row.get('uuid'))
             if kind == 'assistant':
                 usage.setdefault(Path(file).stem, []).append(row)
+            if kind == 'obs-hook' and any(a.get('hook') == 'obs-settings-guards' and a.get('note')
+                                          for a in row.get('asked', [])):
+                alarm(self.path, 'settings guard reported a fault; inspect the pinned hooks', Path(file).stem, stop=False)
             if kind == 'obs-alert':
                 alarm(self.path, 'core hook reported a fault' if row.get('hook') else 'core reported a fault',
                       Path(file).stem, stop=False)

@@ -16174,7 +16174,7 @@ class TelegramBot:
 
     async def _due_on_core(self) -> dict[str, str]:
         """What agents on the new core need from OBS, by session (obs-137.8). One look for all of them."""
-        await core_rollout.deliver(self._config.telegram_state_db_path)
+        await core_rollout.deliver(self._config.telegram_state_db_path, self._recipient_delivery_status)
         door = core_runner.door()
         try:
             if door.damaged():

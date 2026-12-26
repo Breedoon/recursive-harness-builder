@@ -289,6 +289,12 @@ async def test_rollout_checkpoint(lane):
 
 async def test_rollout_breaker(lane):
     """Feed measured usage through the same observer. The real daemon must page and switch."""
+    topic = await lane.new_topic()
+    initial = await _say(lane, topic, 'Reply READY. If you get a rollout alert, reply ALARM-SEEN.', 'READY')
+    sid = on_core(initial)
+    owner = {'team': initial.end['team'], 'agent': initial.end['agent_name']}
+    # The fixture initially names no reachable recipient. Do not lose the
+    # alarm at restart or mark a write into an orphan mailbox as delivery.
     probe = r'''
 from obs_agent import core_rollout as r
 from obs_agent.core_door import Door, DoorClosed, Message, message_id
@@ -342,22 +348,49 @@ def row(i, gap=0):
     return {'timestamp': datetime.fromtimestamp(time.time()-gap, timezone.utc).isoformat(),
             'message': {'model':'gpt-fixture','id':'case-'+str(i),
                         'usage':{'cache_read_input_tokens':0,'input_tokens':25000}}}
-r.observe(p,'fixture',[row(0,800),row(1,370),row(2,10),row(3,8),row(3,8),row(4,4)])
+r.observe(p,'fixture',[row(0,3900),row(1,1900),row(2,10),row(3,8),row(3,8),row(4,4)])
 assert not r.paused(p), 'expiry or duplicate counted as a failure'
 r.observe(p,'fixture',[row(5)])
 assert r.paused(p)
+small = home / 'short-prefix.db'
+for i in range(3):
+    first, second = row('warm'+str(i),600), row('cold'+str(i))
+    first['message']['usage'].update(input_tokens=1000,cache_read_input_tokens=8000)
+    second['message']['usage']['input_tokens'] = 9000
+    r.observe(small, str(i), [first, second])
+    assert r.paused(small) == (i == 2)
+unknown = home / 'unknown.db'
+example = row('unknown')
+example['message']['usage'].pop('cache_read_input_tokens')
+example['message']['usage']['output_tokens'] = 5
+r.observe(unknown, 'unknown', [example])
+assert not r.paused(unknown)
+with r.store(unknown) as db:
+    assert db.execute('select count(*) from alarms where stop=0').fetchone()[0] == 1
+from obs_agent.core_metrics import _usage
+example['type'] = 'assistant'
+file = home / 'missing-detail.jsonl'
+file.write_text(json.dumps(example)+'\n')
+requests, reason = _usage(file,0,file.stat().st_size)
+assert reason == 'missing cache detail' and requests[0]['total_input_tokens'] == 25000
+assert requests[0]['cache_read_input_tokens'] is None and requests[0]['input_tokens'] is None
 '''
     candidate = Path(lane.manifest['canary_cli']).parent.name
     result = await lane.exec('/workspace/obs/.venv/bin/python', '-c', probe, f'{BASE}/{candidate}/obs-cli',
                              env={'PYTHONPATH': lane.info['code_dir'] + '/src'})
     assert result['rc'] == 0, result
+    await lane.restart_obs(mode='plain')
+    mark = lane.events.mark()
+    routes = lane.lane_dir / 'state/rollout-owners.json'
+    routes.with_suffix('.next').write_text(json.dumps({
+        'trunk': owner, 'routes': {'core-rollout': {'team': 'fixture', 'agent': 'watcher'}}}))
+    routes.with_suffix('.next').replace(routes)
+    await lane.wait('inbox_delivered', agent=topic, after=mark, timeout=90)
+    wake = await lane.wait('turn_end', agent=topic, after=mark, timeout=120)
+    assert wake['session_id'] == sid and wake['cli_path'] == initial.end['cli_path'], wake
     after = await _say(lane, await lane.new_topic(), 'Reply exactly CONTROL.', 'CONTROL')
     assert after.end['cli_path'] == OLD, after.end
-    inbox = lane.lane_dir / 'home/.claude/teams/fixture/inboxes/watcher.json'
-    for _ in range(60):
-        if inbox.exists() and 'three warm cache failures' in inbox.read_text():
-            break
-        await asyncio.sleep(.5)  # obs-e2e-lint: allow (the owner inbox has no tap event)
-    else:
-        raise AssertionError('no alarm reached the lane owner')
+    teams = lane.lane_dir / 'home/.claude/teams'
+    assert not (teams / 'fixture/inboxes/watcher.json').exists()
+    inbox = teams / owner['team'] / 'inboxes' / (owner['agent'] + '.json')
     assert sum('three warm cache failures' in r['text'] for r in json.loads(inbox.read_text())) == 1

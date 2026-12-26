@@ -161,6 +161,8 @@ def main():
         if end is None and until - t < 3600:
             quality['recent_censored'] += 1
             continue
+        if end and end.get('usage_unknown') == 'missing cache detail':
+            quality['missing_cache_detail_' + side] += 1
         measures = metrics(start, end, args.cache_read_weight, args.cache_write_weight)
         session = (end or {}).get('session_id') or start.get('session_id')
         if not session:

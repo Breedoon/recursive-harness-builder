@@ -79,25 +79,35 @@ def _usage(path: Path, start: int, end: int, fresh_session: str | None = None) -
             first = messages[mid]['pos'] if mid in messages else pos
             messages[mid] = {'pos': first, 'model': message.get('model'), **{k: usage.get(k) for k in names}}
     requests = list(messages.values())
-    if any(type(r[k]) is not int or r[k] < 0 for r in requests for k in names):
-        raise ValueError('invalid usage')
     if not requests or not any(r['pos'] >= start for r in requests):
         return [], 'no usage rows'
-    baseline_candidates = [r['cache_read_input_tokens'] for r in requests[1:] if r['cache_read_input_tokens'] > 0]
+    for r in requests:
+        for k in names:
+            if k == 'cache_read_input_tokens' and r[k] is None and (r['model'] or '').startswith('gpt-'):
+                continue
+            if type(r[k]) is not int or r[k] < 0:
+                raise ValueError('invalid usage')
+    baseline_candidates = [r['cache_read_input_tokens'] for r in requests[1:] if r['cache_read_input_tokens']]
     baseline = min(baseline_candidates) if baseline_candidates else 0
     out = []
     for i, r in enumerate(requests):
         if r['pos'] < start:
             continue
         adjusted = None
-        if i:
+        if i and r['cache_read_input_tokens'] is not None and requests[i - 1]['cache_read_input_tokens'] is not None:
             prev = requests[i - 1]
             denom = prev['input_tokens'] + prev['cache_read_input_tokens'] + prev['cache_creation_input_tokens'] - baseline
             if denom > 0:
                 adjusted = (r['cache_read_input_tokens'] - baseline) / denom
-        out.append({k: r[k] for k in ('model', 'input_tokens', 'cache_read_input_tokens',
-                                      'cache_creation_input_tokens', 'output_tokens')} | {'adjusted_cache': adjusted})
-    return out, None
+        measured = {k: r[k] for k in ('model', *names)}
+        if r['cache_read_input_tokens'] is None:
+            # Native Responses supplies the total less any known writes here,
+            # not a measured count of uncached tokens.
+            measured['total_input_tokens'] = r['input_tokens'] + r['cache_creation_input_tokens']
+            measured['input_tokens'] = None
+        out.append(measured | {'adjusted_cache': adjusted})
+    missing = any(r['cache_read_input_tokens'] is None for r in out)
+    return out, 'missing cache detail' if missing else None
 
 
 class Tracker:
