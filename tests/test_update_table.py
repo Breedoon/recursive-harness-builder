@@ -6,6 +6,7 @@ import asyncio
 import os
 import sqlite3
 import subprocess
+import threading
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -46,6 +47,89 @@ async def test_updates_that_cannot_be_saved_are_handled_all_the_same(monkeypatch
     request.record_updates = record
     assert await request.post("https://x/bot1/getUpdates") == result
     assert post.await_count == 1
+
+
+@pytest.mark.parametrize("method", ["_connection", "open_rows", "_put", "done_messages"])
+async def test_watch_never_waits_for_sqlite(config, tmp_path, monkeypatch, method):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setenv("OBS_UPDATE_TABLE_MODE_FILE", str(tmp_path / "absent"))
+    bot = tg.TelegramBot(config, enable_background_poller=False)
+    loop = asyncio.get_running_loop()
+    blocked, drained = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    original = getattr(UpdateTable, method)
+    observed = []
+
+    def stall(self, *args, **kwargs):
+        loop.call_soon_threadsafe(blocked.set)
+        if not release.wait(3):
+            raise AssertionError("event loop was blocked")
+        return original(self, *args, **kwargs)
+
+    def finish(table):
+        observed.append(table.is_done(1))
+        loop.call_soon_threadsafe(drained.set)
+
+    monkeypatch.setattr(UpdateTable, method, stall)
+    try:
+        bot._open_update_table()
+        bot.send_saved_updates_again(None)
+        bot.record_updates([_raw(1, 1)])
+        bot._updates_done(CHAT, [1], "turn_began")
+        bot._watch_table.submit(finish)
+        await asyncio.wait_for(blocked.wait(), 1)
+        assert not drained.is_set()
+        release.set()
+        await asyncio.wait_for(drained.wait(), 2)
+        assert observed == [True]
+    finally:
+        release.set()
+        await bot.shutdown()
+
+
+async def test_watch_alarm_is_on_event_loop_and_backlog_is_bounded(config, tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setenv("OBS_UPDATE_TABLE_MODE_FILE", str(tmp_path / "absent"))
+    bot = tg.TelegramBot(config, enable_background_poller=False)
+    alarm = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+
+    def notify(what):
+        assert asyncio.get_running_loop() is loop
+        alarm.set()
+
+    monkeypatch.setattr(bot, "_update_table_trouble", notify)
+    bot._open_update_table()
+    try:
+        writer = bot._watch_table
+        writer.submit(lambda table: table._trouble("simulated lock"))
+        await asyncio.wait_for(alarm.wait(), 2)
+        alarm.clear()
+        writer.submit(lambda table: release.wait(3))
+        for _ in range(300):
+            writer.submit(lambda table: None)
+        await asyncio.wait_for(alarm.wait(), 1)
+        assert writer._jobs.qsize() <= 256
+    finally:
+        release.set()
+        await bot.shutdown()
+
+
+async def test_explicit_off_never_touches_door(config, tmp_path, monkeypatch):
+    mode = tmp_path / "mode"
+    mode.write_text("off")
+    monkeypatch.setenv("OBS_UPDATE_TABLE_MODE_FILE", str(mode))
+    monkeypatch.setattr(tg._updates, "door_path", lambda: pytest.fail("looked up door.db"))
+    bot = tg.TelegramBot(config, enable_background_poller=False)
+    try:
+        bot._open_update_table()
+        bot.send_saved_updates_again(None)
+        bot.record_updates([_raw(1, 1)])
+        bot._updates_done(CHAT, [1], "turn_began")
+        assert bot._watch_table is bot._update_table is None
+    finally:
+        await bot.shutdown()
 
 
 def test_a_full_table_raises_an_alarm_and_nothing_else(tmp_path):

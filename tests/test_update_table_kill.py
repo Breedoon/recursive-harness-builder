@@ -502,7 +502,8 @@ def test_watch_mode_names_what_it_would_deliver_and_delivers_nothing(obs, mode):
     (obs.work / "alert-routes.json").write_text('{"trunk": {"team": "t", "agent": "alarmed"}}')
     obs.start()
     update = obs.say("M-SECRET")
-    obs.until(lambda: obs.confirmed(update), "saved")
+    # Watch writes are not on the confirmation path. Kill after this observation.
+    obs.until(lambda: obs.confirmed(update) and obs.state_of(update) == "new", "saved")
     obs.kill()
     obs.start()
     obs.until(lambda: any((obs.work / "home").rglob("alarmed.json")), "trunk is told")

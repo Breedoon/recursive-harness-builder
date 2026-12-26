@@ -656,11 +656,13 @@ class TelegramInboundNormalizer:
             raise RuntimeError("invalid local voice duration or segments")
         segments = []
         words = []
+        previous_start = 0.0
         for segment in data["segments"]:
             start, end = float(segment["start"]), float(segment["end"])
             line = _normalize_whitespace(segment["text"])
-            if not line or not 0 <= start <= end <= duration:
+            if not line or not previous_start <= start <= end <= duration:
                 raise RuntimeError("invalid local voice segment")
+            previous_start = start
             words.append(line)
             segments.append(f"- `{start:.3f}-{end:.3f}` {line}")
         if text != " ".join(words):

@@ -464,6 +464,22 @@ class TestVoiceTranscriptionFallback:
         again = await n.normalize_update(_make_update(msg))
         assert again.attachments[0].transcription_correlation_id == out.attachments[0].transcription_correlation_id
 
+    async def test_decreasing_fast_timestamps_cannot_reorder_words(self, tmp_path, monkeypatch):
+        n = self._normalizer(tmp_path, monkeypatch)
+        n._fast_voice_script.write_text(
+            "#!/usr/bin/env python3\nimport sys, json\n"
+            "cid = sys.argv[sys.argv.index('--correlation-id') + 1]\n"
+            "segments = [dict(start=s, end=s+1, text=t) for s,t in [(0,'please'), (80,'do not'), (30,'send')]]\n"
+            "print(json.dumps(dict(ok=True, status='ok', correlation_id=cid, device='cuda', "
+            "compute_type='float16', language='en', model='test', duration_seconds=90, seconds=.1, "
+            "text='please do not send', segments=segments)))\n"
+        )
+        n._fast_voice_script.chmod(0o700)
+        msg = _voice_message(21, "order")
+        msg.voice.duration = 90
+        out = await n.normalize_update(_make_update(msg))
+        assert "gpu words" in out.agent_text and "please send" not in out.agent_text
+
     async def test_gpu_free_uses_gpu_only(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         n = self._normalizer(tmp_path, monkeypatch)
         out = await n.normalize_update(_make_update(_voice_message(1, "a")))

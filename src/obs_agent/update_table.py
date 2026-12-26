@@ -1,8 +1,9 @@
 """obs-145: the table ``telegram``, one row for each update Telegram handed over.
 
-getUpdates results are written here before the library sees them, so before it
-can confirm them. A row is ``new`` until the turn that took its message ended
-(``done``) once a turn began with it, or ``stopped`` when a /stop came first. A
+In delivery mode, getUpdates results are written before the library can
+confirm them. In watch, a bounded, best-effort worker observes them instead;
+it must not delay polling. A row is ``new`` until a turn begins with it
+(``done``), or ``stopped`` when a /stop came first. A
 begun turn belongs to OBS's resume. At a start every ``new`` and ``stopped`` row goes through the library's queue again: an agent
 rather gets a message twice than not at all.
 
@@ -17,11 +18,14 @@ section "Telegram's messages". Nothing here logs message content.
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import json
 import logging
 import os
+import queue
 import sqlite3
+import threading
 import time
 from collections.abc import Iterable
 from datetime import datetime, timezone
@@ -61,16 +65,18 @@ def _stamp(at: float) -> str:
     return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
-def delivering() -> bool:
-    """False is watch mode, the default: everything is written down, nothing is sent again or held.
-
-    ``on`` in the mode file switches delivery on; read at every use, so no restart is needed.
-    """
+def mode() -> str:
+    """Watch by default. Explicit off at startup opens no database or worker."""
     path = os.environ.get("OBS_UPDATE_TABLE_MODE_FILE") or "/workspace/runtime/state/obs-update-table-mode"
     try:
-        return Path(path).read_text().strip() == "on"
+        value = Path(path).read_text().strip()
     except (OSError, UnicodeDecodeError):
-        return False
+        return "watch"
+    return value if value in {"on", "off"} else "watch"
+
+
+def delivering() -> bool:
+    return mode() == "on"
 
 
 def command_of(message: dict) -> str | None:
@@ -106,6 +112,61 @@ def mark_done(conn: sqlite3.Connection, bot: str, chat: int, leads: Iterable, wh
             f"AND {_LEAD} IN ({','.join('?' * len(chunk))})",
             (why, bot, chat, *chunk),
         )
+
+
+class WatchWriter:
+    """One SQLite owner, FIFO ordering, no poller waits (including at shutdown)."""
+
+    def __init__(self, path: Path, bot_id: str, on_trouble) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._alarm = on_trouble
+        self._jobs = queue.Queue(maxsize=256)
+        self._closing = False
+        self._overflow = False
+        threading.Thread(target=self._run, args=(path, bot_id), name="telegram-watch", daemon=True).start()
+
+    @property
+    def idle(self) -> bool:
+        return self._jobs.unfinished_tasks == 0
+
+    def _notify(self, what: str) -> None:
+        if not self._closing and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._alarm, what)
+
+    def submit(self, step) -> None:
+        try:
+            self._jobs.put_nowait(step)
+            self._overflow = False
+        except queue.Full:
+            if not self._overflow:
+                self._overflow = True
+                logger.error("[update_table] watch backlog full; observation missed")
+                self._notify("watch backlog full; observations missed")
+
+    def close(self) -> None:
+        self._closing = True
+        try:
+            self._jobs.put_nowait(None)
+        except queue.Full:
+            pass  # The worker exits when it drains the existing backlog.
+
+    def _run(self, path: Path, bot_id: str) -> None:
+        table = UpdateTable(path, bot_id, self._notify)
+        logger.info("[update_table] start mode=watch available=%s", table.available)
+        try:
+            while not (self._closing and self._jobs.empty()):
+                step = self._jobs.get()
+                try:
+                    if step is None:
+                        break
+                    step(table)
+                except Exception as exc:
+                    self._notify(f"watch operation failed ({type(exc).__name__})")
+                finally:
+                    self._jobs.task_done()
+                    del step
+        finally:
+            table.close()
 
 
 class UpdateTable:

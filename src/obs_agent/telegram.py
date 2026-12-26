@@ -1179,6 +1179,7 @@ class TelegramBot:
         self._owed_route_callbacks: dict[TelegramRoute, list[tuple[QueuedMessage, str, TelegramRoute]]] = {}
         # obs-145
         self._update_table: _updates.UpdateTable | None = None
+        self._watch_table: _updates.WatchWriter | None = None
         self._claimed_updates: set[int] = set()
         self._repeated_updates: set[int] = set()
         self._replayed_updates: dict[int, Update] = {}
@@ -10441,6 +10442,7 @@ class TelegramBot:
         await asyncio.gather(*updates, return_exceptions=True)
         await self._outbox.stop()
         await self._wait_team_projections()
+        self._close_update_table()
         self._state_store.close()
 
     async def _send_plain_with_retry(
@@ -11537,22 +11539,58 @@ class TelegramBot:
     # obs-145: the table of Telegram updates (see update_table.py)
     # ------------------------------------------------------------------
     def _open_update_table(self) -> None:
-        if self._update_table is not None:
+        mode = _updates.mode()
+        if mode == "off":
+            self._close_update_table()
+            logger.info("[update_table] start mode=off")
             return
         token = str(self._config.telegram_primary_bot_token or "")
-        self._update_table = _updates.UpdateTable(
-            _updates.door_path(), token.split(":", 1)[0] or "bot", self._update_table_trouble,
-        )
-        logger.info("[update_table] start mode=%s available=%s",
-                    "on" if _updates.delivering() else "watch", self._update_table.available)
+        bot_id = token.split(":", 1)[0] or "bot"
+        if mode == "on":
+            if self._update_table is not None:
+                return
+            if self._watch_table is not None:
+                if not self._watch_table.idle:
+                    return  # Change owners only between fully recorded batches.
+                self._watch_table.close()
+                self._watch_table = None
+            self._update_table = _updates.UpdateTable(_updates.door_path(), bot_id, self._update_table_trouble)
+            logger.info("[update_table] start mode=on available=%s", self._update_table.available)
+        elif self._watch_table is None:
+            if self._update_table is not None:
+                self._update_table.close()
+                self._update_table = None
+            try:
+                self._watch_table = _updates.WatchWriter(_updates.door_path(), bot_id, self._update_table_trouble)
+            except Exception:
+                logger.exception("[update_table] watch worker could not start; continuing without it")
+
+    def _close_update_table(self) -> None:
+        if self._watch_table is not None:
+            self._watch_table.close()
+            self._watch_table = None
+        if self._update_table is not None:
+            self._update_table.close()
+            self._update_table = None
 
     def record_updates(self, updates: list[dict]) -> None:
-        """getUpdates returned: write them all before the library sees, and so confirms, any.
-
-        Never raises: what cannot be written is handled all the same.
-        """
-        if self._update_table is not None:
+        """Only delivery mode must persist a batch before Telegram can confirm it."""
+        if self._watch_table is None and self._update_table is None:
+            return  # Explicit off at startup stays off until restart.
+        self._open_update_table()
+        if self._watch_table is not None:
+            # PTB is free to mutate the response once this method returns.
+            from copy import deepcopy
+            batch = deepcopy(updates)
+            self._watch_table.submit(lambda table: table.put(batch))
+        elif self._update_table is not None:
             self._repeated_updates |= self._update_table.put(updates)
+
+    def _record_update_step(self, step) -> None:
+        if self._watch_table is not None:
+            self._watch_table.submit(step)
+        elif self._update_table is not None:
+            step(self._update_table)
 
     async def screen_update(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Runs before every handler: drop repeats; a command is done before it runs."""
@@ -11566,27 +11604,32 @@ class TelegramBot:
             logger.info("[update_table] repeated update dropped id=%s", update.update_id)
             raise ApplicationHandlerStop
         message = update.message
-        if self._update_table is None or message is None or not message.text or not message.entities:
+        if (self._update_table is None and self._watch_table is None) or message is None or not message.text or not message.entities:
             return
         command = _updates.command_of(message.to_dict())
         # A /stop is done only when it has been carried out: twice is harmless, never is not.
         if command is not None and command not in _updates.STOP_COMMANDS:
-            self._update_table.done_update(update.update_id, "command")
+            uid = update.update_id
+            self._record_update_step(lambda table: table.done_update(uid, "command"))
 
     async def settle_update(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Runs after every handler: what is not for an agent is dealt with now."""
         self._replayed_updates.pop(id(update), None)
         if update.update_id in self._claimed_updates:
             self._claimed_updates.discard(update.update_id)
-        elif self._update_table is not None:
-            self._update_table.done_update(update.update_id, "handled")
+        else:
+            uid = update.update_id
+            self._record_update_step(lambda table: table.done_update(uid, "handled"))
 
     def _updates_done(self, chat_id: int, message_ids, why: str) -> None:
-        table = self._update_table
-        if table is None:
-            return
         ids = tuple(mid for mid in message_ids if isinstance(mid, int))
-        if not ids or table.done_messages(chat_id, ids, why):
+        if not ids:
+            return
+        if self._watch_table is not None:
+            self._watch_table.submit(lambda table: table.done_messages(chat_id, ids, why))
+            return
+        table = self._update_table
+        if table is None or table.done_messages(chat_id, ids, why):
             return
 
         # Already delivered. Retry only the acknowledgement, never the input,
@@ -11594,7 +11637,7 @@ class TelegramBot:
         async def retry() -> None:
             for delay in (0.1, 0.5, 1, 1, 5, 15, 30):
                 await asyncio.sleep(delay)
-                if table.done_messages(chat_id, ids, why):
+                if table is not self._update_table or table.done_messages(chat_id, ids, why):
                     return
 
         task = asyncio.get_running_loop().create_task(retry())
@@ -11602,13 +11645,13 @@ class TelegramBot:
         task.add_done_callback(self._detached_wake_tasks.discard)
 
     def _updates_stopped(self, chat_id: int | None, topic: object, *, before: int) -> None:
-        if self._update_table is not None:
-            self._update_table.stop(chat=chat_id, topic=topic, before=before)
+        self._record_update_step(lambda table: table.stop(chat=chat_id, topic=topic, before=before))
 
     def _updates_joined(self, first: Update, message_ids: list[int]) -> None:
-        if self._update_table is not None and len(message_ids) > 1:
+        if len(message_ids) > 1:
             message = first.effective_message
-            self._update_table.group(message.chat_id, message.message_id, message_ids)
+            chat, lead, parts = message.chat_id, message.message_id, tuple(message_ids)
+            self._record_update_step(lambda table: table.group(chat, lead, parts))
 
     def _same_side_of_stop(self, first: Update, following: Update) -> bool:
         """Parts from before and after a /stop never become one message."""
@@ -11646,7 +11689,7 @@ class TelegramBot:
         """No session file yet: the message is done once the crash snapshot holds it for resume."""
         # Watch must not make a new prompt replayable via the crash snapshot.
         if (message_id is None or self._crash_snapshot_task is None
-                or self._crash_snapshot_task.done() or not _updates.delivering()):
+                or self._crash_snapshot_task.done() or self._update_table is None or not _updates.delivering()):
             return
         try:
             written = self.write_crash_snapshot()
@@ -11661,13 +11704,16 @@ class TelegramBot:
         now = time.time()
         if now - getattr(self, "_update_table_alarm_at", 0.0) < 3600:
             return
-        self._alert_agents(
-            "Telegram message table is failing",
-            f"OBS could not use its table of Telegram updates (door.db): {what}. Messages are still "
-            "handled, but a hard crash may now lose one. Check the file and the disk.",
-            f"update-table:{int(now // 3600)}",
-        )
-        self._update_table_alarm_at = now
+        try:
+            self._alert_agents(
+                "Telegram message table is failing",
+                f"OBS could not use its table of Telegram updates (door.db): {what}. Messages are still "
+                "handled, but a hard crash may now lose one. Check the file and the disk.",
+                f"update-table:{int(now // 3600)}",
+            )
+            self._update_table_alarm_at = now
+        except Exception:
+            logger.warning("[update_table] could not send alarm", exc_info=True)
 
     def _alert_agents(self, summary: str, text: str, delivery_id: str) -> None:
         routes = json.loads(Path(os.environ.get(
@@ -11684,7 +11730,7 @@ class TelegramBot:
 
     def _snapshot_after_stop(self) -> None:
         """Only delivery mode changes when OBS takes crash snapshots."""
-        if self._crash_snapshot_task is None or self._crash_snapshot_task.done() or not _updates.delivering():
+        if self._crash_snapshot_task is None or self._crash_snapshot_task.done() or self._update_table is None or not _updates.delivering():
             return
         try:
             self.write_crash_snapshot()
@@ -11733,11 +11779,14 @@ class TelegramBot:
         Must run right after start_maintenance_resume, without an await in
         between, so that no resumed turn has begun.
         """
-        table = self._update_table
-        if table is None:
+        if self._watch_table is not None:
+            loop = asyncio.get_running_loop()
+            brings = self._resume_brings.copy()
+            voice_root = self._normalizer.voice_root
+            self._watch_table.submit(lambda table: self._report_undelivered(table, loop, brings, voice_root))
             return
-        if not _updates.delivering():
-            self._report_undelivered()
+        table = self._update_table
+        if table is None or not _updates.delivering():
             return
         for row in table.open_rows():
             try:
@@ -11790,22 +11839,22 @@ class TelegramBot:
         if sent:
             logger.warning("[update_table] sending %d saved update(s) again", sent)
 
-    def _report_undelivered(self) -> None:
-        """Watch mode: name what would have been delivered again (no text), then drop it."""
-        table = self._update_table
-        voice_root = self._normalizer.voice_root
+    def _report_undelivered(self, table, loop, brings, voice_root) -> None:
+        """Worker: scan only the pre-poll backlog. The event loop sends the alert."""
         found: list[str] = []
         for row in table.open_rows():
             chat, number = row["chat"], row["message"]
-            if (chat, row["lead"]) in self._resume_brings or (
+            if (chat, row["lead"]) in brings or (
                 voice_root is not None and (voice_root / str(chat) / str(number) / "pending.json").exists()
             ):
                 continue  # OBS's own resume brings it
             found.append(f"chat={chat} came={row['came']} message_id={number} state={row['state']}")
             logger.warning("[update_table] watch: would have delivered %s", found[-1])
             table.done_update(row["id"], "watched")
-        if not found:
-            return
+        if found and not loop.is_closed():
+            loop.call_soon_threadsafe(self._watch_alert, found)
+
+    def _watch_alert(self, found: list[str]) -> None:
         shown = "; ".join(found[:30]) + (f"; and {len(found) - 30} more in the log" if len(found) > 30 else "")
         try:
             self._alert_agents(
@@ -15261,7 +15310,7 @@ class TelegramBot:
                 state.pending_messages = [*state.pending_messages, incoming]
                 self._outbox.finish(route)
             self._refresh_crash_snapshot("kept_after_stop")
-            if pre_sent_status_message_ids:
+            if pre_sent_status_message_ids and update.effective_message.voice is not None:
                 return
             try:
                 await self._send_received_marker(
@@ -15289,7 +15338,7 @@ class TelegramBot:
                 # A turn of this route still waiting on the live-CLI cap starts now.
                 state.session_manager.turn_direct_human = True
             logger.info("[process_message] queued while busy route=%s", route)
-            if pre_sent_status_message_ids:
+            if pre_sent_status_message_ids and update.effective_message.voice is not None:
                 return
             try:
                 await self._send_received_marker(
@@ -16564,8 +16613,7 @@ class TelegramBot:
         terminal_status: str | None = None,
     ) -> None:
         self._outbox.retire(route)
-        if self._update_table is not None:
-            self._update_table.done_topic(route.chat_id, route.thread_id, "topic_gone")
+        self._record_update_step(lambda table: table.done_topic(route.chat_id, route.thread_id, "topic_gone"))
         self._cancel_launcher_waits(route)
         self._state_store._require_conn().execute(
             "DELETE FROM telegram_callbacks WHERE chat=? AND topic IS ?", (route.chat_id, route.thread_id),
