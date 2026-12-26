@@ -73,6 +73,34 @@ async def main() -> None:
     update_table.MAX_TRIES = 100  # OBS is killed many times within seconds here
     tg.TelegramBot._maybe_finalize_joined_allowed_user = _nothing
     tg._start_orphan_cli_reaper = lambda *a, **k: None
+    if os.environ.get("CUT_AFTER_RECORDED_STOP"):
+        record = tg.TelegramBot.record_updates
+
+        def record_then_cut(self, updates):
+            record(self, updates)
+            if any(row.get("message", {}).get("text") == "/stop" for row in updates):
+                os.kill(os.getpid(), 9)
+
+        tg.TelegramBot.record_updates = record_then_cut
+    if os.environ.get("PAUSE_INBOUND"):
+        handle = tg.TelegramBot.handle_message
+
+        async def hold_message(self, update, context):
+            if update.effective_message.text == "M2 before storage":
+                await asyncio.Event().wait()
+            return await handle(self, update, context)
+
+        tg.TelegramBot.handle_message = hold_message
+    if os.environ.get("HOLD_SECOND_STOP"):
+        interrupt = tg.TelegramBot._request_route_interrupt
+
+        async def hold_interrupt(self, state, **kwargs):
+            (WORK / "between-stops").touch()
+            while not (WORK / "release-stop").exists():
+                await asyncio.sleep(0.02)
+            return await interrupt(self, state, **kwargs)
+
+        tg.TelegramBot._request_route_interrupt = hold_interrupt
     driver.telegram_ingest.TelegramInboundNormalizer.normalize_update = driver.normalize_update
     driver.telegram_ingest.TelegramInboundNormalizer.normalize_media_group = driver.normalize_media_group
     vault = WORK / "vault"

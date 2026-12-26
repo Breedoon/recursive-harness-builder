@@ -464,6 +464,86 @@ def test_launch_after_a_stop(lane):
     assert lane.read() == ["M1", "M5", "M2"] and len(lane.door("SELECT 1 FROM agent")) == 1
 
 
+def test_saved_stop_marks_the_core_before_recovery(lane):
+    lane.server.steps[0] = kit.silence(30, True)
+    lane.start(CUT_AFTER_RECORDED_STOP="1")
+    lane.say("M1 interrupted")
+    lane.until(lambda: len(lane.server.asked) == 1, "first request is in flight")
+    stop_id = lane.say("/stop")
+    assert lane.process.wait(10) == -9
+    assert lane.state_of(stop_id) == "new"
+    lane.kill_core()
+    lane.until(lambda: not lane.cores(), "old core is gone")
+    lane.start()
+    lane.until(lambda: lane.state_of(stop_id) == "done", "the saved stop was handled")
+    lane.settled()
+    assert [r["how"] for r in lane.door("SELECT how FROM message WHERE goes <> 'work'")] == ["stopped"]
+    assert len(lane.server.asked) == 1 and "A1" not in lane.told()
+    lane.say("M3 after stop")
+    lane.answered(3)
+    lane.settled()
+    assert lane.read() == ["M1", "M3"] and len(lane.server.asked) == 2
+
+
+def test_telegram_does_not_confirm_a_batch_when_the_door_is_busy(lane):
+    lane.start(PAUSE_INBOUND="1")
+    first = lane.say("M1 first")
+    lane.answered(1)
+    lane.settled()
+    lane.until(lambda: lane.confirmed(first), "first polling offset confirmed")
+    with sqlite3.connect(lane.home / "door.db", timeout=10) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        wanted = lane.say("M2 before storage")
+        lane.until(lambda: lane.confirmed(wanted) or "[polling_retry]" in (lane.work / "obs.log").read_text(),
+                   "poller tried to persist while a writer had the door", 10)
+        assert lane.state_of(wanted) is None
+        falsely_confirmed = lane.confirmed(wanted)
+        lane.kill()
+    lane.start()
+    lane.say("M3 after restart")
+    lane.answered(3)
+    lane.settled()
+    assert not falsely_confirmed and lane.read() == ["M1", "M2", "M3"], (falsely_confirmed, lane.read())
+    lane.answered(2)
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same-process", "restart-before-command-receipt"])
+def test_scoped_stop_does_not_cover_a_later_door_message(lane, restart):
+    import signal
+
+    lane.server.steps[0] = kit.silence(30, True)
+    lane.start(HOLD_SECOND_STOP="1")
+    lane.say("M1 interrupted")
+    lane.until(lambda: len(lane.server.asked) == 1, "first request is in flight")
+    pid, = lane.cores()
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        stop_id = lane.say("/stop all")
+        lane.until(lambda: (lane.work / "between-stops").exists(), "scoped door stop has committed")
+        assert lane.door("SELECT stop FROM message WHERE state='open'")[0]["stop"] is not None
+        subprocess.run([os.environ["CORE_BIN"], "send", str(lane.files()[0]), "--id", "later-peer",
+                        "--from", "peer", "M2 after the scoped stop"],
+                       check=True, timeout=8, env={**os.environ, "HOME": str(lane.work / "home")})
+        if restart:
+            assert lane.state_of(stop_id) == "new"
+            lane.kill()
+            lane.kill_core()
+            lane.until(lambda: not lane.cores(), "old core is gone")
+            lane.start()
+        else:
+            (lane.work / "release-stop").touch()
+        lane.until(lambda: lane.state_of(stop_id) == "done", "the scoped stop was handled")
+        assert lane.door("SELECT stop FROM message WHERE id='later-peer'") == [{"stop": None}]
+    finally:
+        if pid in lane.cores():
+            os.kill(pid, signal.SIGCONT)
+    lane.answered(2)
+    lane.settled()
+    assert lane.read() == ["M1", "M2"] and len(lane.server.asked) == 2
+    assert [r["how"] for r in lane.door("SELECT how FROM message WHERE goes <> 'work' ORDER BY n")] == [
+        "stopped", "answered"]
+
+
 @pytest.mark.parametrize("seed", range(int(os.environ.get("ROUNDS", 3))))
 def test_killed_at_any_moment(lane, seed):
     """OBS, the core or both die while messages and stops come. Each message once, in order; each answer once."""

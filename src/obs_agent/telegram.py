@@ -8393,10 +8393,11 @@ class TelegramBot:
         *,
         states: list[TelegramSessionState],
         bot: Any,
+        update_id: int,
     ) -> dict[str, int]:
         counts = {"interrupted": 0, "already_inactive": 0, "failed": 0}
         seen_routes: set[TelegramRoute] = set()
-        await self._stop_on_core(states)  # a tree in one step, before anything is asked one by one
+        legacy_routes = {state.route for state in await self._stop_on_core(states, update_id=update_id)}
         for state in states:
             if state.route in seen_routes:
                 continue
@@ -8404,7 +8405,7 @@ class TelegramBot:
             state.last_bot = bot
             was_active = bool(state.busy or state.hook_state.execution_active)
             try:
-                sent = await self._request_route_interrupt(state)
+                sent = await self._request_route_interrupt(state, on_core=state.route not in legacy_routes)
                 self._mark_child_task_terminal_request(state.route, "stopped")
                 if sent:
                     counts["interrupted"] += 1
@@ -8522,11 +8523,16 @@ class TelegramBot:
         state.hook_state.stop_latched_at = None
         logger.info("[task_stop] latch cleared route=%s reason=%s", state.route, reason)
 
-    @staticmethod
-    async def _stop_on_core(states: list[TelegramSessionState]) -> list[TelegramSessionState]:
+    def _core_stop_receipt(self, update_id: int | None):
+        if update_id is not None and self._update_table is not None and _updates.delivering():
+            return self._update_table.claim_core_stop(update_id)
+        return None
+
+    async def _stop_on_core(self, states: list[TelegramSessionState], *, update_id: int | None = None
+                            ) -> list[TelegramSessionState]:
         """Stops the agents on the new core among these, and gives back the others (obs-137.8)."""
         try:
-            return await core_runner.stop(states)
+            return await core_runner.stop(states, once=self._core_stop_receipt(update_id))
         except core_door.DoorClosed:
             logger.exception("[core] the door is closed; a stop falls back to ending the process")
             return states
@@ -8597,9 +8603,10 @@ class TelegramBot:
             logger.warning("[stop_escalation] stopped client teardown unavailable route=%s", state.route, exc_info=True)
         _event_tap.emit_route("stop_cleanup", self, state.route, state=state, outcome="disconnected", owned=len(owned), owned_identities=lambda: dict(owned), captured_owned_identities=lambda: captured_owned, survivors=lambda: sum(1 for p, s in _maint.refresh_process_tree(dict(owned)).items() if _maint.process_identity_matches(p, s)))
 
-    async def _request_route_interrupt(self, state: TelegramSessionState) -> bool:
-        """Set interrupt intent and attempt SDK interrupt for one route."""
-        on_core = not await self._stop_on_core([state])
+    async def _request_route_interrupt(self, state: TelegramSessionState, *, on_core: bool | None = None) -> bool:
+        """Set interrupt intent; a scoped stop has already marked the core routes."""
+        if on_core is None:
+            on_core = not await self._stop_on_core([state])
         state.hook_state.interrupt_flag = True
         state.hook_state.interrupt_requested = bool(
             state.busy or state.hook_state.execution_active
@@ -11666,10 +11673,11 @@ class TelegramBot:
         now = time.time()
         if now - getattr(self, "_update_table_alarm_at", 0.0) < 3600:
             return
+        policy = ("OBS will not acknowledge updates it could not save." if _updates.delivering() else
+                  "In watch mode, a hard crash may lose an update that was not saved.")
         self._alert_agents(
             "Telegram message table is failing",
-            f"OBS could not use its table of Telegram updates (door.db): {what}. Messages are still "
-            "handled, but a hard crash may now lose one. Check the file and the disk.",
+            f"OBS could not use its table of Telegram updates (door.db): {what}. {policy} Check the file and the disk.",
             f"update-table:{int(now // 3600)}",
         )
         self._update_table_alarm_at = now
@@ -11719,10 +11727,12 @@ class TelegramBot:
                 self._updates_stopped(chat_id, route.thread_id, before=update_id)
             if current is not None and current not in states:
                 states.append(current)
+            states = [state for state in states if state is not None]
+            already_stopped = core_runner.stop_saved(states, self._core_stop_receipt(update_id))
             for state in states:
-                if state is None:
-                    continue
                 self._updates_stopped(state.route.chat_id, state.route.thread_id, before=update_id)
+                if state.route in already_stopped:
+                    continue
                 self._mark_stop_requested(state)
                 self._mark_child_task_terminal_request(state.route, "stopped")
                 state.pending_messages = [
@@ -13459,7 +13469,7 @@ class TelegramBot:
         seen_routes = {candidate.route for candidate in states}
         states.extend(candidate for candidate in second_states if candidate.route not in seen_routes)
         stale += second_stale
-        counts = await self._interrupt_scoped_states(states=states, bot=context.bot)
+        counts = await self._interrupt_scoped_states(states=states, bot=context.bot, update_id=update.update_id)
         self._snapshot_after_stop()
         attempted = sum(counts.values())
         logger.info(
@@ -13532,7 +13542,7 @@ class TelegramBot:
                 current = self._get_state(route, create=False)
                 if current is not None:
                     states.insert(0, current)
-            counts = await self._interrupt_scoped_states(states=states, bot=context.bot)
+            counts = await self._interrupt_scoped_states(states=states, bot=context.bot, update_id=update.update_id)
             cancelled_tasks = await self._cancel_running_fork_tasks(status="stopped")
             self._snapshot_after_stop()
             logger.info(
@@ -13558,10 +13568,11 @@ class TelegramBot:
         states, apply_all = self._command_targets(
             route=route, args=["all"] if parsed.scope == "chat" else []
         )
+        legacy_routes = {state.route for state in await self._stop_on_core(states, update_id=update.update_id)}
         interrupt_sent = 0
         for state in states:
             state.last_bot = context.bot
-            if await self._request_route_interrupt(state):
+            if await self._request_route_interrupt(state, on_core=state.route not in legacy_routes):
                 interrupt_sent += 1
             if apply_all:
                 await self._cancel_route_fork_tasks(state.route, status="stopped")
@@ -20108,6 +20119,8 @@ class _TelegramPollingRequest(HTTPXRequest):
                         raise NetworkError(str(exc)) from exc  # retry with the same offset
                     except Exception as exc:
                         logger.error("[update_table] could not save updates error=%s", type(exc).__name__)
+                        if _updates.delivering():
+                            raise NetworkError("Telegram updates were not saved") from exc
             except BadRequest:
                 raise
             except (Conflict, NetworkError) as exc:

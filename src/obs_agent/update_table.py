@@ -26,7 +26,7 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 
-from obs_agent.core_door import DoorClosed, note_damage
+from obs_agent.core_door import DoorClosed, note_damage, reclaim_reserve
 
 logger = logging.getLogger("obs_agent.update_table")
 
@@ -173,7 +173,13 @@ class UpdateTable:
                 self.close()  # rolls back too
                 note_damage(home, exc)
                 if not (home / "door.damaged").exists():
-                    self._trouble(f"{what} failed ({type(exc).__name__}); OBS goes on without it")
+                    problem = f"{what} failed ({type(exc).__name__})"
+                    if intake and delivering():
+                        if reclaim_reserve(home, exc):
+                            return self._run(what, step, default, intake=True)
+                        self._trouble(f"{problem}; Telegram updates will be retried without confirming them")
+                        raise DoorClosed(problem) from exc
+                    self._trouble(f"{problem}; OBS goes on without it")
                     return default
         if intake:
             raise DoorClosed("Telegram updates wait for repair")
@@ -234,6 +240,15 @@ class UpdateTable:
             "UPDATE telegram SET state='done', raw=NULL, why=? WHERE bot=? AND id=? AND state!='done'",
             (why, self._bot, update_id),
         )
+
+    def claim_core_stop(self, update_id: int):
+        """Record the stop in its door transaction without dropping the raw command yet."""
+        def claim(db: sqlite3.Connection) -> bool:
+            return db.execute(
+                "UPDATE telegram SET why='core_stop' WHERE bot=? AND id=? AND state!='done' AND why IS NOT 'core_stop'",
+                (self._bot, update_id),
+            ).rowcount != 0
+        return claim
 
     def done_messages(self, chat: int, leads: Iterable, why: str) -> None:
         leads = list(leads)

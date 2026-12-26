@@ -237,36 +237,50 @@ async def may_launch(turn: tuple[str, str | None] | None) -> None:
         await asyncio.to_thread(door().step, lambda db: None, write=False, caller=turn)
 
 
-async def stop(states: list[Any], by: str = "Telegram") -> list[Any]:
-    """Stops these routes' agents in one step. Gives back those that aren't on the core."""
-    ours, first, others, taken, kept = [], {}, [], [], []
+def _stop_targets(states: list[Any]) -> tuple[list[tuple[Any, str]], list[Any]]:
+    ours, others = [], []
     if not door().exists():
-        return states
+        return ours, states
     for state in states:
         session = state.session_id
-        path = Door.path_of(state.session_manager.config.vault_path, session) if session else ""
-        agent = await asyncio.to_thread(door().agent, path) if session else None
-        if agent is None:
+        agent = door().agent(Door.path_of(state.session_manager.config.vault_path, session)) if session else None
+        if agent is not None:
+            ours.append((state, agent))
+        else:
             others.append(state)
-            continue
-        ours.append(agent)
-        kept.append((state, []))
+    return ours, others
+
+
+def stop_saved(states: list[Any], once) -> set[Any]:
+    """Before any resume can run, stop the core too; identify routes already stopped by this command."""
+    ours, _ = _stop_targets(states)
+    if ours and not door().stop([agent for _, agent in ours], {"person": "Telegram"}, once=once):
+        return {state.route for state, _ in ours}
+    return set()
+
+
+async def stop(states: list[Any], by: str = "Telegram", *, once=None) -> list[Any]:
+    """Stops these routes' agents in one step. Gives back those that aren't on the core."""
+    ours, others = await asyncio.to_thread(_stop_targets, states)
+    if not ours:
+        return others
+    first, taken, kept = {}, [], []
+    for state, agent in ours:
         # What OBS still had came before the stop.
         queue = list(state.pending_messages) + _drain_queue(state.hook_state.message_queue)
         state.pending_messages = []
         items = [coerce_queued_message(m) for m in queue]
-        kept[-1] = state, items
+        kept.append((state, items))
         first[agent] = [as_message(m, state.route.chat_id) for m in items]
         taken += [(state.route.chat_id, m) for m in items]
-    if ours:
-        try:
-            await asyncio.to_thread(door().stop, ours, {"person": by}, first,
-                                    _updates_done(states[0].session_manager, taken))
-        except DoorClosed:
-            # Whoever called ends the processes.
+    applied = False
+    try:
+        applied = await asyncio.to_thread(door().stop, [agent for _, agent in ours], {"person": by}, first,
+                                          _updates_done(states[0].session_manager, taken), once=once)
+    finally:
+        if not applied:
             for state, items in kept:
                 state.pending_messages = [*items, *state.pending_messages]
-            raise
     return others
 
 

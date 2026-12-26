@@ -118,6 +118,18 @@ def _full(exc: BaseException) -> bool:
         isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT))
 
 
+def reclaim_reserve(home: Path, exc: BaseException) -> bool:
+    """On a full disk, give back one 64 MB reserve set aside by the core."""
+    if _full(exc):
+        for reserve in home.glob("*/.obs-reserve"):
+            try:
+                reserve.unlink()
+                return True
+            except OSError:
+                pass
+    return False
+
+
 class Refused(RuntimeError):
     """The turn that wants to launch this agent was stopped."""
 
@@ -207,23 +219,13 @@ class Door:
                         db.execute("ROLLBACK")
                     except sqlite3.Error:
                         pass
-                if write and _full(exc) and self._makes_room():
+                if write and reclaim_reserve(self.home, exc):
                     return self.step(work, caller=caller)
                 if isinstance(exc, (sqlite3.Error, OSError)):
                     self.close()
                     note_damage(self.home, exc)
                     raise DoorClosed("the door is damaged" if self.damaged() else f"the door's database: {exc}") from exc
                 raise
-
-    def _makes_room(self) -> bool:
-        """The disk is full: gives back the space that the core has set aside, 64 MB for each folder."""
-        for reserve in self.home.glob("*/.obs-reserve"):
-            try:
-                reserve.unlink()
-                return True
-            except OSError:
-                pass
-        return False
 
     def close(self) -> None:
         with self._lock:
@@ -322,10 +324,12 @@ class Door:
             os.fdatasync(out.fileno())
 
     def stop(self, agents: list[str], by: dict[str, str], first: dict[str, list[Message]] | None = None,
-             also: Callable[[sqlite3.Connection], None] | None = None) -> None:
-        """Stops agents, a whole tree in one step. ``first``: messages OBS still had for them, which came
-        before the stop. ``also`` as in ``put``."""
-        def work(db: sqlite3.Connection) -> None:
+             also: Callable[[sqlite3.Connection], None] | None = None,
+             *, once: Callable[[sqlite3.Connection], bool] | None = None) -> bool:
+        """Stops agents in one step. ``first`` is earlier OBS input; ``once`` claims a saved command."""
+        def work(db: sqlite3.Connection) -> bool:
+            if once is not None and not once(db):
+                return False
             who, at = json.dumps(by), now()
             for agent in agents:
                 messages = (first or {}).get(agent, [])
@@ -334,8 +338,9 @@ class Door:
                 db.execute("INSERT INTO stopping VALUES(?,?,?,NULL)", (agent, who, at))
             if also is not None:
                 also(db)
+            return True
 
-        self.step(work)
+        return self.step(work)
 
     def give_up(self, agent: str, *, drained: bool = False) -> list[str]:
         """The agent goes back to today's binary: its rows are taken away, unless something is still open or
