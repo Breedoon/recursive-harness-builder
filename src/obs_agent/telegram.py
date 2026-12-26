@@ -1348,6 +1348,7 @@ class TelegramBot:
         # Loop-stall fix (2026-10-21): last head uuid validated by a per-stream-event
         # refresh, per session. Turn/done/post_run refreshes always re-validate.
         self._event_loop_head_checked: dict[str, str] = {}
+        self._session_head_reads: dict[str, object] = {}
         self._control_server: Any | None = None  # external control channel (control.py, vault-h667)
         self._control_start_task: asyncio.Task | None = None
         self._stall_updates: dict[TelegramRoute, asyncio.Task] = {}
@@ -11289,7 +11290,7 @@ class TelegramBot:
             return None
         return binding
 
-    def _refresh_session_head(
+    async def _refresh_session_head(
         self,
         *,
         state: TelegramSessionState,
@@ -11297,22 +11298,30 @@ class TelegramBot:
         source: str,
     ) -> None:
         session_id = state.session_id
-        if not session_id or not latest_turn_uuid:
+        if not session_id or not latest_turn_uuid or self._states_by_route.get(state.route) is not state:
             return
-        if source == "event_loop":
-            # 2026-10-21 Telegram freeze: this runs for every stream event and used
-            # to re-parse the whole session JSONL on the event loop each time
-            # (3-4 s per call on 8-16 MB sessions). Within a turn the head uuid is
-            # unchanged; user_turn/assistant_turn/done_event/post_run re-validate.
-            if self._event_loop_head_checked.get(session_id) == latest_turn_uuid:
+        if source == "event_loop" and self._event_loop_head_checked.get(session_id) == latest_turn_uuid:
+            return
+        # Only the file scan leaves the loop. A later scan, direct write (even of
+        # the same UUID) or route removal invalidates this result before it lands.
+        ticket = object()
+        self._session_head_reads[session_id] = ticket
+        self._event_loop_head_checked.pop(session_id, None)
+        try:
+            target = await asyncio.to_thread(
+                resolve_safe_jsonl_target,
+                session_id=session_id,
+                cwd=self._config.vault_path,
+                preferred_uuid=latest_turn_uuid,
+            )
+            if (self._session_head_reads.get(session_id) is not ticket
+                    or self._states_by_route.get(state.route) is not state
+                    or state.session_id != session_id):
                 return
-            self._event_loop_head_checked[session_id] = latest_turn_uuid
+        finally:
+            if self._session_head_reads.get(session_id) is ticket:
+                del self._session_head_reads[session_id]
         resolved_uuid = latest_turn_uuid
-        target = resolve_safe_jsonl_target(
-            session_id=session_id,
-            cwd=self._config.vault_path,
-            preferred_uuid=latest_turn_uuid,
-        )
         if target is not None:
             # During tests and occasional SDK/file timing races, a freshly
             # streamed UUID may not be discoverable in JSONL yet. Do not roll a
@@ -11339,23 +11348,20 @@ class TelegramBot:
                         target.health.safe_recovery_line,
                     )
                 resolved_uuid = target.target_uuid or latest_turn_uuid
-        if self._session_heads.get(session_id) == resolved_uuid:
-            return
-        self._set_session_head(
-            session_id=session_id,
-            jsonl_uuid=resolved_uuid,
-        )
-        logger.info(
-            "[session_head] route=%s session_id=%s uuid=%s source=%s",
-            state.route,
-            session_id,
-            resolved_uuid,
-            source,
-        )
+        if self._session_heads.get(session_id) != resolved_uuid:
+            self._set_session_head(session_id=session_id, jsonl_uuid=resolved_uuid)
+            logger.info(
+                "[session_head] route=%s session_id=%s uuid=%s source=%s",
+                state.route, session_id, resolved_uuid, source,
+            )
+        if source == "event_loop":
+            self._event_loop_head_checked[session_id] = latest_turn_uuid
 
     def _set_session_head(self, *, session_id: str, jsonl_uuid: str) -> None:
         if not session_id or not jsonl_uuid:
             return
+        self._session_head_reads.pop(session_id, None)
+        self._event_loop_head_checked.pop(session_id, None)
         self._session_heads[session_id] = jsonl_uuid
         self._state_store.upsert_session_head(
             session_id=session_id,
@@ -14529,7 +14535,7 @@ class TelegramBot:
                     session_id=state.session_id,
                 )
                 self._bind_state_session(state)
-                self._refresh_session_head(
+                await self._refresh_session_head(
                     state=state,
                     latest_turn_uuid=latest_turn_uuid,
                     source="event_loop",
@@ -14665,7 +14671,7 @@ class TelegramBot:
                                 deferred_bindings=deferred_bindings,
                             )
                         if state.session_id:
-                            self._refresh_session_head(
+                            await self._refresh_session_head(
                                 state=state,
                                 latest_turn_uuid=event.jsonl_uuid,
                                 source="user_turn",
@@ -14697,7 +14703,7 @@ class TelegramBot:
                     if mapped_uuid:
                         latest_turn_uuid = mapped_uuid
                         last_good_turn_uuid = mapped_uuid
-                        self._refresh_session_head(
+                        await self._refresh_session_head(
                             state=state,
                             latest_turn_uuid=latest_turn_uuid,
                             source="assistant_turn",
@@ -14743,7 +14749,7 @@ class TelegramBot:
                         session_id=state.session_id,
                     )
                     self._bind_state_session(state)
-                    self._refresh_session_head(
+                    await self._refresh_session_head(
                         state=state,
                         latest_turn_uuid=latest_turn_uuid,
                         source="done_event",
@@ -14814,7 +14820,7 @@ class TelegramBot:
                 session_id=state.session_id,
             )
             self._bind_state_session(state)
-            self._refresh_session_head(
+            await self._refresh_session_head(
                 state=state,
                 latest_turn_uuid=latest_turn_uuid,
                 source="post_run",
@@ -16706,6 +16712,8 @@ class TelegramBot:
             stale_session_ids.append(state.session_id)
         self._unbind_route_sessions(route)
         for session_id in stale_session_ids:
+            self._session_head_reads.pop(session_id, None)
+            self._event_loop_head_checked.pop(session_id, None)
             self._session_heads.pop(session_id, None)
             self._state_store.delete_session_head(session_id=session_id)
         try:

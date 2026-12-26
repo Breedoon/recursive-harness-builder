@@ -10,6 +10,7 @@ Covers the simplified Telegram runtime:
 
 import asyncio
 import json
+import threading
 import uuid
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
@@ -605,12 +606,11 @@ class TestTelegramMessageFlow:
             ctx.bot.send_message = AsyncMock(side_effect=send_side_effect)
             await bot.handle_message(update, ctx)
 
-        sent_texts = [
-            call.kwargs["text"]
-            for call in ctx.bot.send_message.call_args_list
-            if "text" in call.kwargs
-        ]
-        assert any("Prompt is too long" in text for text in sent_texts)
+        # The outbox sends the error asynchronously after the handler returns.
+        async with asyncio.timeout(10):
+            while not any("Prompt is too long" in call.kwargs.get("text", "")
+                          for call in ctx.bot.send_message.await_args_list):
+                await asyncio.sleep(0.01)
         assert bot._session_heads["sid-1"] == "previous-good-uuid"
         assert all(
             binding.jsonl_uuid != "error-uuid"
@@ -5805,7 +5805,7 @@ class TestTopicCommands:
             deferred_bindings=deferred_bindings,
             session_id=state.session_id,
         )
-        bot._refresh_session_head(
+        await bot._refresh_session_head(
             state=state,
             latest_turn_uuid="late-uuid",
             source="test",
@@ -5813,6 +5813,55 @@ class TestTopicCommands:
 
         assert bot._message_map[(67890, 77)].jsonl_uuid == "late-uuid"
         assert bot._session_heads["sid-late"] == "late-uuid"
+
+    @pytest.mark.parametrize("race", ["newer", "same_head", "switch", "drop", "cancel"])
+    async def test_session_head_refresh_ignores_late_reads(self, config, race):
+        bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
+        state = _state(bot)
+        state.session_manager.set_session_id("sid-race")
+        bot._set_session_head(session_id="sid-race", jsonl_uuid="original")
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        caller = threading.get_ident()
+
+        def resolve(*, preferred_uuid, **kwargs):
+            assert threading.get_ident() != caller, "session scan blocked the Telegram loop"
+            if preferred_uuid == "slow":
+                loop.call_soon_threadsafe(started.set)
+                assert release.wait(5)
+            return None
+
+        with patch("obs_agent.telegram.resolve_safe_jsonl_target", side_effect=resolve):
+            read = asyncio.create_task(bot._refresh_session_head(
+                state=state, latest_turn_uuid="slow", source="event_loop",
+            ))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                if race == "newer":
+                    await bot._refresh_session_head(state=state, latest_turn_uuid="new", source="post_run")
+                elif race == "same_head":
+                    bot._set_session_head(session_id="sid-race", jsonl_uuid="new")
+                    bot._set_session_head(session_id="sid-race", jsonl_uuid="original")
+                elif race == "switch":
+                    state.session_manager.set_session_id("sid-other")
+                elif race == "drop":
+                    await bot._drop_route_state(state.route)
+                    _state(bot).session_manager.set_session_id("sid-race")
+                else:
+                    read.cancel()
+            finally:
+                release.set()
+                with suppress(asyncio.CancelledError):
+                    await read
+            expected = {"newer": "new", "drop": None}.get(race, "original")
+            assert bot._session_heads.get("sid-race") == expected
+            assert bot._state_store.load_snapshot().session_heads.get("sid-race") == expected
+            assert "sid-other" not in bot._session_heads
+            if race == "cancel":
+                assert read.cancelled()
+                await bot._refresh_session_head(state=state, latest_turn_uuid="slow", source="event_loop")
+                assert bot._session_heads["sid-race"] == "slow"
 
     async def test_session_head_refresh_persists_safe_resolved_uuid(self, config):
         bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
@@ -5834,7 +5883,7 @@ class TestTopicCommands:
             "obs_agent.telegram.resolve_safe_jsonl_target",
             return_value=target,
         ) as resolve_safe:
-            bot._refresh_session_head(
+            await bot._refresh_session_head(
                 state=state,
                 latest_turn_uuid="dangling-user-uuid",
                 source="test",
@@ -5862,7 +5911,7 @@ class TestTopicCommands:
             "obs_agent.telegram.resolve_safe_jsonl_target",
             return_value=target,
         ):
-            bot._refresh_session_head(
+            await bot._refresh_session_head(
                 state=state,
                 latest_turn_uuid="fresh-streamed-uuid",
                 source="test",
