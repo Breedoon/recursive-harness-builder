@@ -159,18 +159,26 @@ async def test_rollout_media(lane):
         await _seen(lane, topic, expected, sent['message_id'], 120)
 
 
-async def test_rollout_inbox_and_timer(lane):
-    topic, n = await lane.new_topic(), _nonce()
-    first = await _say(lane, topic, f'Call obs-agent CronCreate once, schedule_mode interval, interval_seconds 10, '
-                       f'max_runs 1, description "[obs-137.11] smoke", prompt "Reply exactly TIMER-{n}". '
+async def test_rollout_timer(lane):
+    topic = await lane.new_topic()
+    first = await _say(lane, topic, 'Call obs-agent CronCreate once, schedule_mode interval, interval_seconds 10, '
+                       'max_runs 1, description "[obs-137.11] smoke", prompt "Reply exactly TIMER-RANG". '
                        'After creation answer only ARMED.', 'ARMED')
-    on_core(first)
+    sid = on_core(first)
     fired = await lane.wait('schedule_fired', agent=topic, after=first.start, timeout=90)
-    # The CronCreate tool summary itself contains the expected word. Wait
-    # for the actual scheduled reply, not the echoed prompt in that summary.
+    # A tool summary can echo the prompt. Verify both the actual scheduled
+    # input and the final reply in this topic, independently of other tests.
     await lane.wait('telegram_send', agent=topic, after=fired, timeout=120,
-                    match=lambda event: event.get('text_head', '').strip() == 'TIMER-' + n)
-    await _seen(lane, topic, 'TIMER-'+n, first.sent, 120)
+                    match=lambda event: event.get('text_head', '').strip() == 'TIMER-RANG')
+    await _seen(lane, topic, 'TIMER-RANG', first.sent, 120)
+    inputs = [r for r in await _rows(lane, sid) if r['type'] == 'user' and 'Reply exactly TIMER-RANG' in str(r['message'])]
+    assert len(inputs) == 2, 'expected original instruction and one scheduled delivery'
+
+
+async def test_rollout_inbox(lane):
+    topic, n = await lane.new_topic(), _nonce()
+    first = await _say(lane, topic, 'Reply exactly READY.', 'READY')
+    on_core(first)
     mark = lane.events.mark()
     launch = await _say(lane, topic, 'Use AgentTask with fork=false, model luna, display_name ping, '
                         'notify_parent_on_completion=false, prompt "Call session_lineage to find your parent. '
