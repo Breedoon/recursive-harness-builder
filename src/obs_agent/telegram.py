@@ -16174,7 +16174,6 @@ class TelegramBot:
 
     async def _due_on_core(self) -> dict[str, str]:
         """What agents on the new core need from OBS, by session (obs-137.8). One look for all of them."""
-        await core_rollout.deliver(self._config.telegram_state_db_path, self._recipient_delivery_status)
         door = core_runner.door()
         try:
             if door.damaged():
@@ -17693,6 +17692,8 @@ class TelegramBot:
                 del pending[0]
 
     async def _poll_team_worker_inbox_wakes(self) -> None:
+        await core_rollout.deliver(self._config.telegram_state_db_path, self._recipient_delivery_status,
+                                   self._make_inbox_message_notifier(TelegramRoute(chat_id=0, thread_id=None)))
         handled_keys: set[tuple[str, str]] = set()
         task_ids = list(dict.fromkeys(self._team_worker_records.values()))
         for index, task_id in enumerate(task_ids):

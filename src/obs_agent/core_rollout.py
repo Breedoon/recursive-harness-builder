@@ -83,28 +83,34 @@ def _sent(path, n):
         db.execute('UPDATE alarms SET sent=1 WHERE id=?', (n,))
 
 
-async def deliver(state, route_status):
+async def deliver(state, route_status, notify):
     # The daemon owns inbox locks. A hook process only leaves an alarm here;
     # a crash after the inbox write is harmless thanks to the delivery id.
     from obs_agent.tools import append_inbox_entry_once
     path = database(state)
     try:
         for primary, trunk, n, at, reason, session, stop in await asyncio.to_thread(_pending, path):
-            # The normal unread-inbox poller wakes idle workers and root topics.
-            # A file for an unknown name has no poller, so never mark it sent.
-            owner = next((candidate for candidate in (primary, trunk)
-                          if isinstance(candidate, dict) and candidate.get('team') and candidate.get('agent')
-                          and route_status(team_name=candidate['team'], agent_name=candidate['agent']).get('deliverable')), None)
-            if not owner:
-                return  # retry when route bindings are restored
             summary = 'Core rollout stopped' if stop else 'Core rollout warning'
             detail = 'New conversations use the previous binary. ' if stop else ''
-            await append_inbox_entry_once(owner['team'], owner['agent'], {
-                'from': 'OBS', 'summary': summary, 'read': False,
-                'text': f'{summary}: {reason}. {detail}Session: {session or "n/a"}. See Moving agents, alarm {n}.',
-                'timestamp': datetime.fromtimestamp(at, timezone.utc).isoformat(),
-            }, delivery_id=f'core-rollout:{at}:{n}')
-            await asyncio.to_thread(_sent, path, n)
+            text = f'{summary}: {reason}. {detail}Session: {session or "n/a"}. See Moving agents, alarm {n}.'
+            stamp = datetime.fromtimestamp(at, timezone.utc).isoformat()
+            for owner in ([primary] if primary == trunk else [primary, trunk]):
+                if not isinstance(owner, dict) or not owner.get('team') or not owner.get('agent'):
+                    continue
+                team, agent = owner['team'], owner['agent']
+                if not route_status(team_name=team, agent_name=agent).get('deliverable'):
+                    continue
+                await append_inbox_entry_once(team, agent, {
+                    'from': 'OBS', 'summary': summary, 'read': False, 'text': text, 'timestamp': stamp,
+                }, delivery_id=f'core-rollout:{at}:{n}')
+                # After restart the alarm can predate the inbox poller's wake floor.
+                # Reuse its exact fingerprint so either path can win, but not both.
+                result = await notify({'team_name': team, 'recipient': agent, 'sender': 'OBS',
+                                       'summary': summary, 'content': text, '_inbox_timestamp': stamp,
+                                       '_direct_send': True})
+                if result and result.get('delivered'):
+                    await asyncio.to_thread(_sent, path, n)
+                    break
     except Exception:
         log.exception('Could not deliver core rollout alarm; will retry')
 
@@ -252,7 +258,7 @@ def observe(path, session, rows):
                 continue
             known = prev[3]
             # Even a short prefix is demonstrably cacheable once the provider has read it.
-            lost_warm_prefix = prev[4] > 0 and read == 0
+            lost_warm_prefix = prev[4] > 0 and (read == 0 or prev[4] - read > max(1024, .05 * prev[4]))
             if total < .9 * known or (not lost_warm_prefix and known-read <= max(10000, .05 * known)):
                 continue
             db.execute('INSERT OR IGNORE INTO misses VALUES(?,?)', (mid, at))

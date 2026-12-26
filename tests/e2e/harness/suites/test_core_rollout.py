@@ -362,13 +362,14 @@ r.observe(p,'fixture',[row(0,3900),row(1,1900),row(2,10),row(3,8),row(3,8),row(4
 assert not r.paused(p), 'expiry or duplicate counted as a failure'
 r.observe(p,'fixture',[row(5)])
 assert r.paused(p)
-small = home / 'short-prefix.db'
-for i in range(3):
-    first, second = row('warm'+str(i),600), row('cold'+str(i))
-    first['message']['usage'].update(input_tokens=1000,cache_read_input_tokens=8000)
-    second['message']['usage']['input_tokens'] = 9000
-    r.observe(small, str(i), [first, second])
-    assert r.paused(small) == (i == 2)
+for cached in (0, 1000, 7900):
+    small = home / f'short-prefix-{cached}.db'
+    for i in range(3):
+        first, second = row('warm'+str(i),600), row('cold'+str(i))
+        first['message']['usage'].update(input_tokens=1000,cache_read_input_tokens=8000)
+        second['message']['usage'].update(input_tokens=9000-cached,cache_read_input_tokens=cached)
+        r.observe(small, str(i), [first, second])
+        assert r.paused(small) == (i == 2 and cached != 7900)
 unknown = home / 'unknown.db'
 example = row('unknown')
 example['message']['usage'].pop('cache_read_input_tokens')
