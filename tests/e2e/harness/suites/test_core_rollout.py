@@ -61,6 +61,20 @@ def on_core(turn):
     return turn.end['session_id']
 
 
+async def test_rollout_guard_replay(lane):
+    # The source contains only GPT calls from a synthetic piece-3 scenario.
+    # Stateful hooks run in this lane, never against the real vault or inbox.
+    root = Path(lane.manifest['canary_cli']).parent.parent / 'guard-replay-162fd5e'
+    result = await lane.exec('python3', str(root / 'agent/stress/replay_settings.py'),
+                             '/workspace/runtime/git/obs-vault-active/.claude/settings.json',
+                             str(root / 'input/s10-luna.jsonl'), timeout=300,
+                             env={'OBS_GUARD_PARITY_ISOLATED': '1'})
+    proof = json.loads(result['stdout'])
+    (lane.lane_dir / 'guard-verdicts.json').write_text(json.dumps(proof, indent=2))
+    assert result['rc'] == 0 and not proof['mismatches'], proof
+    assert proof['comparisons_by_hook']['PreToolUse:bash_guard.py'] == 20
+
+
 async def test_rollout_return(lane):
     topic, n = await lane.new_topic(), _nonce()
     await command(lane, topic, '/model luna', 'model selected')
