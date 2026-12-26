@@ -63,7 +63,7 @@ def write_voice_stage(folder: Path, stage: str, **fields: Any) -> None:
         fd = os.open(folder / "timing.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as out:
             out.write(json.dumps({"at": time.time(), "stage": stage, **fields}) + "\n")
-    except OSError:
+    except (OSError, TypeError, ValueError):
         logger.debug("Could not write voice stage %s", stage, exc_info=True)
 
 
@@ -473,24 +473,32 @@ class TelegramInboundNormalizer:
         title = transcript_path.stem
         correlation_id = uuid.uuid4().hex
         duration = voice_seconds(spec.source)
-        write_voice_stage(dest_dir, "audio_ready", correlation_id=correlation_id, duration_seconds=duration)
         try:
-            transcription_kwargs: dict[str, Any] = {
-                "audio_file": stored_path,
-                "title": title,
-                "dest_dir": dest_dir,
-                "correlation_id": correlation_id,
-            }
-            if duration > 0:
-                transcription_kwargs["duration"] = duration
-            if transcription_progress is not None:
-                transcription_kwargs["transcription_progress"] = transcription_progress
-            if not (self._voice_root is not None and transcript_path.is_file()
-                    and _has_complete_status(transcript_path.read_text(encoding="utf-8", errors="replace"))):
+            # A restart may find the completed transcript before pending.json was
+            # cleared. Its decode already has an ID; do not invent another one.
+            cached = None
+            if self._voice_root is not None and transcript_path.is_file():
+                previous = transcript_path.read_text(encoding="utf-8", errors="replace")
+                header, found, _ = previous.partition("# Transcript")
+                prior_id = re.search(r'^correlation_id: "([0-9a-f]{32})"$', header, re.MULTILINE)
+                if found and prior_id and _has_complete_status(header):
+                    cached = previous
+                    correlation_id = prior_id[1]
+            write_voice_stage(dest_dir, "audio_ready", correlation_id=correlation_id, duration_seconds=duration)
+            if cached is None:
+                transcription_kwargs: dict[str, Any] = {
+                    "audio_file": stored_path,
+                    "title": title,
+                    "dest_dir": dest_dir,
+                    "correlation_id": correlation_id,
+                }
+                if duration > 0:
+                    transcription_kwargs["duration"] = duration
+                if transcription_progress is not None:
+                    transcription_kwargs["transcription_progress"] = transcription_progress
                 await self._run_transcription(**transcription_kwargs)
-            transcript_text = _agent_transcript(
-                transcript_path.read_text(encoding="utf-8", errors="replace"), duration
-            )
+                cached = transcript_path.read_text(encoding="utf-8", errors="replace")
+            transcript_text = _agent_transcript(cached, duration)
             write_voice_stage(dest_dir, "text_ready", correlation_id=correlation_id)
             return DownloadedAttachment(
                 kind=downloaded.kind,
@@ -609,9 +617,23 @@ class TelegramInboundNormalizer:
                 or data.get("device") != "cuda" or data.get("compute_type") != "float16"
                 or status not in {"ok", "degraded"}):
             raise RuntimeError("invalid local voice result")
-        segments = [f"- `{float(s['start']):.3f}-{float(s['end']):.3f}` {_normalize_whitespace(s['text'])}"
-                    for s in data["segments"]]
+        # The daemon constructs text by joining the segments. Short and long
+        # notes use different representations, so both must say the same thing.
         text = _normalize_whitespace(data["text"])
+        duration = float(data["duration_seconds"])
+        if not 0 < duration <= _FAST_MAX_SECONDS or not isinstance(data["segments"], list):
+            raise RuntimeError("invalid local voice duration or segments")
+        segments = []
+        words = []
+        for segment in data["segments"]:
+            start, end = float(segment["start"]), float(segment["end"])
+            line = _normalize_whitespace(segment["text"])
+            if not line or not 0 <= start <= end <= duration:
+                raise RuntimeError("invalid local voice segment")
+            words.append(line)
+            segments.append(f"- `{start:.3f}-{end:.3f}` {line}")
+        if text != " ".join(words):
+            raise RuntimeError("inconsistent local voice result")
         note = "\n\n> [!warning] Automatic transcription may be incomplete." if status == "degraded" else ""
         metadata = {"transcription_status": status, "transcription_engine": "faster-whisper",
                     "transcription_lane": "interactive", "correlation_id": correlation_id,
@@ -628,7 +650,7 @@ class TelegramInboundNormalizer:
         finally:
             staged.unlink(missing_ok=True)
         write_voice_stage(transcript.parent, "fast_complete", correlation_id=correlation_id,
-                          **{k: data[k] for k in ("queue_seconds", "audio_seconds", "decode_seconds")})
+                          **{k: data.get(k) for k in ("queue_seconds", "audio_seconds", "decode_seconds")})
 
     async def _run_cpu_transcription(
         self,
@@ -744,7 +766,12 @@ class TelegramInboundNormalizer:
         slot = slot_path.open("a+")
         try:
             await report_progress("Waiting for the GPU transcription queue.")
+            # Waiting for the slot consumes the same budget as decoding.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + outer_timeout
             await _flock_wait(slot, timeout=outer_timeout)
+            if loop.time() >= deadline:
+                raise RuntimeError("GPU voice transcription wait expired")
             child_env = {**os.environ, "OBS_TRANSCRIPTION_CORRELATION_ID": correlation_id}
             proc = await asyncio.create_subprocess_exec(
                 str(self._transcription_script),
@@ -784,7 +811,7 @@ class TelegramInboundNormalizer:
             try:
                 stdout, _ = await asyncio.wait_for(
                     asyncio.shield(communicate_task),
-                    timeout=outer_timeout,
+                    timeout=deadline - loop.time(),
                 )
             except TimeoutError as exc:
                 await terminate_group()

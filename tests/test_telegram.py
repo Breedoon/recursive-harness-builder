@@ -1602,8 +1602,9 @@ class TestTelegramMessageFlow:
         bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
         update = _make_update("", message_id=43)
         update.effective_message.text = None
-        update.effective_message.voice = MagicMock()
+        update.effective_message.voice = SimpleNamespace(duration=5)
         update.effective_message.effective_attachment = update.effective_message.voice
+        update.to_dict.return_value = {"update_id": 43}
         ctx = _make_context()
 
         async def fake_normalize(_update, *, transcription_progress):
@@ -1613,7 +1614,7 @@ class TestTelegramMessageFlow:
         with patch.object(
             bot, "_send_received_marker", new_callable=AsyncMock, return_value=[900]
         ), patch.object(
-            bot, "_send_system_message", new_callable=AsyncMock, return_value=901
+            bot, "_send_system_message", new_callable=AsyncMock, return_value=SimpleNamespace(message_id=901)
         ) as mock_status, patch.object(
             bot._normalizer, "normalize_update", side_effect=fake_normalize
         ), patch.object(

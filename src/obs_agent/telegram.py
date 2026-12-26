@@ -11935,7 +11935,9 @@ class TelegramBot:
                 folder = root / str(message.chat_id) / str(message.message_id) if root is not None else None
                 if folder is not None:
                     folder.mkdir(parents=True, exist_ok=True)
-                    write_voice_stage(folder, "receipt_processed", telegram_sent_at=message.date.timestamp(),
+                    sent_at = getattr(message, "date", None)
+                    write_voice_stage(folder, "receipt_processed",
+                                      telegram_sent_at=sent_at.timestamp() if isinstance(sent_at, datetime) else None,
                                       telegram_sender_id=user_id, receipt_enqueued=bool(receipt_message_ids))
                 normalized = await self._normalize_voice(
                     update, context, report_transcription_progress,

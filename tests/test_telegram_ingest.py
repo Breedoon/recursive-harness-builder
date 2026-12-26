@@ -439,6 +439,27 @@ class TestVoiceTranscriptionFallback:
     def _ran(tmp_path: Path) -> set[str]:
         return {p.name.split("-", 1)[0] for p in (tmp_path / "markers").iterdir()}
 
+    @pytest.mark.parametrize("text,start", [("", 0), ("other words", 0), ("fast words", -1), ("fast words", 0)])
+    async def test_fast_result_and_resume(self, tmp_path, monkeypatch, text, start):
+        n = self._normalizer(tmp_path, monkeypatch)
+        n._voice_root = tmp_path / "saved"
+        n._fast_voice_script.write_text(
+            "#!/usr/bin/env python3\nimport sys, json\n"
+            "cid = sys.argv[sys.argv.index('--correlation-id') + 1]\n"
+            "print(json.dumps(dict(ok=True, status='ok', correlation_id=cid, device='cuda', "
+            "compute_type='float16', language='en', model='test', duration_seconds=5, seconds=.1, "
+            f"text={text!r}, segments=[dict(start={start}, end=4, text='fast words')])))\n",
+        )
+        n._fast_voice_script.chmod(0o700)
+        msg = _voice_message(20, "note")
+        msg.voice.duration = 5
+        out = await n.normalize_update(_make_update(msg))
+        valid = text == "fast words" and start == 0
+        assert ("fast words" if valid else "gpu words") in out.agent_text
+        assert self._ran(tmp_path) == (set() if valid else {"gpu"})
+        again = await n.normalize_update(_make_update(msg))
+        assert again.attachments[0].transcription_correlation_id == out.attachments[0].transcription_correlation_id
+
     async def test_gpu_free_uses_gpu_only(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         n = self._normalizer(tmp_path, monkeypatch)
         out = await n.normalize_update(_make_update(_voice_message(1, "a")))
