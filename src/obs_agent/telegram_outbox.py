@@ -67,8 +67,8 @@ class Outbox:
         self.worker = None
         self.active = {}
         self.focus = {}
-        self.recent = {}  # human input only; a /priority command is not a conversation
         self.last_admission = {}
+        self.pool_size = {}  # sampling senders just to count them would advance round-robin
         self.foreground_streak = 0
         self.chat_streak = Counter()
         self.receipts = {}  # A known ID whose SQLite write must still be retried.
@@ -106,6 +106,9 @@ class Outbox:
                 WHERE sent IS NOT NULL;
             CREATE TABLE IF NOT EXISTS telegram_delivery_focus (
                 chat INTEGER, topic INTEGER, rank INTEGER NOT NULL, PRIMARY KEY(chat,topic)
+            );
+            CREATE TABLE IF NOT EXISTS telegram_recent_input (
+                chat INTEGER, topic INTEGER, until REAL NOT NULL, PRIMARY KEY(chat,topic)
             );
             CREATE TABLE IF NOT EXISTS telegram_fairness (
                 chat INTEGER PRIMARY KEY, streak INTEGER NOT NULL
@@ -178,12 +181,6 @@ class Outbox:
         await asyncio.gather(*tasks, return_exceptions=True)
 
     def prioritize(self, route, *, fresh=False, active=True, human=False):
-        if human:
-            now = time.time()
-            self.recent = {r: until for r, until in self.recent.items() if until > now}
-            # The active turn keeps its existing durable rank even after this short
-            # preference for follow-ups expires (foreground answer p90 was 134 s).
-            self.recent[route] = now + 150
         if fresh or route not in self.focus:
             self.generation += 1
             rank = self.generation
@@ -191,6 +188,12 @@ class Outbox:
             rank = self.focus[route]
         key = route.chat_id, route.thread_id or 0
         with self.store.transaction():
+            if human:
+                # Follow-up preference survives a restart. The active turn's own
+                # rank lasts independently (observed foreground p90 was 134 s).
+                now = time.time()
+                self.db.execute('DELETE FROM telegram_recent_input WHERE until<=?', (now,))
+                self.db.execute('INSERT OR REPLACE INTO telegram_recent_input VALUES(?,?,?)', (*key, now + 150))
             changed = self.db.execute(
                 "UPDATE telegram_outbox SET urgent=max(coalesce(urgent,0),?) WHERE chat=? AND topic=? "
                 "AND sent IS NULL AND failed IS NULL", (rank, *key),
@@ -743,16 +746,14 @@ class Outbox:
             return self.defer_until
         # Consider only each topic's oldest outstanding row, including when
         # that row is delayed. Never queue a sleeping task per message.
-        heads = self.db.execute('''SELECT o.*, answering FROM telegram_outbox o JOIN (
-            SELECT min(seq) AS seq, max(purpose IS 'answer') AS answering
-            FROM telegram_outbox WHERE sent IS NULL AND failed IS NULL
-            GROUP BY chat,topic) USING(seq) ORDER BY answering DESC, urgent DESC, seq''').fetchall()
         now = time.time()
-        if self.recent:
-            # Break ordinary ties by recent human activity; never promote an
-            # entire forum's background traffic above a waiting answer.
-            heads.sort(key=lambda r: not (r['answering'] or r['urgent'] or
-                       self.recent.get(self.route_type(r['chat'], r['topic'] or None), 0) > now))
+        heads = self.db.execute('''SELECT o.*, answering, coalesce(i.until > ?, 0) AS recent
+            FROM telegram_outbox o JOIN (
+                SELECT min(seq) AS seq, max(purpose IS 'answer') AS answering
+                FROM telegram_outbox WHERE sent IS NULL AND failed IS NULL GROUP BY chat,topic
+            ) USING(seq) LEFT JOIN telegram_recent_input i USING(chat,topic)
+            ORDER BY answering DESC, recent DESC, urgent DESC, seq''', (now,)).fetchall()
+        competing = len(heads) > 1
         # Each ready event stays set until its owner's network call returns.
         if self.confirmations:
             oldest = {self.route_type(r["chat"], r["topic"] or None): r["seq"] for r in heads}
@@ -779,15 +780,30 @@ class Outbox:
         if self.chat_streak:
             heads.sort(key=lambda r: (0, r["seq"]) if not r["urgent"] and
                        self.chat_streak[r["chat"]] >= 8 else (1, 0))
-        # Give a waiting topic a turn after 20 s, leaving room for the next
-        # pacing slots. One old backlog must not take all the aged turns.
+        # Age early enough to serve one round of waiting topics in ~30 s.
+        # A single bot in a crowded group needs more slots than a pool of five.
         self.last_admission = {k: t for k, t in self.last_admission.items() if t > now - 30}
+        cutoff = {}
+        answering = {r['chat'] for r in heads if r['answering']}
+        if competing:
+            for chat, count in Counter(r['chat'] for r in heads if r['due'] <= now).items():
+                capacity = self.pool_size.get(chat, 1)
+                rounds = (count + capacity - 1) // capacity
+                interval = max(self.interval, 3.01 if chat < 0 else 1.01)
+                cutoff[chat] = now - min(20, max(.5, 29 - rounds * interval))
 
         def age_key(row):
+            # Re-age from the last slot so one old backlog cannot monopolize service.
             since = max(row['created'], self.last_admission.get((row['chat'], row['topic']), 0))
-            return since if since <= now - 20 else now
+            threshold = cutoff.get(row['chat'], 0)
+            # Replies tied to one bot must get a chance at its next slot;
+            # a long multipart post can otherwise keep taking that bot.
+            if row['chat'] not in answering and (row['reply'] or 0) < 0 and not row['attempts']:
+                threshold = max(threshold, now - 3.1)
+            return (since, row['seq']) if since <= threshold else (now, 0)
 
-        heads.sort(key=age_key)
+        if competing:
+            heads.sort(key=age_key)
         for row in heads:
             if len(self.active) >= 16:
                 break
@@ -808,6 +824,7 @@ class Outbox:
             pool = self.senders(chat)
             if not pool:
                 continue
+            self.pool_size[chat] = len(pool)
             bots = self.topic_bots(route, pool, now)
             if not bots:
                 due = min(self.off_topic[route, self.sender_id(b)] for b in pool)
@@ -872,7 +889,7 @@ class Outbox:
             # stale answer can land first even with the correct admission
             # order. Let the higher-ranked call finish, for at most 350 ms.
             # A delayed/retrying row has no hold, and aging still wins.
-            if (self.priority_calls and age_key(row) == now and not row['answering'] and self.foreground_streak < 8
+            if (self.priority_calls and age_key(row) == (now, 0) and not row['answering'] and self.foreground_streak < 8
                     and self.chat_streak[chat] < 8 and self.urgent_age[chat] < 16):
                 lead = max((until for other, (rank, until) in self.priority_calls.items()
                             if other.chat_id == chat and rank > (row["urgent"] or 0)), default=0)
