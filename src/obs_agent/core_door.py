@@ -31,6 +31,10 @@ STOPPED = "its turn was stopped, so nothing new begins from there"
 _IDS = uuid.UUID("0b5c0de0-137d-4000-8000-000000000001")
 
 
+class Withdrawn(RuntimeError):
+    """The previous program now owns the session. Re-route the uncommitted batch."""
+
+
 class DoorClosed(RuntimeError):
     """The database is damaged and waits for somebody to mend it, or nobody can open it."""
 
@@ -135,6 +139,8 @@ class Refused(RuntimeError):
 
 
 _FIND = "SELECT id FROM agent WHERE path = ?1 OR id = ?2 ORDER BY path = ?1 DESC"
+ROUTES = ('CREATE TABLE IF NOT EXISTS obs_route(bot TEXT, chat INTEGER, topic INTEGER, agent TEXT, '
+          'PRIMARY KEY(bot,chat,topic))')
 
 
 class Door:
@@ -196,6 +202,14 @@ class Door:
             )
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA synchronous=FULL")
+            # A handback removes the executable rows, not their receipts or
+            # the distinction between a completed turn and a stopped one.
+            db.execute(ROUTES)
+            db.execute('CREATE TABLE IF NOT EXISTS withdrawn(session TEXT PRIMARY KEY)')
+            db.execute('CREATE TABLE IF NOT EXISTS retired(id TEXT, agent TEXT, how TEXT, cut INTEGER, '
+                       'PRIMARY KEY(id,agent))')
+            if db.execute('PRAGMA user_version').fetchone()[0]:
+                db.execute('CREATE INDEX IF NOT EXISTS by_source ON message(id)')
             self._db, self._inode = db, inode
         return self._db
 
@@ -208,7 +222,10 @@ class Door:
             try:
                 db = self._connect()
                 db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                if caller and not db.execute("SELECT 1 FROM turn WHERE agent=? AND id=?", caller).fetchone():
+                if caller and not db.execute(
+                    'SELECT 1 FROM turn WHERE agent=? AND id=? UNION ALL '
+                    'SELECT 1 FROM retired WHERE agent=? AND id=? AND cut=0', (*caller, *caller)
+                ).fetchone():
                     raise Refused(STOPPED)
                 done = work(db)
                 db.execute("COMMIT")
@@ -243,8 +260,11 @@ class Door:
 
     def agent(self, path: str) -> str | None:
         """The agent whose conversation this is or was. One in the middle says in its first row whose it is."""
+        return self.step(lambda db: self.owner(db, path), write=False)
+
+    def owner(self, db: sqlite3.Connection, path: str) -> str | None:
         own = self._start(path).get("agent") or Path(path).stem
-        row = self.step(lambda db: db.execute(_FIND, (path, own)).fetchone(), write=False)
+        row = db.execute(_FIND, (path, own)).fetchone()
         return row["id"] if row else None
 
     def _start(self, path: str) -> dict:
@@ -275,10 +295,13 @@ class Door:
             "ORDER BY state = 'open' DESC, ended DESC, n DESC LIMIT 1", (agent,)).fetchone(), write=False)
         return row["id"] if row else None
 
-    def put(self, agent: str, messages: list[Message], also=None, path=None, turn=None) -> None:
+    def put(self, agent: str, messages: list[Message], also=None, path=None, turn=None, *, telegram=None,
+            route: tuple[str, int, int] | None = None) -> None:
         """A new agent, its first messages and the receipts all commit together. Copies start after the copied rows."""
         def work(db):
             if path is not None:
+                if db.execute('SELECT 1 FROM withdrawn WHERE session IN (?,?)', (agent, Path(path).stem)).fetchone():
+                    raise Withdrawn(path)
                 parent, _ = turn or (None, None)
                 db.execute("INSERT INTO agent(id,path,by,parent) VALUES(?,?,'obs',?) "
                            "ON CONFLICT(id) DO UPDATE SET by='obs' WHERE by<>'obs'", (agent, path, parent))
@@ -286,18 +309,31 @@ class Door:
                 if file.exists() and not db.execute("SELECT 1 FROM message WHERE agent=?", (agent,)).fetchone():
                     db.execute("UPDATE agent SET shown_in=path, shown_to=? WHERE id=? AND shown_in IS NULL",
                                (file.stat().st_size, agent))
-            self._put(db, agent, messages, also)
-            self._list(agent, messages)
+            # Telegram has already reserved these positions, before preflight
+            # or transcription. Never infer their order or cut from the queue.
+            orders, stopped = {}, set()
+            for mid, source in (telegram or {}).items():
+                row = db.execute('SELECT id,state FROM telegram WHERE bot=? AND chat=? AND message=?', source).fetchone()
+                if row:
+                    orders[mid] = row['id']
+                    if row['state'] == 'stopped':
+                        stopped.add(mid)
+            ordered = iter(sorted((m for m in messages if m.id in orders), key=lambda m: orders[m.id]))
+            batch = [next(ordered) if m.id in orders else m for m in messages]
+            self._put(db, agent, batch, also, stopped=stopped)
+            if route is not None:
+                db.execute('INSERT OR REPLACE INTO obs_route VALUES(?,?,?,?)', (*route, agent))
+            self._list(agent, batch)
 
         self.step(work, caller=turn)
 
     @staticmethod
     def _put(db: sqlite3.Connection, agent: str, messages: list[Message],
-             also: Callable[[sqlite3.Connection], None] | None = None) -> None:
+             also: Callable[[sqlite3.Connection], None] | None = None, *, stopped=()) -> None:
         if not db.execute("SELECT 1 FROM agent WHERE id = ?", (agent,)).fetchone():
             raise DoorClosed(f"{agent}: the door doesn't know this agent any more")
         for m in messages:
-            db.execute(
+            inserted = db.execute(
                 # The same as `put` in the core's base.rs: one that only came back after damage waits again.
                 "INSERT INTO message(id, agent, sender, goes, content, first, came) VALUES(?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(agent, id) DO UPDATE SET state = 'waiting', how = NULL, why = NULL, ended = NULL, "
@@ -305,6 +341,11 @@ class Door:
                 (m.id, agent, json.dumps(m.sender), m.goes, json.dumps(m.text),
                  json.dumps([{"type": "text", "text": m.first}]) if m.first else None, now()),
             )
+            if inserted.rowcount and m.id in stopped:
+                # Already stopped before it had a session. Carry that disposition
+                # forward, not another agent-wide stop that could hit later work.
+                db.execute("UPDATE message SET state='over',how='stopped',cut=1,stop=?,ended=? "
+                           "WHERE agent=? AND id=?", (json.dumps({'person': 'Telegram'}), now(), agent, m.id))
         if also is not None:
             also(db)
 
@@ -323,6 +364,15 @@ class Door:
             out.flush()
             os.fdatasync(out.fileno())
 
+    @staticmethod
+    def cut(db, agent: str, who: str, at: str) -> None:
+        db.execute('INSERT INTO stopping VALUES(?,?,?,NULL)', (agent, who, at))
+        # The generic trigger spares a waiting person while a turn is open.
+        # Telegram's ordered stop also holds those earlier inputs until the next one.
+        db.execute("UPDATE message SET state='over',how='stopped',cut=1,stop=?,ended=? "
+                   "WHERE agent=? AND state='waiting' AND json_extract(sender,'$.person') IS NOT NULL",
+                   (who, at, agent))
+
     def stop(self, agents: list[str], by: dict[str, str], first: dict[str, list[Message]] | None = None,
              also: Callable[[sqlite3.Connection], None] | None = None,
              *, once: Callable[[sqlite3.Connection], bool] | None = None) -> bool:
@@ -335,20 +385,50 @@ class Door:
                 messages = (first or {}).get(agent, [])
                 self._put(db, agent, messages)
                 self._list(agent, messages)
-                db.execute("INSERT INTO stopping VALUES(?,?,?,NULL)", (agent, who, at))
+                self.cut(db, agent, who, at)
             if also is not None:
                 also(db)
             return True
 
         return self.step(work)
 
-    def give_up(self, agent: str, *, drained: bool = False) -> list[str]:
+    def withdrawn(self, session: str) -> bool:
+        return self.step(lambda db: db.execute('SELECT 1 FROM withdrawn WHERE session=?', (session,)).fetchone(),
+                         write=False) is not None
+
+    def receipts(self, ids: list[str]) -> dict[str, str]:
+        """The door owns accepted input, even if OBS crashed before dropping its source."""
+        if not ids or not self.exists():
+            return {}
+
+        def work(db):
+            result = {}
+            for mid in ids:
+                row = db.execute("SELECT coalesce(how,state) FROM message WHERE id=? "
+                                 "AND why IS NOT 'the door was damaged' UNION ALL "
+                                 "SELECT how FROM retired WHERE id=?", (mid, mid)).fetchone()
+                if row:
+                    result[mid] = row[0]
+            return result
+        return self.step(work, write=False)
+
+    def give_up(self, agent: str | None, *, drained: bool = False, path: str | None = None) -> list[str]:
         """The agent goes back to today's binary: its rows are taken away, unless something is still open or
         waiting. Gives back what it never read, such as messages from before a stop."""
+        expected = agent
+
         def work(db: sqlite3.Connection) -> list[str]:
-            row = db.execute("SELECT running, began FROM agent WHERE id = ?", (agent,)).fetchone()
-            if row is None:
-                raise DoorClosed(f"{agent}: the door doesn't know this agent")
+            owner = self.owner(db, path) if path else expected
+            if not owner and path and drained:
+                # Even a fork without its first message may have a writer in preflight.
+                db.execute('INSERT OR IGNORE INTO withdrawn VALUES(?)', (Path(path).stem,))
+                return []
+            row = db.execute("SELECT running, began, path FROM agent WHERE id = ?", (owner,)).fetchone()
+            if row is None or (expected and expected != owner):
+                raise DoorClosed(f"{expected}: the door doesn't know this agent")
+            agent = owner
+            if path is not None and row['path'] != path:
+                raise DoorClosed('a newer session owns the door; follow it before withdrawing')
             if process_runs(row["running"], row["began"]) or db.execute(
                     "SELECT 1 FROM message WHERE agent = ? AND (state <> 'over' OR (shown = 0 AND read = 1))",
                     (agent,)).fetchone():
@@ -361,6 +441,11 @@ class Door:
                     'SELECT 1 FROM agent WHERE id=? AND (held IS NOT NULL OR go_on IS NOT NULL OR wake IS NOT NULL)',
                     (agent,)).fetchone()):
                 raise DoorClosed(f'{agent} has unread input, a hold or scheduled work')
+            db.executemany('INSERT OR IGNORE INTO withdrawn VALUES(?)',
+                           [(sid,) for sid in self._sessions(agent, row['path'])])
+            db.execute("INSERT INTO retired SELECT id,agent,how,cut FROM message WHERE agent=? AND goes<>'work'",
+                       (agent,))
+            db.execute('DELETE FROM obs_route WHERE agent=?', (agent,))
             db.execute("DELETE FROM message WHERE agent = ?", (agent,))
             db.execute("DELETE FROM agent WHERE id = ?", (agent,))
             return unread
@@ -374,8 +459,12 @@ class Door:
     def stop_old(self, seconds: float | None, keep: set[str | None]) -> list[str]:
         """After a crash: turns of OBS's agents in which nothing happened for this long are stopped
         instead of started again. ``None``: all of them, because nothing is to be resumed."""
-        def work(db: sqlite3.Connection) -> list[str]:
-            old = []
+        old: list[str] = []
+
+        def select(db: sqlite3.Connection) -> bool:
+            # Called inside stop's BEGIN IMMEDIATE. Even the decision to stop
+            # nobody must follow a writer that just submitted fresh input.
+            old.clear()
             for row in db.execute("SELECT id, path, running, began FROM agent WHERE by = 'obs' AND id IN "
                                   "(SELECT agent FROM message WHERE state <> 'over')").fetchall():
                 if not keep.isdisjoint(self._sessions(row["id"], row["path"])):
@@ -383,7 +472,11 @@ class Door:
                 if seconds is None:
                     old.append(row["id"])
                     continue
-                newest = db.execute("SELECT max(came) FROM message WHERE agent = ?", (row["id"],)).fetchone()[0]
+                newest = db.execute(
+                    "SELECT max(came) FROM (SELECT max(came) AS came FROM message WHERE agent=? UNION ALL "
+                    "SELECT t.came FROM obs_route r JOIN telegram t ON t.bot=r.bot AND t.chat=r.chat "
+                    "AND coalesce(t.topic,0)=r.topic WHERE r.agent=? AND t.state='new' "
+                    "AND t.why IN ('transcribing','normalizing','routed'))", (row['id'], row['id'])).fetchone()[0]
                 at = datetime.fromisoformat(newest.replace("Z", "+00:00")).timestamp()
                 try:
                     at = max(at, os.stat(self.home / row["path"]).st_mtime)
@@ -391,12 +484,10 @@ class Door:
                     pass
                 if time.time() - at > seconds and not process_runs(row["running"], row["began"]):
                     old.append(row["id"])
-            return old
+            return bool(old)
 
-        old = self.step(work, write=False)
-        if old:
-            self.stop(old, {"obs": "nothing is resumed after this restart" if seconds is None else
-                             "nothing happened for too long before the restart"})
+        self.stop(old, {"obs": "nothing is resumed after this restart" if seconds is None else
+                        "nothing happened for too long before the restart"}, once=select)
         return old
 
     # --- what comes out

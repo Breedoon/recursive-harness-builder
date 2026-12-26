@@ -102,6 +102,10 @@ class Outbox:
                 WHERE sent IS NULL AND failed IS NULL;
             CREATE INDEX IF NOT EXISTS telegram_receipt ON telegram_outbox(chat,topic,sent)
                 WHERE sent IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS telegram_outbox_member (
+                chat INTEGER, topic INTEGER, uuid TEXT, seq INTEGER NOT NULL,
+                PRIMARY KEY(chat,topic,uuid)
+            );
             CREATE TABLE IF NOT EXISTS telegram_delivery_focus (
                 chat INTEGER, topic INTEGER, rank INTEGER NOT NULL, PRIMARY KEY(chat,topic)
             );
@@ -242,6 +246,15 @@ class Outbox:
              self.focus.get(route, 0), system, session, uuid, role, key))
         self.wake.set()
         return Ticket(-result.lastrowid)
+
+    def includes(self, route, uuid):
+        return self.db.execute('SELECT 1 FROM telegram_outbox_member WHERE chat=? AND topic=? AND uuid=?',
+                               (route.chat_id, route.thread_id or 0, uuid)).fetchone() is not None
+
+    def record_members(self, route, members, ticket):
+        # Same transaction as every chunk. A replay may group these rows differently.
+        self.db.executemany('INSERT INTO telegram_outbox_member VALUES(?,?,?,?)',
+                            [(route.chat_id, route.thread_id or 0, uid, -ticket.message_id) for uid in set(members)])
 
     def last_sequence(self):
         return self.db.execute('SELECT coalesce(max(seq), 0) FROM telegram_outbox').fetchone()[0]

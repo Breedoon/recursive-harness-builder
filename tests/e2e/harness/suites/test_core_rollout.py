@@ -43,6 +43,7 @@ async def rollout(lane):
     (state / 'rollout-owners.json').write_text(json.dumps({'trunk': {'team': 'fixture', 'agent': 'watcher'}}))
     check = await lane.exec('python3', '-c', 'import os; assert os.environ["OBS_CONTROL_DISABLE"]=="1" and os.environ["OBS_SHUTDOWN_SENTINEL"].endswith("core-rollout.shutdown")')
     assert check['rc'] == 0, check
+    (state / 'rollout-intake').write_text('on\n')
     pin(lane, percentage=100)
     yield
     pin(lane)

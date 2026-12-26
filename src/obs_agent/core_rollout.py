@@ -183,6 +183,10 @@ def choose(sessions, canary, record, *, draining=False):
         # A stop closes new admissions; withdrawing an existing chat is an explicit pin change.
         if not rule or (not prior and paused(path)):
             return None
+        from obs_agent import update_table
+        if not update_table.delivering():
+            alarm(path, 'core needs durable Telegram intake; check the update table mode', sid or '', stop=False)
+            return None
         binary = record.cli_path if prior else str(Path(cli.RELEASES_ROOT) / ('core-' + canary.core['release']) / 'obs-cli')
         if not binary or not cli.is_release_path(binary) or not is_core_binary(binary) or not os.access(binary, os.X_OK):
             raise ValueError('core release unavailable')

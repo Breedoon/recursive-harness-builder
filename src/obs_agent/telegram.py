@@ -1182,7 +1182,7 @@ class TelegramBot:
         self._update_table: _updates.UpdateTable | None = None
         self._claimed_updates: set[int] = set()
         self._repeated_updates: set[int] = set()
-        self._replayed_updates: dict[int, Update] = {}
+        self._replayed_updates: dict[int, list[Update]] = {}
         self._sent_again: set[int] = set()
         self._resume_brings: set[tuple[int, int]] = set()
         self._restart_kind: str | None = None
@@ -3872,6 +3872,26 @@ class TelegramBot:
         """Reconcile the marker with durable results before admitting any turns."""
         db = self._state_store._require_conn()
         self._reconcile_callback_writes()
+        # The source and door are separate databases. A crash between their
+        # commits leaves a stale source, never permission to deliver it again.
+        callbacks = {core_door.message_id('callback', r[0]): r[0]
+                     for r in db.execute('SELECT id FROM telegram_callbacks')}
+        entries = [*marker.entries, *marker.kept]
+        receipts = core_runner.door().receipts([
+            *callbacks,
+            *(core_door.message_id('inbox', *q.inbox_key) for e in entries for q in e.queued if q.inbox_key),
+            *(core_door.message_id('telegram', e.chat_id, q.telegram_message_id)
+              for e in entries for q in e.queued if q.telegram_message_id is not None),
+        ])
+        if receipts:
+            with self._state_store.transaction():
+                db.executemany('DELETE FROM telegram_callbacks WHERE id=?',
+                               [(key,) for mid, key in callbacks.items() if mid in receipts])
+            for entry in entries:
+                entry.queued = [q for q in entry.queued if not (
+                    (q.inbox_key and core_door.message_id('inbox', *q.inbox_key) in receipts) or
+                    (q.telegram_message_id is not None and
+                     core_door.message_id('telegram', entry.chat_id, q.telegram_message_id) in receipts))]
         # A parent can have read the interim notice on an unrelated turn.
         # Receipt of that row has no bearing on the final result still due.
         for task, chat, topic in db.execute("SELECT task,chat,topic FROM telegram_launcher_waits").fetchall():
@@ -6690,6 +6710,33 @@ class TelegramBot:
             record.schedule_id, record.route, self._schedule_iso_timestamp(record.next_run_at),
         )
 
+    @staticmethod
+    def _schedule_message_id(record: _TopicScheduleRecord) -> str:
+        # last_run_at is persisted before submission. A real retry has a new
+        # start, but replay of a crashed attempt keeps the same source id.
+        return core_door.message_id('timer', record.route.chat_id, record.route.thread_id,
+                                    record.schedule_id, record.run_count, record.last_run_at)
+
+    def _advance_schedule(self, record, now_after, success):
+        if success:
+            record.run_count += 1
+            record.retry_attempt_count = 0
+            record.last_error = None
+            record.last_success_at = now_after
+            self._schedule_limit_streak.pop(record.schedule_id, None)
+        if not self._owns_topic_schedule_record(record):
+            return
+        if self._schedule_is_exhausted(record, now_after):
+            record.enabled = False
+        if record.trigger_kind in {'interval', 'cron'}:
+            try:
+                record.next_run_at = self._next_timed_run_at(record, base_ts=now_after) if record.enabled else None
+            except ValueError as exc:
+                record.enabled = False
+                record.last_error = f'schedule config error: {exc}'
+                record.next_run_at = None
+        self._register_topic_schedule(record)
+
     async def _execute_topic_schedule(
         self,
         *,
@@ -6817,6 +6864,15 @@ class TelegramBot:
             async with lock:
                 if state.busy:
                     return False
+                if record.last_error and record.last_error.startswith((_SCHEDULE_INTERRUPTED_PREFIX,
+                                                                        _SCHEDULE_IN_PROGRESS_PREFIX)):
+                    mid = self._schedule_message_id(record)
+                    receipt = (await asyncio.to_thread(core_runner.door().receipts, [mid])).get(mid)
+                    if receipt in ('open', 'waiting'):
+                        return False  # The door, not a second fire, will finish this attempt.
+                    if receipt in ('answered', 'nothing', 'stopped', 'dropped'):
+                        self._advance_schedule(record, time.time(), True)
+                        return True
                 # vault-wlh: read the prompt file BEFORE any session reset, so an
                 # unreadable file fails this fire without discarding the session.
                 composed_schedule_prompt = self._compose_schedule_prompt(record)
@@ -6876,6 +6932,7 @@ class TelegramBot:
                         bot=bot,
                         trigger_message=None,
                         triggered_schedule_id=record.schedule_id,
+                        source_id=self._schedule_message_id(record),
                         suppress_completion_summary=True,
                     )
                     now_after = time.time()
@@ -6967,13 +7024,7 @@ class TelegramBot:
         limit = (
             _credit_limit.parse_credit_limit(failure_text, now_after) if run_failed else None
         )
-        if run_succeeded:
-            record.run_count += 1
-            record.retry_attempt_count = 0
-            record.last_error = None
-            record.last_success_at = now_after
-            self._schedule_limit_streak.pop(record.schedule_id, None)
-        elif limit is not None:
+        if limit is not None:
             await self._defer_schedule_for_credit_limit(
                 record=record,
                 limit=limit,
@@ -7017,22 +7068,7 @@ class TelegramBot:
                     exc_info=True,
                 )
 
-        if not self._owns_topic_schedule_record(record):
-            await _emit_post_schedule_summary()
-            return run_succeeded
-
-        if self._schedule_is_exhausted(record, now_after):
-            record.enabled = False
-        if record.enabled and record.trigger_kind in {"interval", "cron"}:
-            try:
-                record.next_run_at = self._next_timed_run_at(record, base_ts=now_after)
-            except ValueError as exc:
-                record.enabled = False
-                record.last_error = f"schedule config error: {exc}"
-                record.next_run_at = None
-        elif record.trigger_kind in {"interval", "cron"}:
-            record.next_run_at = None
-        self._register_topic_schedule(record)
+        self._advance_schedule(record, now_after, run_succeeded)
         await _emit_post_schedule_summary()
         return run_succeeded
 
@@ -8418,7 +8454,8 @@ class TelegramBot:
                 logger.debug("Scoped route interrupt failed route=%s", state.route, exc_info=True)
         return counts
 
-    def _mark_stop_requested(self, state: TelegramSessionState, *, stamp: float | None = None) -> None:
+    def _mark_stop_requested(self, state: TelegramSessionState, *, stamp: float | None = None,
+                             door_stopped: bool = False) -> None:
         """Record a stop for the running turn and arm the kill escalation (vault-u3b.65).
 
         While set, a CLI exit ends the turn instead of reconnecting with
@@ -8453,7 +8490,7 @@ class TelegramBot:
                 ]
                 state.pending_messages = saved + list(state.pending_messages)
                 self._hold_kept_notices(state, saved)
-        if not (state.busy or state.hook_state.execution_active):
+        if door_stopped or not (state.busy or state.hook_state.execution_active):
             return
         stamp = time.time() if stamp is None else stamp
         state.hook_state.stop_requested_at = stamp
@@ -8607,14 +8644,17 @@ class TelegramBot:
         """Set interrupt intent; a scoped stop has already marked the core routes."""
         if on_core is None:
             on_core = not await self._stop_on_core([state])
+        if on_core:
+            # The stop has already committed. An interrupt flag, SDK interrupt
+            # or delayed escalation here would apply to the *next* tool too.
+            self._mark_stop_requested(state, door_stopped=True)
+            return bool(state.busy or state.hook_state.execution_active)
         state.hook_state.interrupt_flag = True
         state.hook_state.interrupt_requested = bool(
             state.busy or state.hook_state.execution_active
         )
         state.hook_state.interrupt_notice_pending = True
         self._mark_stop_requested(state)
-        if on_core:
-            return state.hook_state.interrupt_requested
         session_mgr = state.session_manager
         if session_mgr._client is None or not session_mgr._connected:
             return False
@@ -11582,7 +11622,31 @@ class TelegramBot:
     def record_updates(self, updates: list[dict]) -> None:
         """Save before confirmation. A damaged door leaves this batch at Telegram."""
         if self._update_table is not None:
-            self._repeated_updates |= self._update_table.put(updates)
+            # Resolve Telegram command syntax and tree membership before taking
+            # the writer lock. The transaction itself looks up current owners.
+            admission = {u['update_id']: self._admission(u['message']) for u in updates
+                         if u.get('message')} if _updates.delivering() else {}
+            self._repeated_updates |= self._update_table.put(updates, admission=admission)
+
+    def _admission(self, message: dict):
+        sender = (message.get('from') or {}).get('id')
+        if sender is None or not self._is_authorized(sender):
+            return None
+        command = _updates.command_of(message)
+        if command is None:
+            return 'transcribing' if message.get('voice') else 'normalizing'
+        if command not in _updates.STOP_COMMANDS or not self._addresses_this_bot(message):
+            return None
+        route = TelegramRoute(message['chat']['id'], _updates._topic_of(message))
+        scope = _schedule_scope.parse_scope_args(message['text'].split()[1:]).scope
+        if command == 'stop' and scope in ('all', 'chat'):
+            return [(None if scope == 'all' else route.chat_id, _updates.ANY_TOPIC)]
+        routes = {route}
+        current = self._states_by_route.get(route)
+        if command != 'stop' and current:
+            targets = self._tree_stop_snapshot(state=current, scope=command.split('_')[1])[0]
+            routes.update(state.route for state in targets)
+        return [(r.chat_id, r.thread_id) for r in routes]
 
     async def screen_update(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Runs before every handler: drop repeats; a command is done before it runs."""
@@ -11628,11 +11692,10 @@ class TelegramBot:
         """Parts from before and after a /stop never become one message."""
         if self._update_table is None or not _updates.delivering():
             return True
-        sides = [
-            self._update_table.facts(u.effective_message.chat_id, u.effective_message.message_id)[0]
-            for u in (first, following)
-        ]
-        return sides[0] == sides[1]
+        if (getattr(first.effective_message.reply_to_message, 'message_id', None) !=
+                getattr(following.effective_message.reply_to_message, 'message_id', None)):
+            return False
+        return self._update_table.can_join(first.update_id, following.update_id)
 
     def _update_history(self, state: TelegramSessionState, message_id: int) -> tuple[bool, str]:
         """(it came before a stop or hold, the note it is delivered with)."""
@@ -11704,12 +11767,16 @@ class TelegramBot:
         except Exception as exc:
             logger.warning("Snapshot after stop failed error=%s", type(exc).__name__)
 
+    def _addresses_this_bot(self, message: dict) -> bool:
+        name = message['text'].split()[0].partition('@')[2]
+        return not name or name.lower() == (getattr(self._primary_bot, 'username', None) or '').lower()
+
     def _carry_out_saved_stop(self, update_id: int, raw: dict) -> None:
         """A /stop that was on disk but not carried out. No await: nothing has been resumed yet."""
         message = raw["message"]
         command = _updates.command_of(message)
         sender = (message.get("from") or {}).get("id")
-        if sender is not None and self._is_authorized(sender):
+        if sender is not None and self._is_authorized(sender) and self._addresses_this_bot(message):
             chat_id = message["chat"]["id"]
             route = TelegramRoute(chat_id, _updates._topic_of(message))
             scope = _schedule_scope.parse_scope_args(message["text"].split()[1:]).scope
@@ -11772,8 +11839,11 @@ class TelegramBot:
                 logger.exception("[update_table] saved command failed id=%s", row["id"])
         voice_root = self._normalizer.voice_root
         sent = 0
-        for row in table.open_rows():
-            chat, number = row["chat"], row["message"]
+        groups = {}
+        for row in table.replay(self._resume_brings):
+            groups.setdefault((row['chat'], row['lead']), []).append(row)
+        for (chat, number), rows in groups.items():
+            row = rows[0]
             try:
                 raw = json.loads(row["raw"])
                 if _updates.command_of(raw["message"]) is not None:
@@ -11782,12 +11852,12 @@ class TelegramBot:
                     voice_root is not None and (voice_root / str(chat) / str(number) / "pending.json").exists()
                 ):
                     # The restart snapshot's queue or resume_pending_voice brings it.
-                    self._sent_again.add(row["id"])
+                    self._sent_again.update(part['id'] for part in rows)
                     continue
                 # A message waiting at a /stop starts no turn, so its starts do not count.
                 if row["state"] == "new":
                     if row["tries"] >= _updates.MAX_TRIES:
-                        table.done_update(row["id"], "gave_up")
+                        table.done_messages(chat, [number], 'gave_up')
                         logger.error("[update_table] gave up on id=%s", row["id"])
                         self._tell(app.bot, TelegramRoute(chat, row["topic"]), number,
                                    f"OBS sent this message again at {_updates.MAX_TRIES} starts and it never got "
@@ -11795,11 +11865,13 @@ class TelegramBot:
                         continue
                     if not table.count_try(row["id"]):
                         continue  # a crash it causes could not be counted
-                self._sent_again.add(row["id"])
-                update = Update.de_json(raw, app.bot)
-                self._replayed_updates[id(update)] = update
-                app.update_queue.put_nowait(update)
-                sent += 1
+                # A recorded group is one input. Replay its actual saved parts
+                # together; a timer must not accidentally acknowledge a missing part.
+                parts = [Update.de_json(json.loads(part['raw']), app.bot) for part in rows]
+                self._sent_again.update(part['id'] for part in rows)
+                self._replayed_updates[id(parts[0])] = parts
+                app.update_queue.put_nowait(parts[0])
+                sent += len(parts)
             except Exception:
                 logger.exception("[update_table] could not send update again id=%s", row["id"])
         if sent:
@@ -11897,6 +11969,20 @@ class TelegramBot:
         state = self._get_state(route)
         if state is not None:
             state.last_bot = context.bot
+        saved = self._replayed_updates.get(id(update), [])
+        if len(saved) > 1:
+            if message.media_group_id is not None:
+                await self._process_media_group(saved, context)
+            else:
+                text = message.text
+                for previous, following in zip(saved, saved[1:]):
+                    a, b = previous.effective_message, following.effective_message
+                    if b.message_id != a.message_id + 1 or len(a.text) < _FRAGMENT_MIN_PART_LENGTH:
+                        text += '\n\n'
+                    text += b.text
+                await self._process_admitted_message(text, update, context,
+                                                     last_message_id=saved[-1].effective_message.message_id)
+            return
         if message.media_group_id is not None:
             media_group_key = (
                 message.chat_id,
@@ -11987,11 +12073,14 @@ class TelegramBot:
         to_dict = getattr(update, "to_dict", None)
         if root is not None and to_dict is not None:
             folder = root / str(message.chat_id) / str(message.message_id)
-            folder.mkdir(parents=True, exist_ok=True)
-            pending = folder / "pending.json"
-            staged = folder / "pending.json.part"
-            staged.write_text(json.dumps(to_dict()), encoding="utf-8")
-            staged.replace(pending)
+            pending = folder / 'pending.json'
+            # Durable polling already owns this update, including on restart.
+            # Only the previous, watch-only path needs a voice-specific file.
+            if self._update_table is None or not _updates.delivering():
+                folder.mkdir(parents=True, exist_ok=True)
+                staged = folder / 'pending.json.part'
+                staged.write_text(json.dumps(to_dict()), encoding='utf-8')
+                staged.replace(pending)
 
         def notify(text: str) -> None:
             # A system notice, not his words: queued like any background update,
@@ -13720,6 +13809,7 @@ class TelegramBot:
         system: bool = False,
         binding: tuple[str, str, str] | None = None,
         key: str | None = None,
+        members: tuple[str, ...] = (),
     ) -> list:
         text = html_text.strip() if html_text.strip() else "(no response)"
         chunks = pack_html(text, origin_markers)
@@ -13785,6 +13875,8 @@ class TelegramBot:
         with self._state_store.transaction(on_disk=key is not None):
             tickets = [self._outbox.put(route, *part, system=system, binding=binding,
                                         key=f"{key}:{n}" if key else None) for n, part in enumerate(prepared)]
+            if tickets and key and members:
+                self._outbox.record_members(route, members, tickets[0])
         if tickets:
             self._ensure_typing(route.chat_id)
         return tickets
@@ -13796,6 +13888,7 @@ class TelegramBot:
         bot,
         turn_items: list[TextEvent | StatusEvent],
         jsonl_uuid: str | None = None,
+        members: tuple[str, ...] = (),
         deferred_bindings: list[tuple[int, str, str]] | None = None,
         notify_tag=None,
         tag_sent=None,
@@ -13893,7 +13986,7 @@ class TelegramBot:
                 notify_tag=chunk_mentions if notify_tag else None,
                 tag_sent=tag_sent,
                 force_first_notification=force_first_notification,
-                origin_markers=markers, binding=binding, key=key,
+                origin_markers=markers, binding=binding, key=key, members=members,
             )
             if binding:
                 return
@@ -13938,6 +14031,7 @@ class TelegramBot:
         extra_pending: list[QueuedMessage] | None = None,
         trigger_status_message_ids: list[int] | None = None,
         triggered_schedule_id: str | None = None,
+        source_id: str | None = None,
         suppress_completion_summary: bool = False,
         quiet_error: bool = False,
         direct_human: bool = False,
@@ -14012,10 +14106,13 @@ class TelegramBot:
         if takeover:
             self._restore_rechecks(takeover, saved_queue)
         core = await asyncio.to_thread(core_runner.core_of, state.session_manager)
+        if core and state.hook_state.post_stop_messages:
+            pending_messages.extend(state.hook_state.post_stop_messages)
+            state.hook_state.post_stop_messages = []
         state.pending_messages = []
         runner = core_runner.CoreRunner(
-            state.session_manager, state.hook_state, core=core, chat=state.route.chat_id,
-            pending_messages=pending_messages, trigger=trigger_message, timer=triggered_schedule_id,
+            state.session_manager, state.hook_state, core=core, chat=state.route.chat_id, topic=state.route.thread_id,
+            pending_messages=pending_messages, trigger=trigger_message, timer=triggered_schedule_id, source_id=source_id,
         ) if core else ConversationRunner(
             state.session_manager,
             state.hook_state,
@@ -14168,23 +14265,23 @@ class TelegramBot:
         # of calls still shows progress (one message about every 20 s). The
         # message replies to the last call only.
         tool_group: list[TextEvent | StatusEvent] = []
-        tool_group_uuid: str | None = None
+        tool_group_ids: list[str] = []
         tool_group_timer: asyncio.Task | None = None
         # A timed send and the run's next send go out in order.
         tool_group_lock = asyncio.Lock()
 
         async def flush_tool_group() -> None:
-            nonlocal tool_group, tool_group_uuid, tool_group_timer
+            nonlocal tool_group, tool_group_ids, tool_group_timer
             timer, tool_group_timer = tool_group_timer, None
             if timer is not None and timer is not asyncio.current_task():
                 timer.cancel()  # still sleeping: a timer that woke has already cleared itself
-            items, mapped = tool_group, tool_group_uuid
-            tool_group, tool_group_uuid = [], None
+            items, ids = tool_group, tool_group_ids
+            tool_group, tool_group_ids = [], []
             async with tool_group_lock:
                 if items:
                     await self._flush_turn(
-                        state=state, bot=bot, turn_items=items,
-                        jsonl_uuid=mapped, deferred_bindings=deferred_bindings,
+                        state=state, bot=bot, turn_items=items, members=tuple(ids),
+                        jsonl_uuid=ids[-1] if ids else None, deferred_bindings=deferred_bindings,
                     )
 
         self._tool_group_flushers[state.route] = flush_tool_group
@@ -14199,7 +14296,7 @@ class TelegramBot:
                 logger.warning("[tool_group] timed send failed route=%s", state.route, exc_info=True)
 
         async def hold_or_flush(items: list[TextEvent | StatusEvent], mapped: str | None) -> None:
-            nonlocal tool_group, tool_group_uuid, tool_group_timer
+            nonlocal tool_group, tool_group_ids, tool_group_timer
             if not self._render_turn_html(items):
                 # A tool result comes back as a turn end of its own with
                 # nothing to show; it must not close the group (review F1).
@@ -14213,15 +14310,18 @@ class TelegramBot:
                         jsonl_uuid=mapped, deferred_bindings=deferred_bindings,
                     )
                 return
+            if core and mapped and self._outbox.includes(state.route, mapped):
+                return
             if kind == "opens" or (tool_group and not self._fits_one_message(tool_group + items)):
                 await flush_tool_group()
             tool_group = tool_group + list(items)
-            tool_group_uuid = mapped or tool_group_uuid
+            if mapped:
+                tool_group_ids.append(mapped)
             if tool_group_timer is None:
                 tool_group_timer = asyncio.create_task(_tool_group_timeout())
 
         async def flush_candidate(final: bool, ask: bool = False) -> None:
-            nonlocal candidate, last_answer_alerted, tool_group, tool_group_uuid
+            nonlocal candidate, last_answer_alerted, tool_group, tool_group_ids
             await flush_tool_group()
             if candidate is None:
                 return
@@ -14234,7 +14334,7 @@ class TelegramBot:
                     held = not await self._may_send_before_tool(state, said)
                 except asyncio.CancelledError:
                     # The run ends here; its last flush sends the text and the tool line after it.
-                    tool_group, tool_group_uuid = [*items, *turn_items], mapped
+                    tool_group, tool_group_ids = [*items, *turn_items], [mapped] if mapped else []
                     raise
             if held:
                 logger.info("[run_and_send] a text the try-first check refused stays unsent route=%s", state.route)
@@ -14279,7 +14379,7 @@ class TelegramBot:
         state.answer_pending = human_input_delivered
         state.inflight_user_text = user_text
         state.inflight_first_turn = not state.session_id
-        if state.inflight_first_turn and trigger_message is not None:
+        if not core and state.inflight_first_turn and trigger_message is not None:
             self._updates_first_turn(state, trigger_message.telegram_message_id)
         try:
             if state.pending_obs_bootstrap is None and not self._session_heads.get(state.session_id or ""):
@@ -14534,11 +14634,21 @@ class TelegramBot:
                         turn_items.clear()
                         trigger_status_ids.clear()
                         continue
+                    number = None
                     if event.jsonl_uuid and event.message_role == "user":
                         self._clear_superseded_resume(state.route)
+                        if core:
+                            # Every input, including a queued one, has its own user row.
+                            number = runner.telegram_ids.pop(event.jsonl_uuid, None)
+                            if number is not None and (not trigger_message or number != trigger_message.telegram_message_id):
+                                self._record_or_defer_message_bindings(
+                                    state=state, message_ids=[number], jsonl_uuid=event.jsonl_uuid,
+                                    role='user', deferred_bindings=deferred_bindings,
+                                )
                     if (
                         event.jsonl_uuid
                         and event.message_role == "user"
+                        and (not core or (trigger_message and number == trigger_message.telegram_message_id))
                         and not trigger_user_mapped
                         and trigger_message is not None
                         and isinstance(trigger_message.telegram_message_id, int)
@@ -14758,6 +14868,11 @@ class TelegramBot:
                 completion_sent = True
 
             turn_settled = True
+        except core_door.Withdrawn:
+            # The batch was never committed. The normal queue drain will
+            # select today's runner, including if OBS restarts before then.
+            logger.info('[core] withdrawn before transfer route=%s', state.route)
+            completion_sent = True
         except SessionConnectStopped:
             # vault-twd7d.3: stopped while waiting for a CLI slot or while its CLI started;
             # the start was killed and its slot released. Nothing to report as an error.
@@ -14921,7 +15036,7 @@ class TelegramBot:
         if latest_turn_uuid:
             self._clear_superseded_resume(state.route)
         if (
-            not trigger_user_mapped
+            not core and not trigger_user_mapped
             and trigger_message is not None
             and isinstance(trigger_message.telegram_message_id, int)
             and latest_turn_uuid
@@ -15197,6 +15312,11 @@ class TelegramBot:
             return
         route = self._route_for_message(update.effective_message)
         message_id = update.effective_message.message_id
+        if inbound_admitted and self._update_table is not None and _updates.delivering():
+            # Slow normalization holds this topic only. No turn lock is held;
+            # the poller and stops can still make progress while we wait.
+            while not self._update_table.route(route.chat_id, message_id):
+                await asyncio.sleep(0.1)
         last_seen = self._last_inbound_message_id_by_route.get(route)
         if not inbound_admitted and isinstance(last_seen, int) and message_id <= last_seen:
             logger.info(
@@ -15260,7 +15380,11 @@ class TelegramBot:
         if before_stop:
             # obs-145: a stop or hold is not lifted by a message from before it.
             incoming = _dc_replace(incoming, stopped=True)
-            if state.busy:
+            if state.busy and getattr(state.active_runner, 'core', False):
+                # Its cut is already in the door. Do not hide a slow voice
+                # behind a later, fresh message while the old turn is ending.
+                state.hook_state.enqueue(incoming)
+            elif state.busy:
                 state.hook_state.post_stop_messages.append(incoming)
             else:
                 state.pending_messages = [*state.pending_messages, incoming]
@@ -15396,6 +15520,12 @@ class TelegramBot:
     ) -> None:
         if not updates:
             return
+        updates = sorted(updates, key=lambda u: u.update_id)
+        for i, part in enumerate(updates[1:], 1):
+            if not self._same_side_of_stop(updates[0], part):
+                await self._process_media_group(updates[:i], context)
+                await self._process_media_group(updates[i:], context)
+                return
         first_message = updates[0].effective_message
         first_user = updates[0].effective_user
         receipt_message_ids: list[int] = []

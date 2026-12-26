@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import logging
 import os
 import subprocess
@@ -61,6 +60,11 @@ def core_of(sessions: SessionManager) -> str | None:
             core_rollout.alarm(core_rollout.database(state_db), 'missing runtime record for an owned conversation',
                                sessions.session_id)
             raise DoorClosed('missing runtime record; the door still owns this conversation')
+    if had and sessions.session_id and door().exists() and door().withdrawn(sessions.session_id):
+        # A crash can separate the door's decision from the runtime projection.
+        back_to_today(sessions.session_id, state_db, cwd=sessions.config.vault_path, automatic=True)
+        sessions.core = None
+        return None
     managed = bool(record and (record.assignment or '').startswith('core:'))
     if managed or (canary.core is not None and not had):
         sessions.core = core_rollout.choose(sessions, canary, record)
@@ -91,7 +95,7 @@ def core_of(sessions: SessionManager) -> str | None:
 def as_message(item: QueuedMessage, chat: int | None, *, timer: str | None = None, spare: str = "") -> Message:
     if item.telegram_message_id is not None and item.is_human:
         id = message_id("telegram", chat, item.telegram_message_id)
-        sender = {"person": "Telegram"}
+        sender = {"person": "Telegram", "message": str(item.telegram_message_id)}
     elif item.callback_id:
         id, sender = message_id("callback", item.callback_id), {"obs": "a child's task"}
     elif item.inbox_key:
@@ -102,9 +106,14 @@ def as_message(item: QueuedMessage, chat: int | None, *, timer: str | None = Non
     return Message(id=id, text=item.text, sender=sender)
 
 
+def _bot_id(sessions: SessionManager) -> str:
+    token = getattr(sessions.config, 'telegram_primary_bot_token', None) or sessions.config.telegram_bot_token
+    return str(token or '').split(':', 1)[0] or 'bot'
+
+
 def _updates_done(sessions: SessionManager, taken: list[tuple[int | None, QueuedMessage]]):
     """Telegram's updates of these messages, by chat, are dealt with in the step that leaves them."""
-    bot = str(sessions.config.telegram_bot_token or "").split(":", 1)[0] or "bot"
+    bot = _bot_id(sessions)
 
     def also(db: Any) -> None:
         for chat, item in taken:
@@ -171,14 +180,9 @@ def back_to_today(session: str, state_db: Path | None = None, *, cwd: Path | Non
         from obs_agent.config import OBSConfig
         cwd = OBSConfig().vault_path
     path = Door.path_of(cwd, session)
-    agent = door().agent(path) if door().exists() else None
-    unread = []
-    if agent:
-        if door().standing(agent).path != path:
-            raise DoorClosed('a newer session owns the door; follow it before withdrawing')
-        unread = door().give_up(agent, drained=automatic)
-    elif not automatic:
-        raise DoorClosed(f'the door does not know {session}')
+    if not door().exists():
+        door().make(record.cli_path)
+    unread = door().give_up(None, drained=automatic, path=path)
     # The outer pin is today's production obs-cli, not the SDK's bundled fallback.
     canary = cli_runtime.load_canary(cli_runtime.canary_path(state_db))
     old = canary.cli_path if canary.state == 'valid' and not core_door.is_core_binary(canary.cli_path) else None
@@ -262,6 +266,12 @@ def stop_saved(states: list[Any], once) -> set[Any]:
 async def stop(states: list[Any], by: str = "Telegram", *, once=None) -> list[Any]:
     """Stops these routes' agents in one step. Gives back those that aren't on the core."""
     ours, others = await asyncio.to_thread(_stop_targets, states)
+    if once is not None:
+        # The poll row owns the cut, including messages whose session was
+        # unknown then. Never sweep a queue populated after that position.
+        if ours:
+            await asyncio.to_thread(door().stop, [agent for _, agent in ours], {'person': by}, once=once)
+        return [s for s in others if not getattr(getattr(s, 'active_runner', None), 'core', False)]
     if not ours:
         return others
     first, taken, kept = {}, [], []
@@ -291,7 +301,9 @@ class CoreRunner:
 
     def __init__(self, session_manager: SessionManager, hook_state: Any, *, core: str, chat: int | None,
                  pending_messages: list[QueuedMessage | str] | None = None, trigger: QueuedMessage | None = None,
-                 timer: str | None = None) -> None:
+                 timer: str | None = None, source_id: str | None = None, topic: int | None = None) -> None:
+        self._route = (_bot_id(session_manager), chat, topic or 0) if chat is not None else None
+        self._source_id = source_id
         self._sessions = session_manager
         self._hooks = hook_state
         self._core = core
@@ -300,6 +312,7 @@ class CoreRunner:
         self._trigger = trigger
         self._timer = timer
         self._items: dict[str, QueuedMessage] = {}
+        self.telegram_ids: dict[str, int] = {}
         self._accepted: set[str] = set()
         self._spare: dict[int, str] = {}  # for messages without a source, the same when they're put again
         self._own: str | None = None
@@ -385,20 +398,16 @@ class CoreRunner:
                 break
             except DoorClosed as exc:
                 if self._hooks.interrupt_requested:
-                    # Nobody has read anything. What came stays with OBS, as after every stop.
-                    if text and self._trigger:
-                        self._pending.append(self._trigger)
+                    # The pending batch still owns the trigger and the queue.
                     yield ResponseEndEvent()
                     yield DoneEvent()
                     return
                 yield StatusEvent("status", f"waiting: {exc}")
                 await asyncio.sleep(2)
-        if self._hooks.interrupt_requested:
-            # Pressed while the agent wasn't known yet.
-            await asyncio.to_thread(door().stop, [self._agent], {"person": "Telegram"})
         at: str | None = None
         to, noted, held, waits = 0, None, None, None
         late: dict[str, int] = {}
+        interrupted = False
         watch = core_rollout.Watch(self._sessions) if getattr(self._sessions, 'core_assignment', None) else None
         while True:
             try:
@@ -433,6 +442,11 @@ class CoreRunner:
                 if watch.stalled(now, self._starts >= MOST_STARTS):
                     await asyncio.to_thread(core_rollout.alarm, watch.path, 'no progress and no visible wait', self._agent)
                     watch.reported = True
+            # Report the last disposition only at completion. Setting OBS's
+            # interrupt hook mid-run would also stop the next input's tools.
+            for e in now.ended:
+                if e['goes'] != 'work':
+                    interrupted = e['how'] == 'stopped'
             ended = {e["id"]: e for e in now.ended}
             over: list[str] = []
             for file, start, row in new.rows:
@@ -446,8 +460,9 @@ class CoreRunner:
                     async for event in self._ends([ended.pop(i) for i in ids]):
                         yield event
                     continue
-                if kind == "assistant" and any(b.get("type") == "text" for b in self._blocks(row)):
-                    # Telegram's side keeps a text back until it knows whether it's the answer.
+                if kind == "assistant" and held is None:
+                    # Telegram may still be grouping tools, even without text.
+                    # Only ResponseEnd flushes everything; outbox receipts deduplicate replays.
                     held = (file, start)
                 async for event in self._shows(kind, row):
                     yield event
@@ -458,8 +473,6 @@ class CoreRunner:
                 late[id] = late.get(id, 0) + 1
                 if one["goes"] == "work" or not one["read"]:
                     over.append(id)
-                    if one["how"] == "stopped" and one["goes"] != "work":
-                        self._hooks.interrupt_requested = True
                 elif late[id] > 5 and not now.runs:
                     held = None
                     over.append(id)
@@ -488,6 +501,8 @@ class CoreRunner:
                         yield event
                 await self._pause(LOOK_SECONDS)
         self._sessions.touch()
+        if interrupted:
+            self._hooks.interrupt_requested = True
         yield DoneEvent()
 
     def _begins(self, path: str) -> str:
@@ -506,39 +521,41 @@ class CoreRunner:
 
     async def _leave(self, text: str | None = None) -> None:
         """Puts what OBS has for this agent into the database."""
-        items = _drain_queue(self._hooks.message_queue)
-        self._pending += [coerce_queued_message(m) for m in items]
+        # Saved work predates the trigger. Anything queued while the route
+        # was starting comes after it, including on a failed put and retry.
+        if text and not any(m is self._trigger for m in self._pending):
+            self._trigger = self._trigger or QueuedMessage(text=text)
+            self._pending.append(self._trigger)
+        self._pending.extend(_drain_queue(self._hooks.message_queue))
         group, rest = first_routing_group(self._pending)
-        if text is None and self._pending and self._pending[0].reply_to_message_id is not None:
+        if not group or (text is None and group[0].reply_to_message_id is not None):
             # A reply may go on from an earlier place. Whoever calls us decides that, after this run.
             return
-        messages = []
+        messages, sources = [], {}
         for item in group:
+            own = text and item is self._trigger
             spare = self._spare.setdefault(id(item), os.urandom(16).hex())
-            message = as_message(item, self._chat, timer=self._timer, spare=spare)
+            message = as_message(item, self._chat, timer=self._timer if own else None, spare=spare)
+            if own:
+                message.id = self._source_id or message.id
+                self._own, message.text = message.id, text
+            if self._chat is not None and item.telegram_message_id is not None:
+                sources[message.id] = (_bot_id(self._sessions), self._chat, item.telegram_message_id)
             self._items[message.id] = item
             messages.append(message)
-        if text:
-            own = self._trigger or QueuedMessage(text=text)
-            message = as_message(dataclasses.replace(own, text=text), self._chat, timer=self._timer,
-                                 spare=self._spare.setdefault(0, os.urandom(16).hex()))
-            self._own = message.id
-            self._items[message.id] = own
-            messages.append(message)
-        if not messages:
-            return
         if self.note and not text:
             messages[0].text = f"{self.note}\n\n{messages[0].text}"
         messages[0].first = self._first
-        taken = [*group, *([self._trigger] if text and self._trigger else [])]
         try:
             await asyncio.to_thread(door().put, self._agent, messages,
-                                    _updates_done(self._sessions, [(self._chat, i) for i in taken]),
-                                    self._new_path, self._caller)
+                                    _updates_done(self._sessions, [(self._chat, i) for i in group]),
+                                    self._new_path, self._caller, telegram=sources, route=self._route)
         except core_door.Refused:
             self._sessions.launched_by = None
             raise
         self._accepted.update(m.id for m in messages)
+        for item in group:
+            self._spare.pop(id(item), None)
         self._caller = self._new_path = self._sessions.launched_by = None
         self._pending, self._first, self.note = rest, None, ""
 
@@ -585,8 +602,13 @@ class CoreRunner:
 
     async def _shows(self, kind: str | None, row: dict) -> AsyncIterator[Any]:
         if kind == "obs-input":
-            item = self._items.pop(row.get("id") or "", None)
-            if row.get("id") == self._own:
+            mid = row.get('id') or ''
+            item = self._items.pop(mid, None)
+            origin = row.get('from')
+            number = origin.get('message') if isinstance(origin, dict) else None
+            if isinstance(number, str) and number.isdecimal() and mid == message_id('telegram', self._chat, number):
+                self.telegram_ids[mid] = int(number)
+            if mid == self._own:
                 return
             items = [item] if item else []
             yield StatusEvent(
@@ -629,8 +651,6 @@ class CoreRunner:
         if "failed" in hows:
             yield TurnEndEvent(jsonl_uuid=None, message_role=None, has_text=False, is_error=True,
                                error_text=f"error: {why or 'the turn failed'}")
-        if "stopped" in hows:
-            self._hooks.interrupt_requested = True
         if "nothing" in hows:
             yield StatusEvent("status", "it ended without a text")
         if "dropped" in hows:
