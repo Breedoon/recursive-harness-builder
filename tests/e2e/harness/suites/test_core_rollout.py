@@ -167,6 +167,26 @@ async def test_rollout_inbox_and_timer(lane):
     on_core(launch)
     await lane.wait('inbox_delivered', agent=topic, after=mark, timeout=150)
     await _seen(lane, topic, 'PONG-'+n, launch.sent, 150)
+    child = await lane.wait('turn_end', after=mark, timeout=90, match=lambda e: (
+        e.get('chat_id') == topic.chat_id and e.get('topic_id') not in (None, topic.topic_id)))
+    assert child['cli_path'] == first.end['cli_path'] and not child['failed']
+    # Replay only the two conversations created above, from inside the isolated
+    # lane. This exercises the matchers that the recorded Bash corpus misses.
+    from .test_core import FIND
+    inputs = []
+    for sid in (first.end['session_id'], child['session_id']):
+        found = await lane.exec('python3', '-c', FIND, sid)
+        assert found['rc'] == 0 and found['stdout'].strip()
+        inputs.append(found['stdout'].strip())
+    root = Path(lane.manifest['canary_cli']).parent.parent / 'guard-replay-162fd5e'
+    result = await lane.exec('python3', str(root / 'agent/stress/replay_settings.py'),
+                             '/workspace/runtime/git/obs-vault-active/.claude/settings.json',
+                             *inputs, timeout=300, env={'OBS_GUARD_PARITY_ISOLATED': '1'})
+    proof = json.loads(result['stdout'])
+    (lane.lane_dir / 'guard-inbox-verdicts.json').write_text(json.dumps(proof, indent=2))
+    assert result['rc'] == 0 and not proof['mismatches'], proof
+    for hook in ('launch_guard', 'autoreg', 'limits_hook', 'try_first'):
+        assert proof['comparisons_by_hook'].get('PreToolUse:' + hook + '.py', 0) > 0, hook
 
 
 async def test_rollout_checkpoint(lane):
