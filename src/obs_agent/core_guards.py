@@ -15,7 +15,8 @@ from pathlib import Path
 
 
 def ready(hooks_dir: str | Path, settings_path: str | Path, guards_program: str | Path,
-          *, memory_enabled: bool = False) -> tuple[bool, str]:
+          *, memory_enabled: bool = False, user_hooks: dict[str, str] | None = None,
+          sdk_env: dict[str, str] | None = None) -> tuple[bool, str]:
     """Check required files and supported settings before activating the fixed guard.
 
     Launch with OBS_CORE_GUARDS_PROGRAM and OBS_CORE_GUARDS_SETTINGS set to these
@@ -23,6 +24,12 @@ def ready(hooks_dir: str | Path, settings_path: str | Path, guards_program: str 
     OBS_CORE_MEMORY_ENABLED=1. Verify the selected binary contains the fixed guard
     separately; a successful file check is not guard-parity proof.
     """
+    # These are registered by OBS today but have no corresponding core event.
+    missing = {"PreCompact", "Notification", "SubagentStart", "SubagentStop"}.intersection(user_hooks or {})
+    if missing:
+        return False, "the core cannot run these user callbacks: " + ", ".join(sorted(missing))
+    if str((sdk_env or {}).get("OBS_COMPACT_POLICY", "")).strip().lower() == "handoff":
+        return False, "the core does not yet implement OBS's opt-in PreCompact handoff callback"
     hooks_dir, settings_path, guards_program = map(Path, (hooks_dir, settings_path, guards_program))
     if not hooks_dir.is_absolute() or not settings_path.is_absolute() or not guards_program.is_absolute():
         return False, "guard and settings paths must be absolute"
