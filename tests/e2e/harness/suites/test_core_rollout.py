@@ -287,6 +287,19 @@ async def paired_tools(lane, *, smoke):
     verify_probe(lane, witness, summary['cases'])
 
 
+async def test_rollout_stop_callback(lane):
+    candidate = Path(lane.manifest['canary_cli']).parent
+    script = candidate.parent / 'stop-pair-454b453.py'
+    result = await lane.exec('/workspace/obs/.venv/bin/python', '-c', PROBE, 'stop-pids.jsonl', str(script), OLD,
+                             str(candidate / 'stress'), timeout=150, env={
+        'OBS_CORE': f'{BASE}/{candidate.name}/obs-cli', 'OBS_CORE_WORK': '/workspace/runtime/state/guard-stop',
+        'PYTHONPATH': lane.info['code_dir'] + '/src', 'OBS_CONTROL_DISABLE': '1',
+        'OBS_SHUTDOWN_SENTINEL': '/workspace/runtime/state/guard-stop.shutdown'})
+    (lane.lane_dir / 'stop-verdicts.jsonl').write_text(result['stdout'])
+    assert result['rc'] == 0, (result['rc'], result['stderr'][-1200:])
+    verify_probe(lane, 'stop-pids.jsonl', 2)
+
+
 async def test_rollout_permission_probe(lane):
     candidate = Path(lane.manifest['canary_cli']).parent
     script = candidate / 'stress/protected_edit_parity.py'
