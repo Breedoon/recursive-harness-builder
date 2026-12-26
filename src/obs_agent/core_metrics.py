@@ -71,13 +71,16 @@ def _usage(path: Path, start: int, end: int, fresh_session: str | None = None) -
             if fresh_session and row.get('sessionId') != fresh_session:
                 raise ValueError('fresh transcript contains unowned or unidentified usage')
             names = ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens')
-            vals = [usage.get(k) for k in names]
-            if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in vals):
-                raise ValueError('invalid usage')
-            # Some streamed rows carry intermediate usage; retain final row's values.
+            # Native Responses omits cache writes: absent means the uncached
+            # input field already includes them. A provisional GPT row can be
+            # incomplete; validate only after the final row has replaced it.
+            if (message.get('model') or '').startswith('gpt-'):
+                usage.setdefault('cache_creation_input_tokens', 0)
             first = messages[mid]['pos'] if mid in messages else pos
-            messages[mid] = {'pos': first, 'model': message.get('model'), **dict(zip(names, vals))}
+            messages[mid] = {'pos': first, 'model': message.get('model'), **{k: usage.get(k) for k in names}}
     requests = list(messages.values())
+    if any(type(r[k]) is not int or r[k] < 0 for r in requests for k in names):
+        raise ValueError('invalid usage')
     if not requests or not any(r['pos'] >= start for r in requests):
         return [], 'no usage rows'
     baseline_candidates = [r['cache_read_input_tokens'] for r in requests[1:] if r['cache_read_input_tokens'] > 0]

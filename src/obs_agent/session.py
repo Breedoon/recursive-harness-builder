@@ -335,6 +335,8 @@ class SessionManager:
         # recorded against the session id once the CLI reports it.
         self._pending_cli_runtime: Any = None
         self.core: str | None = None  # the binary, if this run is on the new core (core_runner.core_of)
+        self.core_assignment: str | None = None
+        self.core_compare = False
         self.cli_runtime: str | None = None
         from obs_agent import cli_runtime as _cli_runtime
 
@@ -653,15 +655,26 @@ class SessionManager:
         session = self._session_id
         options = self._build_base_options()
         before = options.cli_path
-        try:
-            self._apply_cli_runtime(options, only_looks=only_looks)
-        except Exception as exc:  # never let the canary break a session build
-            from obs_agent import cli_runtime
+        if self.core and getattr(self, 'core_assignment', None):
+            # This run already owns messages in the door. Never draw twice or
+            # substitute an SDK-only executable after the admission decision.
+            from obs_agent import cli_runtime, core_rollout
 
-            options.cli_path = before
-            self._pending_cli_runtime = None
-            self.cli_runtime = cli_runtime.BUNDLED_RUNTIME
-            cli_runtime.warn_fallback(exc)
+            options.cli_path = self.core
+            self.cli_runtime = cli_runtime.runtime_id_for_path(self.core)
+            core_rollout.configure(self, options)
+        else:
+            try:
+                self._apply_cli_runtime(options, only_looks=only_looks)
+            except Exception as exc:  # never let the canary break a session build
+                if self.core:
+                    raise
+                from obs_agent import cli_runtime
+
+                options.cli_path = before
+                self._pending_cli_runtime = None
+                self.cli_runtime = cli_runtime.BUNDLED_RUNTIME
+                cli_runtime.warn_fallback(exc)
         from obs_agent.core_door import is_core_binary
 
         if session and is_core_binary(options.cli_path):

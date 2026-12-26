@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
-from obs_agent import core_door, update_table
+from obs_agent import core_door, core_rollout, update_table
 from obs_agent.prompt import build_entry_file_context_message
 from obs_agent.core_door import Door, DoorClosed, Message, message_id
 from obs_agent.events import StatusEvent, summarize_tool_use
@@ -52,6 +52,25 @@ def core_of(sessions: SessionManager) -> str | None:
     canary = cli_runtime.load_canary(cli_runtime.canary_path(state_db))
     record = cli_runtime.get_record(cli_runtime.runtime_db_path(state_db), sessions.session_id)
     had = record.cli_path if record and core_door.is_core_binary(record.cli_path) else None
+    sessions.core_compare = False
+    sessions.core_assignment = None
+    managed = bool(record and (record.assignment or '').startswith('core:'))
+    if managed or (canary.core is not None and not had):
+        sessions.core = core_rollout.choose(sessions, canary, record)
+        if sessions.core or not managed:
+            return sessions.core
+        # A stopped message goes in with the next input. Do not lose it by
+        # taking the door away; defer withdrawal until the next quiet boundary.
+        try:
+            if alive(sessions):
+                raise DoorClosed('the previous run is still ending')
+            back_to_today(sessions.session_id, state_db, cwd=sessions.config.vault_path, automatic=True)
+        except DoorClosed as exc:
+            logger.info('Core withdrawal deferred: %s', exc)
+            if not had or not os.access(had, os.X_OK):
+                raise
+            sessions.core = had
+        return sessions.core
     sessions.core = had if had and os.access(had, os.X_OK) else None
     if core_door.is_core_binary(canary.cli_path) or had and not sessions.core:
         path = sessions._build_options(only_looks=True).cli_path
@@ -130,22 +149,33 @@ def nothing_resumes() -> None:
         logger.exception("[core] turns couldn't be stopped before the restart")
 
 
-def back_to_today(session: str, state_db: Path | None = None) -> list[str]:
-    """One conversation goes back to today's binary, for good. Gives back the texts that it never read.
-    An agent that the canary file names has to be taken out of it first, or it's on the core again at once."""
+def back_to_today(session: str, state_db: Path | None = None, *, cwd: Path | None = None,
+                  automatic: bool = False) -> list[str]:
+    """Withdraw at the current leaf. A fork before its first turn has no door row yet."""
     from obs_agent import cli_runtime
 
     db = cli_runtime.runtime_db_path(state_db)
     record = cli_runtime.get_record(db, session)
     if record is None or not core_door.is_core_binary(record.cli_path):
         raise DoorClosed(f"{session} isn't on the core")
-    with door()._lock:
-        found = door().step(lambda d: d.execute(core_door._FIND.replace("path = ?1", "path LIKE ?1"),
-                                                (f"%/{session}.jsonl", session)).fetchone(), write=False)
-        if found is None:
-            raise DoorClosed(f"the door doesn't know {session}")
-        unread = door().give_up(found["id"])
-    cli_runtime.put_record(db, session, cli_runtime.BUNDLED_RUNTIME, None, reason="taken back from the core")
+    if cwd is None:
+        from obs_agent.config import OBSConfig
+        cwd = OBSConfig().vault_path
+    path = Door.path_of(cwd, session)
+    agent = door().agent(path) if door().exists() else None
+    unread = []
+    if agent:
+        if door().standing(agent).path != path:
+            raise DoorClosed('a newer session owns the door; follow it before withdrawing')
+        unread = door().give_up(agent, drained=automatic)
+    elif not automatic:
+        raise DoorClosed(f'the door does not know {session}')
+    # The outer pin is today's production obs-cli, not the SDK's bundled fallback.
+    canary = cli_runtime.load_canary(cli_runtime.canary_path(state_db))
+    old = canary.cli_path if canary.state == 'valid' and not core_door.is_core_binary(canary.cli_path) else None
+    runtime = cli_runtime.runtime_id_for_path(old, db_path=db) if old else cli_runtime.BUNDLED_RUNTIME
+    cli_runtime.put_record(db, session, runtime, old, reason='taken back from the core',
+                           assignment='percentage' if old else 'unselected', percentage=canary.percentage)
     return unread
 
 
@@ -248,6 +278,12 @@ class CoreRunner:
             await asyncio.to_thread(door().make, self._core)
         if not sessions.session_id:
             sessions.set_session_id(message_id("session", os.urandom(16).hex()))
+        if getattr(sessions, 'core_assignment', None):
+            from obs_agent import cli_runtime
+            db = cli_runtime.runtime_db_path(sessions.config.telegram_state_db_path)
+            record = await asyncio.to_thread(cli_runtime.get_record, db, sessions.session_id)
+            if not record or record.cli_path != self._core or record.assignment != sessions.core_assignment:
+                raise RuntimeError('core assignment not durable; refusing to leave input in an untracked door')
         path = Door.path_of(cwd, sessions.session_id)
         file = door().home / path
         if file.exists() and not core_door.is_core_file(file):
@@ -308,6 +344,7 @@ class CoreRunner:
         at: str | None = None
         to, noted, held, waits = 0, None, None, None
         late: dict[str, int] = {}
+        watch = core_rollout.Watch(self._sessions) if getattr(self._sessions, 'core_assignment', None) else None
         while True:
             try:
                 await self._leave()
@@ -335,6 +372,12 @@ class CoreRunner:
                     yield StatusEvent("status", f"waiting: {exc}")
                 await self._pause(2)
                 continue
+            if watch:
+                if new.rows or now.ended:
+                    await asyncio.to_thread(watch.rows, door().home, self._agent, now, new.rows)
+                if watch.stalled(now) or self._starts >= MOST_STARTS and not now.runs and now.open:
+                    await asyncio.to_thread(core_rollout.alarm, watch.path, 'no progress and no visible wait', self._agent)
+                    watch.reported = True
             ended = {e["id"]: e for e in now.ended}
             over: list[str] = []
             for file, start, row in new.rows:
@@ -376,7 +419,10 @@ class CoreRunner:
                 noted = held or (at, to)
                 await asyncio.to_thread(door().shown, self._agent, *noted, over)
             while not self._said.empty():
-                yield StatusEvent("status", self._said.get_nowait())
+                detail = self._said.get_nowait()
+                if watch and detail.removeprefix('waiting: ').strip():
+                    watch.waiting = True
+                yield StatusEvent("status", detail)
             if done:
                 break
             if not new.rows:

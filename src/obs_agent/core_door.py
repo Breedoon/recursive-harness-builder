@@ -314,7 +314,7 @@ class Door:
 
         self.step(work)
 
-    def give_up(self, agent: str) -> list[str]:
+    def give_up(self, agent: str, *, drained: bool = False) -> list[str]:
         """The agent goes back to today's binary: its rows are taken away, unless something is still open or
         waiting. Gives back what it never read, such as messages from before a stop."""
         def work(db: sqlite3.Connection) -> list[str]:
@@ -327,6 +327,12 @@ class Door:
                 raise DoorClosed(f"{agent} still has something to do; stop it or let it finish first")
             unread = [r["content"] for r in db.execute(
                 "SELECT content FROM message WHERE agent = ? AND read = 0 AND goes <> 'work' ORDER BY n", (agent,))]
+            # A stopped, unread message belongs to the next turn. Never export it to
+            # a console or discard it in an automatic switch. Test under the writer lock.
+            if drained and (unread or db.execute(
+                    'SELECT 1 FROM agent WHERE id=? AND (held IS NOT NULL OR go_on IS NOT NULL OR wake IS NOT NULL)',
+                    (agent,)).fetchone()):
+                raise DoorClosed(f'{agent} has unread input, a hold or scheduled work')
             db.execute("DELETE FROM message WHERE agent = ?", (agent,))
             db.execute("DELETE FROM agent WHERE id = ?", (agent,))
             return unread

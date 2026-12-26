@@ -171,6 +171,9 @@ class Canary:
     routes: frozenset[str] = frozenset({"claude"})
     existing_when_cold: bool = False  # move resumed bundled conversations at a cold turn (obs-90.9.18)
 
+    # This optional overlay never replaces cli_path: it is the way back. See core_rollout.
+    core: Any = None
+
     def draws_for(self, model: str | None) -> bool:
         """True when the percentage stage is in force for this model."""
         return bool(self.percentage > 0 and model and model.strip().lower() in self.models)
@@ -267,6 +270,7 @@ def load_canary(path: Path) -> Canary:
         models=frozenset(name.lower() for name in _names(data.get("models"))),
         routes=frozenset(name.lower() for name in _names(data.get("routes", ["claude"]))),
         existing_when_cold=cold_flag,
+        core=data.get("core"),
     )
 
 

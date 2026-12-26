@@ -62,7 +62,7 @@ from obs_agent.config import (
 from obs_agent import event_tap as _event_tap
 from obs_agent.events import StatusEvent
 from obs_agent.hooks import HookState
-from obs_agent import core_door, core_runner
+from obs_agent import core_door, core_rollout, core_runner
 from obs_agent.context_jsonl import find_session_jsonl, session_jsonl_has_conversation
 from obs_agent.jsonl_health import (
     JsonlSessionHealth,
@@ -14000,8 +14000,8 @@ class TelegramBot:
         # A cancelled/failed detached delivery can then retry without losing it.
         if takeover:
             self._restore_rechecks(takeover, saved_queue)
+        core = await asyncio.to_thread(core_runner.core_of, state.session_manager)
         state.pending_messages = []
-        core = core_runner.core_of(state.session_manager)
         runner = core_runner.CoreRunner(
             state.session_manager, state.hook_state, core=core, chat=state.route.chat_id,
             pending_messages=pending_messages, trigger=trigger_message, timer=triggered_schedule_id,
@@ -14261,6 +14261,10 @@ class TelegramBot:
         )
         _event_tap.emit_route("turn_start", self, state.route, state=state, trigger_message=trigger_message, schedule_id=triggered_schedule_id, text=user_text)
 
+        tracker = None
+        if getattr(state.session_manager, 'core_compare', False):
+            from obs_agent import core_metrics
+            tracker = await asyncio.to_thread(core_metrics.begin, state, bool(core))
         state.answer_pending = human_input_delivered
         state.inflight_user_text = user_text
         state.inflight_first_turn = not state.session_id
@@ -14376,6 +14380,11 @@ class TelegramBot:
                 trigger_status_ids.append(working_message_id)
             runner_events = runner.run(run_user_text)
             async for event in runner_events:
+                if tracker:
+                    if isinstance(event, StatusEvent) and event.type == 'status' and event.summary.startswith('waiting:'):
+                        tracker.wait()
+                    else:
+                        tracker.progress()
                 event_count += 1
                 if isinstance(event, ResponseEndEvent):
                     await flush_candidate(final=True)
@@ -14808,6 +14817,10 @@ class TelegramBot:
                                    "(SELECT 1 FROM telegram_callback_writes w WHERE w.id=telegram_callbacks.id)",
                                    [(key,) for key in submitted_callbacks])
             _store_remaining_pending()
+            if tracker:
+                status = 'stopped' if state.hook_state.interrupt_requested else (
+                    'error' if failed or not turn_settled else 'completed')
+                await asyncio.to_thread(tracker.finish, state, status)
             if state.active_runner is runner:
                 state.active_runner = None
             if state.hook_state.post_stop_messages:
@@ -16150,6 +16163,7 @@ class TelegramBot:
 
     async def _due_on_core(self) -> dict[str, str]:
         """What agents on the new core need from OBS, by session (obs-137.8). One look for all of them."""
+        await core_rollout.deliver(self._config.telegram_state_db_path)
         door = core_runner.door()
         try:
             if door.damaged():

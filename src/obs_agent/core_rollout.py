@@ -1,0 +1,302 @@
+"""An optional overlay on today's obs-cli pin (obs-137.11).
+
+Only new conversations draw. Forks, copies and restarts keep both the release and
+its original qualifying rule: changing the binary changes the cache prefix. A
+withdrawn rule drains at an idle boundary, never while the door owns input.
+No percentage under `core` ever selects a different provider or custom endpoint.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import re
+import sqlite3
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from obs_agent import cli_runtime as cli
+from obs_agent.core_door import is_core_binary
+
+log = logging.getLogger(__name__)
+
+
+def database(state=None):
+    return cli.runtime_db_path(state).with_name('core-rollout.sqlite3')
+
+
+@contextlib.contextmanager
+def store(path):
+    # Separate from both Telegram and the door: a fault in either must still be reportable.
+    with contextlib.closing(sqlite3.connect(path, timeout=5)) as db, db:
+        db.executescript('''
+            CREATE TABLE IF NOT EXISTS misses(id TEXT PRIMARY KEY, at REAL);
+            CREATE TABLE IF NOT EXISTS alarms(id INTEGER PRIMARY KEY, at REAL, reason TEXT,
+                session TEXT, stop INTEGER, sent INTEGER DEFAULT 0, cleared INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS previous(session TEXT PRIMARY KEY, model TEXT, at REAL, id TEXT, tokens INTEGER);
+        ''')
+        db.execute('BEGIN IMMEDIATE')
+        yield db
+
+
+def _alarm(db, reason, session, stop):
+    now = time.time()
+    if stop and db.execute('SELECT 1 FROM alarms WHERE stop AND NOT cleared').fetchone():
+        return
+    if not stop and db.execute('SELECT 1 FROM alarms WHERE reason=? AND at>?', (reason, now-3600)).fetchone():
+        return
+    db.execute('INSERT INTO alarms(at,reason,session,stop) VALUES(?,?,?,?)', (now, reason, session, stop))
+    log.warning('Core rollout: %s session=%s stop=%s', reason, session, stop)
+
+
+def alarm(path, reason, session='', *, stop=True):
+    with store(path) as db:
+        _alarm(db, reason, session, stop)
+
+
+def paused(path):
+    if not path.exists():
+        return False
+    with store(path) as db:
+        return bool(db.execute('SELECT 1 FROM alarms WHERE stop AND NOT cleared').fetchone())
+
+
+def _pending(path):
+    if not path.exists():
+        return []
+    with contextlib.closing(sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True)) as db:
+        rows = db.execute('SELECT id,at,reason,session,stop FROM alarms WHERE NOT sent ORDER BY id LIMIT 8').fetchall()
+    if not rows:
+        return []
+    routes = json.loads(Path(os.environ.get('OBS_ALERT_ROUTES', '/workspace/runtime/state/alert-routes.json')).read_bytes())
+    owners = routes.get('routes', {})
+    owner = owners.get('core-rollout') or owners.get('cache-health') or routes['trunk']
+    return [(owner, *row) for row in rows]
+
+
+def _sent(path, n):
+    with store(path) as db:
+        db.execute('UPDATE alarms SET sent=1 WHERE id=?', (n,))
+
+
+async def deliver(state):
+    # The daemon owns inbox locks. A hook process only leaves an alarm here;
+    # a crash after the inbox write is harmless thanks to the delivery id.
+    from obs_agent.tools import append_inbox_entry_once
+    path = database(state)
+    try:
+        for owner, n, at, reason, session, stop in await asyncio.to_thread(_pending, path):
+            summary = 'Core rollout stopped' if stop else 'Core rollout warning'
+            detail = 'New conversations use the previous binary. ' if stop else ''
+            await append_inbox_entry_once(owner['team'], owner['agent'], {
+                'from': 'OBS', 'summary': summary, 'read': False,
+                'text': f'{summary}: {reason}. {detail}Session: {session or "n/a"}. See Moving agents, alarm {n}.',
+                'timestamp': datetime.fromtimestamp(at, timezone.utc).isoformat(),
+            }, delivery_id=f'core-rollout:{at}:{n}')
+            await asyncio.to_thread(_sent, path, n)
+    except Exception:
+        log.exception('Could not deliver core rollout alarm; will retry')
+
+
+def _rule(pin, family, agent, team, prior):
+    if not isinstance(pin, dict) or set(pin) - {'release', 'routes', 'agents', 'teams', 'percentage', 'exclude_agents', 'exclude_teams'}:
+        raise ValueError('unknown core pin field')
+    for key in ('routes', 'agents', 'teams', 'exclude_agents', 'exclude_teams'):
+        names = pin.get(key, [])
+        if not isinstance(names, list) or not all(isinstance(n, str) and n.strip() for n in names):
+            raise ValueError('bad core selector')
+    pct = pin.get('percentage', 0)
+    if type(pct) not in (int, float) or not 0 <= pct <= 100 or not re.fullmatch('[a-f0-9]{7,40}', str(pin.get('release', ''))):
+        raise ValueError('bad core release or percentage')
+    if not set(pin.get('routes', [])) <= {'gpt', 'claude', 'local'}:
+        raise ValueError('bad family')
+    if not family or family not in pin.get('routes', []) or agent in pin.get('exclude_agents', []) or team in pin.get('exclude_teams', []):
+        return None
+    if prior:
+        # Do not let a percentage silently re-enrol a withdrawn named cohort.
+        kind, _, key = prior.removeprefix('core:').partition(':')
+        if kind == 'draw':
+            return prior if pct else None
+        return prior if kind in ('agents', 'teams') and key in pin.get(kind, []) else None
+    if agent in pin.get('agents', []):
+        return 'core:agents:' + agent
+    if team in pin.get('teams', []):
+        return 'core:teams:' + team
+    if pct and cli._draw(pct):
+        return 'core:draw'
+    return None
+
+
+def choose(sessions, canary, record):
+    """Called in a worker thread once before a run. Return the path or None to drain/use today."""
+    from obs_agent.config import resolve_model_context
+    from obs_agent.session import _is_cache_proxy_url
+    from obs_agent.cache_proxy_lifecycle import should_use_proxy
+    config = sessions.config
+    state = config.telegram_state_db_path
+    path = database(state)
+    sid = sessions.session_id
+    env = sessions.sdk_env_overrides
+    agent = env.get('CLAUDE_CODE_AGENT_NAME', '').strip()
+    team = env.get('CLAUDE_CODE_TEAM_NAME', '').strip()
+    prior = record.assignment if record and (record.assignment or '').startswith('core:') else None
+    model = resolve_model_context(sessions.effective_model).model
+    family = model.split('-', 1)[0]
+    sessions.core_compare = bool(canary.core or prior)
+    sessions.core_assignment = prior
+    if sid and not prior:  # no cold draws, including forks of today's chats
+        return None
+    if canary.core is None or is_core_binary(canary.cli_path):
+        return None
+    if any(k in env for k in ('CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', 'OBS_CLI_PROXY_BASE_URL', 'OBS_CORE_ADDRESS')):
+        return None
+    base = env.get('ANTHROPIC_BASE_URL')
+    if base and not _is_cache_proxy_url(base, config.cache_proxy_port):
+        return None
+    if not base and not should_use_proxy(cache_proxy_enabled=config.cache_proxy_enabled):
+        return None
+    try:
+        rule = _rule(canary.core, family, agent, team, prior)
+        if not rule or paused(path):
+            return None
+        binary = record.cli_path if prior else str(Path(cli.RELEASES_ROOT) / ('core-' + canary.core['release']) / 'obs-cli')
+        if not binary or not cli.is_release_path(binary) or not is_core_binary(binary) or not os.access(binary, os.X_OK):
+            raise ValueError('core release unavailable')
+        from obs_agent.core_guards import ready
+        folder = Path(binary).parent
+        ok, why = ready(folder / 'hooks', config.vault_path / '.claude/settings.json', folder / 'programs/guards.py')
+        if not ok:
+            log.error('Guard preflight failed: %s', why)
+            alarm(path, 'required guard unavailable', sid or '', stop=False)
+            return None
+        if not cli.mark_used(binary, state):
+            raise ValueError('cannot persist core binary')
+    except Exception as exc:
+        log.warning('Core admission failed: %s', type(exc).__name__)
+        alarm(path, 'core admission or guard preflight failed', sid or '', stop=False)
+        return None
+    sessions.core_assignment = rule
+    sessions._pending_cli_runtime = cli.Selection(
+        cli.runtime_id_for_path(binary, db_path=cli.runtime_db_path(state)), binary, True,
+        'core rollout', rule, canary.core.get('percentage', 0), agent, team)
+    return binary
+
+
+def configure(sessions, options):
+    cfg = sessions.config
+    model = options.model.split('[', 1)[0]
+    folder = Path(sessions.core).parent
+    options.env.update(OBS_CORE_HOOKS=str(folder / 'hooks'),
+                       OBS_CORE_GUARDS_PROGRAM=str(folder / 'programs/guards.py'),
+                       OBS_CORE_GUARDS_SETTINGS=str(cfg.vault_path / '.claude/settings.json'),
+                       OBS_CORE_ROLLOUT_DB=str(database(cfg.telegram_state_db_path)),
+                       OBS_CORE_RESPONSES_MODELS=model if model.startswith('gpt-') else '',
+                       OBS_CLI_PROXY_BASE_URL=cfg.cli_proxy_base_url,
+                       OBS_CLI_PROXY_API_KEY=cfg.cli_proxy_api_key)
+
+
+def observe(path, session, rows):
+    """Use actual finalized usage, not the current prompt as the denominator.
+
+    GPT has no guaranteed hit. Count only large losses of an already warm prefix,
+    never the first request, an expired cache, a cut, missing usage, or a duplicate.
+    """
+    with store(path) as db:
+        now = time.time()
+        for row in rows:
+            msg = row.get('message') or {}
+            usage = msg.get('usage') or {}
+            model, mid = msg.get('model', ''), msg.get('id')
+            if not mid or not model.startswith(('gpt-', 'claude-')) or 'cache_read_input_tokens' not in usage:
+                continue
+            read = usage['cache_read_input_tokens']
+            total = read + (usage.get('input_tokens') or 0) + (usage.get('cache_creation_input_tokens') or 0)
+            at = datetime.fromisoformat(row['timestamp'].replace('Z', '+00:00')).timestamp()
+            prev = db.execute('SELECT model,at,id,tokens FROM previous WHERE session=?', (session,)).fetchone()
+            if not total or (prev and (at < prev[1] or mid == prev[2])):
+                continue
+            db.execute('INSERT OR REPLACE INTO previous VALUES(?,?,?,?,?)', (session, model, at, mid, total))
+            window = 300 if model.startswith('gpt-') else 270 if 'haiku' in model else 3300
+            if not prev or prev[0] != model or at-prev[1] >= window or not now-3600 < at <= now+5:
+                continue
+            known = prev[3]
+            if total < .9 * known or known-read <= max(10000, .05 * known):
+                continue
+            db.execute('INSERT OR IGNORE INTO misses VALUES(?,?)', (mid, at))
+            if db.execute('SELECT count(*) FROM misses WHERE at>?', (now-3600,)).fetchone()[0] >= 3:
+                _alarm(db, 'three warm cache failures within one hour', session, True)
+
+
+class Watch:
+    """Follow the same durable rows as the UI; do not infer delivery from an SDK write."""
+
+    def __init__(self, sessions):
+        self.path = database(sessions.config.telegram_state_db_path)
+        self.seen = set()
+        self.waiting = False
+        self.since = time.monotonic()
+        self.reported = False
+
+    def rows(self, home, agent, standing, batch):
+        usage = {}
+        for file, _, row in batch:
+            kind = row.get('type')
+            if kind == 'user':
+                self.seen.add(row.get('uuid'))
+            if kind == 'assistant':
+                usage.setdefault(Path(file).stem, []).append(row)
+            if kind == 'obs-alert':
+                alarm(self.path, 'core hook reported a fault' if row.get('hook') else 'core reported a fault',
+                      Path(file).stem, stop=False)
+            if kind in ('obs-state', 'obs-tool', 'user', 'assistant', 'obs-request', 'obs-turn'):
+                self.waiting = row.get('state') == 'waiting' and bool(row.get('why'))
+                self.since = time.monotonic()
+        for session, rows in usage.items():
+            observe(self.path, session, rows)
+        # The file precedes read=1. A resumed observer may start *after* the
+        # input, so recheck the original chain before reporting a missing row.
+        missing = {e['id'] for e in standing.ended if e['read'] and e['goes'] != 'work'
+                   and e['how'] != 'dropped'} - self.seen
+        if missing:
+            file = (home / standing.path).with_name(agent + '.jsonl')
+            visited = set()
+            while missing and file.is_file() and file not in visited:
+                visited.add(file)
+                next_file = None
+                with file.open('rb') as stream:
+                    for line in stream:
+                        if not line.startswith(b'{') or not line.endswith(b'\n'):
+                            break
+                        row = json.loads(line)
+                        if row.get('type') == 'user':
+                            missing.discard(row.get('uuid'))
+                        elif row.get('type') == 'obs-state' and row.get('in'):
+                            next_file = file.with_name(row['in'] + '.jsonl')
+                if next_file is None:
+                    break
+                file = next_file
+            if missing:
+                alarm(self.path, 'door marked an input read but no corresponding conversation row exists', agent)
+
+    def stalled(self, now):
+        # Longer than the core's longest silent stream timeout. Hook, hold
+        # and network waits already shown in chat are not unexplained stalls.
+        return now.open and not self.reported and not now.held and not self.waiting and time.monotonic()-self.since > 960
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['alert']:
+        # Never put hook-supplied text, tool arguments or credentials into the owner's inbox.
+        json.load(sys.stdin)
+        alarm(Path(os.environ['OBS_CORE_ROLLOUT_DB']), 'core hook reported a fault', stop=False)
+    elif len(sys.argv) == 3 and sys.argv[1] == 'rearm':
+        with store(database()) as db:
+            if not db.execute('UPDATE alarms SET cleared=1 WHERE id=? AND stop AND sent AND NOT cleared', (int(sys.argv[2]),)).rowcount:
+                sys.exit('No such delivered, outstanding stop')
+            db.execute('DELETE FROM misses')
+    else:
+        sys.exit('usage: python -m obs_agent.core_rollout alert | rearm ALARM_NUMBER')
