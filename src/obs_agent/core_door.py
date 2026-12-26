@@ -31,6 +31,10 @@ STOPPED = "its turn was stopped, so nothing new begins from there"
 _IDS = uuid.UUID("0b5c0de0-137d-4000-8000-000000000001")
 
 
+class Superseded(RuntimeError):
+    """Another dispatcher took the input and owns the route's session."""
+
+
 class Withdrawn(RuntimeError):
     """The previous program now owns the session. Re-route the uncommitted batch."""
 
@@ -299,7 +303,7 @@ class Door:
         return row["id"] if row else None
 
     def put(self, agent: str, messages: list[Message], also=None, path=None, turn=None, *, telegram=None,
-            route: tuple[str, int, int] | None = None, owner: str | None = None) -> set[str]:
+            route: tuple[str, int, int] | None = None, owner: str | None = None, switch: bool = False) -> set[str]:
         """A new agent, its first messages and the receipts all commit together. Copies start after the copied rows."""
         def work(db):
             orders, stopped, stale = {}, set(), set()
@@ -327,6 +331,19 @@ class Door:
                                    (bot, chat, max(orders.values()), max(orders.values())))
                 if any(r[0] not in leads for r in prior):
                     raise DoorClosed('an earlier input has not transferred yet')
+            if owner and route:
+                current = db.execute('SELECT a.id,a.path FROM obs_route r JOIN agent a ON a.id=r.agent '
+                                     'WHERE r.bot=? AND r.chat=? AND r.topic=?', route).fetchone()
+                # A timer or task can race another first launch, even onto a
+                # different session. Receipt identity belongs to its source.
+                for m in messages:
+                    if m.id not in (telegram or {}) and db.execute(
+                        'SELECT 1 FROM message WHERE id=? AND agent<>? UNION ALL SELECT 1 FROM retired WHERE id=?',
+                        (m.id, agent, m.id)).fetchone():
+                        stale.add(m.id)
+                if messages and (all(m.id in stale for m in messages) or
+                                 (current and current[0] != agent and not switch)):
+                    raise Superseded(Path(current[1]).stem if current else None, stale)
             if messages and all(m.id in stale for m in messages):
                 return set()
             if path is not None:
@@ -348,7 +365,7 @@ class Door:
             self._put(db, agent, batch, also, stopped=stopped)
             if orders:
                 from obs_agent.update_table import mark_done
-                mark_done(db, bot, chat, leads, 'in_door')
+                mark_done(db, bot, chat, leads, 'in_door', owner=owner)
             if route is not None:
                 db.execute('INSERT OR REPLACE INTO obs_route VALUES(?,?,?,?)', (*route, agent))
             self._list(agent, batch)

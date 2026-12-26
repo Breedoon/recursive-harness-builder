@@ -139,6 +139,7 @@ class PersistedTopicSchedule:
     retry_delay_seconds: int
     retry_attempt_count: int
     prompt_file: str | None = None
+    generation: str = ''
 
 
 @dataclass(frozen=True)
@@ -420,6 +421,7 @@ class TelegramStateStore:
             column="retry_attempt_count",
             declaration="INTEGER NOT NULL DEFAULT 0",
         )
+        self._ensure_column_exists(table='topic_schedule', column='generation', declaration="TEXT NOT NULL DEFAULT ''")
         # vault-wlh: a schedule may carry a prompt file read at every fire.
         self._ensure_column_exists(
             table="topic_schedule",
@@ -739,7 +741,7 @@ class TelegramStateStore:
                 max_retry_attempts,
                 retry_delay_seconds,
                 retry_attempt_count,
-                prompt_file
+                prompt_file, generation
             FROM topic_schedule
             ORDER BY updated_at ASC
             """
@@ -960,6 +962,7 @@ class TelegramStateStore:
                 retry_delay_seconds=max(int(row["retry_delay_seconds"] or 30), 1),
                 retry_attempt_count=max(int(row["retry_attempt_count"] or 0), 0),
                 prompt_file=str(row["prompt_file"]) if row["prompt_file"] else None,
+                generation=row['generation'],
             )
             for row in schedule_rows
             if row["schedule_id"] and (row["prompt"] or row["prompt_file"])
@@ -1549,6 +1552,7 @@ class TelegramStateStore:
         retry_delay_seconds: int,
         retry_attempt_count: int,
         prompt_file: str | None = None,
+        generation: str = '',
     ) -> None:
         conn = self._require_conn()
         now = time.time()
@@ -1580,9 +1584,9 @@ class TelegramStateStore:
                 max_retry_attempts,
                 retry_delay_seconds,
                 retry_attempt_count,
-                prompt_file,
+                prompt_file, generation,
                 updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(schedule_id) DO UPDATE SET
                 route_key=excluded.route_key,
                 chat_id=excluded.chat_id,
@@ -1609,6 +1613,7 @@ class TelegramStateStore:
                 retry_delay_seconds=excluded.retry_delay_seconds,
                 retry_attempt_count=excluded.retry_attempt_count,
                 prompt_file=excluded.prompt_file,
+                generation=excluded.generation,
                 updated_at=excluded.updated_at
             """,
             (
@@ -1637,7 +1642,7 @@ class TelegramStateStore:
                 max(int(max_retry_attempts), 0),
                 max(int(retry_delay_seconds), 1),
                 max(int(retry_attempt_count), 0),
-                prompt_file,
+                prompt_file, generation,
                 now,
             ),
         )

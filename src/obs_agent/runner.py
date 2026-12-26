@@ -114,6 +114,7 @@ class TurnEndEvent:
     has_text: bool = False
     is_error: bool = False
     error_text: str | None = None
+    error_key: str | None = None
 
 
 @dataclass

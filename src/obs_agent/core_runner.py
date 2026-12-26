@@ -334,6 +334,10 @@ class CoreRunner:
 
     @property
     def remaining_pending(self) -> list[QueuedMessage]:
+        # Timers and task generations have their own durable source. The
+        # transient decorated prompt is not a second, anonymous queue entry.
+        if self._source_id:
+            return [item for item in self._pending if item is not self._trigger]
         return self._pending
 
     async def prepare(self) -> None:
@@ -539,9 +543,17 @@ class CoreRunner:
             self._trigger = self._trigger or QueuedMessage(text=text)
             self._pending.append(self._trigger)
         self._pending.extend(_drain_queue(self._hooks.message_queue))
-        group, rest = first_routing_group(self._pending)
-        if not group or (text is None and group[0].reply_to_message_id is not None):
-            # A reply may go on from an earlier place. Whoever calls us decides that, after this run.
+        # A stopped prefix cannot start a turn of its own. Carry it into
+        # the very same branch as the message that revives this topic.
+        prefix = 0
+        while prefix < len(self._pending) and self._pending[prefix].stopped:
+            prefix += 1
+        group, rest = first_routing_group(self._pending[prefix:])
+        switch = bool(group and group[0].reply_to_message_id is not None)
+        if text is None and switch:
+            return  # the next run chooses that branch
+        group = self._pending[:prefix] + group
+        if not group:
             return
         messages, sources = [], {}
         for item in group:
@@ -562,7 +574,11 @@ class CoreRunner:
         messages[0].first = self._first
         try:
             accepted = await asyncio.to_thread(door().put, self._agent, messages, path=self._new_path,
-                                               turn=self._caller, telegram=sources, route=self._route, owner=self._owner)
+                                               turn=self._caller, telegram=sources, route=self._route, owner=self._owner,
+                                               switch=switch)
+        except core_door.Superseded as exc:
+            self._pending = [item for m, item in zip(messages, group) if m.id not in exc.args[1]] + rest
+            raise
         except core_door.Refused:
             self._sessions.launched_by = None
             raise
@@ -572,6 +588,8 @@ class CoreRunner:
         if accepted:
             self._caller = self._new_path = self._sessions.launched_by = None
         self._pending, self._first, self.note = rest, None, ""
+        if accepted and getattr(self, 'on_accepted', None):
+            self.on_accepted(group)
 
     async def _pause(self, seconds: float) -> None:
         """Or until OBS gets another message for this agent."""
@@ -663,7 +681,8 @@ class CoreRunner:
         hows = {e["how"] for e in ended if e["goes"] != "work"}
         why = next((e["why"] for e in ended if e["why"]), None)
         if "failed" in hows:
-            yield TurnEndEvent(jsonl_uuid=None, message_role=None, has_text=False, is_error=True,
+            failed_id = next(e['id'] for e in ended if e['goes'] != 'work' and e['how'] == 'failed')
+            yield TurnEndEvent(is_error=True, error_key=f'error:{self._agent}:{failed_id}',
                                error_text=f"error: {why or 'the turn failed'}")
         if "nothing" in hows:
             yield StatusEvent("status", "it ended without a text")

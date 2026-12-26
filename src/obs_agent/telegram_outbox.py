@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import html
 import logging
 import re
@@ -58,6 +59,9 @@ class Outbox:
     def __init__(self, store, route_type, acknowledge, topic_lost, senders, interval):
         self.store = store
         self.db = store._require_conn()
+        # One byte per sequence, never written. The kernel releases this
+        # process's locks on exit, even if a send task never gets a finally.
+        self._send_locks = open(f'{store._db_path}.send-locks', 'a+b')
         self.route_type = route_type
         self.acknowledge = acknowledge
         self.topic_lost = topic_lost
@@ -934,8 +938,23 @@ class Outbox:
         seq = row['seq']
         charged = False
         anchor = None
-        probe = lost = False
+        probe = lost = locked = False
         try:
+            # Dispatch is only a hint. Serialize a ticket across overlapping
+            # daemons without holding a SQLite transaction over Telegram I/O.
+            try:
+                fcntl.lockf(self._send_locks, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, seq)
+            except BlockingIOError:
+                await asyncio.sleep(0.1)
+                return
+            locked = True
+            current = self.db.execute('SELECT * FROM telegram_outbox WHERE seq=?', (seq,)).fetchone()
+            if not current or current['sent'] is not None or current['failed'] is not None:
+                self.receipts.pop(seq, None)
+                return
+            if current['due'] > time.time() or current['tried'] != row['tried']:
+                return
+            row = current
             reply = self.resolve(route, row['reply'])
             message_id, author = self.receipts.get(seq, (row['confirmed'], row['receipt_sender']))
             if message_id is None:
@@ -1092,6 +1111,8 @@ class Outbox:
                 self.flood(sender, delay)
             self._retry(row, exc, delay)
         finally:
+            if locked:
+                fcntl.lockf(self._send_locks, fcntl.LOCK_UN, 1, seq)
             self.priority_calls.pop(route, None)
             if charged:
                 self.inflight[sender] -= 1

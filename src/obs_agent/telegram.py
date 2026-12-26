@@ -790,6 +790,7 @@ class _TopicScheduleRecord:
     max_retry_attempts: int = 0
     retry_delay_seconds: int = 30
     retry_attempt_count: int = 0
+    generation: str = field(default_factory=lambda: uuid.uuid4().hex)
     # vault-wlh: path (vault-relative, absolute or ~) whose content is read at
     # every fire and appended after ``prompt``; None = inline prompt only.
     prompt_file: str | None = None
@@ -1020,7 +1021,8 @@ class FragmentBuffer:
 
         full_text = "\n\n".join(pending.segments)
         if pending.update is not None and self._on_joined is not None:
-            self._on_joined(pending.update, pending.message_ids)
+            if self._on_joined(pending.update, pending.message_ids) is False:
+                return
         if pending.update is not None and pending.context is not None:
             try:
                 await self._on_complete(
@@ -2616,6 +2618,7 @@ class TelegramBot:
                 retry_delay_seconds=entry.retry_delay_seconds,
                 retry_attempt_count=entry.retry_attempt_count,
                 prompt_file=entry.prompt_file,
+                generation=entry.generation,
             )
             if record.last_error and record.last_error.startswith(_SCHEDULE_IN_PROGRESS_PREFIX):
                 # ops-29: the previous process died mid-run; this fire is still due and re-fires.
@@ -3765,6 +3768,23 @@ class TelegramBot:
             for item in entry.queued
             if item.telegram_message_id is not None
         }
+        if self._update_table and _updates.delivering() and self._resume_brings:
+            # The snapshot may carry a later reply but not the message still
+            # in preflight. Only a contiguous prefix may outrun raw replay.
+            gaps, replay = set(), set()
+            for row in self._update_table.open_rows():
+                route_key = row['chat'], row['topic']
+                source = row['chat'], row['lead']
+                if row['why'] not in ('routed', 'transcribing', 'normalizing'):
+                    continue
+                if source not in self._resume_brings:
+                    gaps.add(route_key)
+                elif route_key in gaps:
+                    replay.add(source)
+            self._resume_brings.difference_update(replay)
+            for entry in [*marker.entries, *marker.kept]:
+                entry.queued[:] = [item for item in entry.queued
+                                   if (entry.chat_id, item.telegram_message_id) not in replay]
         self._restart_kind = kind
         self._restore_callback_delivery(marker)
         # Only surviving turns inherit focus. A /priority acknowledged after
@@ -3940,10 +3960,10 @@ class TelegramBot:
             state.hook_state.enqueue(notice)
         for task_id, row in finishing.items():
             record = self._fork_tasks_by_id.get(task_id)
-            if record is None or record.terminal_request:
+            if record is None or record.terminal_request not in (None, 'stopped'):
                 db.execute("DELETE FROM telegram_finishing WHERE task=?", (task_id,))
                 continue
-            record.status = "failed" if row["failed"] else "completed"
+            record.status = record.terminal_request or ("failed" if row["failed"] else "completed")
             record.completed_at = row["completed"]
             record.result_text, record.error = row["result"], row["error"]
             record.child_completion_message_id = row["child_anchor"]
@@ -6080,6 +6100,7 @@ class TelegramBot:
             retry_delay_seconds=record.retry_delay_seconds,
             retry_attempt_count=record.retry_attempt_count,
             prompt_file=record.prompt_file,
+            generation=record.generation,
         )
 
     def _ensure_topic_schedule_owner(self, record: _TopicScheduleRecord, *, inherited_from=None):
@@ -6570,6 +6591,9 @@ class TelegramBot:
                 continue
             if record.trigger_kind != "interval" or record.interval_seconds is None:
                 continue
+            if record.last_error and record.last_error.startswith((_SCHEDULE_IN_PROGRESS_PREFIX,
+                                                                    _SCHEDULE_INTERRUPTED_PREFIX)):
+                continue  # preserve this occurrence through a crash resume
             if (
                 record.reset_session
                 and record.max_runs == 1
@@ -6653,6 +6677,7 @@ class TelegramBot:
             self._route_credit_limit_until[record.route] = rearm
         else:
             rearm = route_hold
+        record.generation = self._schedule_message_id(record)
         record.retry_attempt_count = 0
         record.last_error = (
             f"credit limit; fire not counted; retry at {self._schedule_iso_timestamp(rearm)}: "
@@ -6720,10 +6745,10 @@ class TelegramBot:
 
     @staticmethod
     def _schedule_message_id(record: _TopicScheduleRecord) -> str:
-        # last_run_at is persisted before submission. A real retry has a new
-        # start, but replay of a crashed attempt keeps the same source id.
+        # Inactivity, restart and clock changes can all move the due time of
+        # the same occurrence. Only a genuine retry or new run gets a new id.
         return core_door.message_id('timer', record.route.chat_id, record.route.thread_id,
-                                    record.schedule_id, record.run_count, record.last_run_at)
+                                    record.schedule_id, record.generation, record.run_count, record.retry_attempt_count)
 
     def _advance_schedule(self, record, now_after, success):
         if success:
@@ -6872,9 +6897,8 @@ class TelegramBot:
             async with lock:
                 if state.busy:
                     return False
-                if record.last_error and record.last_error.startswith((_SCHEDULE_INTERRUPTED_PREFIX,
-                                                                        _SCHEDULE_IN_PROGRESS_PREFIX)):
-                    mid = self._schedule_message_id(record)
+                mid = self._schedule_message_id(record)
+                if self._update_table and _updates.delivering():
                     receipt = (await asyncio.to_thread(core_runner.door().receipts, [mid])).get(mid)
                     if receipt in ('open', 'waiting'):
                         return False  # The door, not a second fire, will finish this attempt.
@@ -6884,6 +6908,8 @@ class TelegramBot:
                 # vault-wlh: read the prompt file BEFORE any session reset, so an
                 # unreadable file fails this fire without discarding the session.
                 composed_schedule_prompt = self._compose_schedule_prompt(record)
+                if self._update_table and _updates.delivering():
+                    self._update_table.reserve(record.route.chat_id, record.route.thread_id, mid)
                 if record.reset_session:
                     # vault-b22t / obs-16: a reset ends the session, never the
                     # input queued for it; it becomes the fresh session's first
@@ -6903,7 +6929,7 @@ class TelegramBot:
                         route=record.route,
                         bot=bot,
                         text=self._schedule_trigger_line(record, now_ts=time.time()),
-                        disable_notification=True,
+                        disable_notification=True, key=f'trigger:{mid}',
                     )
                 except Exception:
                     logger.debug(
@@ -6940,7 +6966,7 @@ class TelegramBot:
                         bot=bot,
                         trigger_message=None,
                         triggered_schedule_id=record.schedule_id,
-                        source_id=self._schedule_message_id(record),
+                        source_id=mid,
                         suppress_completion_summary=True,
                     )
                     now_after = time.time()
@@ -8309,6 +8335,12 @@ class TelegramBot:
                 continue
             if record.terminal_request is None:
                 record.terminal_request = status
+                if record.status == 'launched':
+                    with self._state_store.transaction():
+                        self._persist_task_handle_record(record)
+                        self._state_store._require_conn().execute(
+                            'INSERT OR IGNORE INTO telegram_finishing VALUES(?,?,NULL,NULL,0,?,NULL,?)',
+                            (record.task_id, time.time(), int(record.emit_parent_callback), '[]'))
 
     def _clear_revived_task_stop(self, route: TelegramRoute) -> None:
         """vault-cik3a: a turn that starts unstopped revives a stopped agent.
@@ -10609,9 +10641,10 @@ class TelegramBot:
         reply_to_message_id: int | None = None,
         priority: int = _PRIORITY_SYSTEM,
         max_attempts: int | None = None,
+        key: str | None = None,
     ):
         tickets = await self._send_html(
-            route=route, bot=bot, html_text=self._format_system_html(text), system=True,
+            route=route, bot=bot, html_text=self._format_system_html(text), system=True, key=key,
             disable_notification=disable_notification, reply_to_message_id=reply_to_message_id,
         )
         return tickets[0] if tickets else None
@@ -11031,6 +11064,8 @@ class TelegramBot:
         self._pending_inbound_message_ids_by_route.pop(state.route, None)
         self._unbind_route_sessions(state.route)
         await state.session_manager.async_reset()
+        if self._update_table and _updates.delivering():
+            self._update_table.reset_route(state.route.chat_id, state.route.thread_id)
         state.pending_messages.clear()
         state.held_notices.clear()
         state.child_held_notices.clear()
@@ -11691,10 +11726,11 @@ class TelegramBot:
         if self._update_table is not None:
             self._update_table.stop(chat=chat_id, topic=topic, before=before)
 
-    def _updates_joined(self, first: Update, message_ids: list[int]) -> None:
-        if self._update_table is not None and len(message_ids) > 1:
-            message = first.effective_message
-            self._update_table.group(message.chat_id, message.message_id, message_ids)
+    def _updates_joined(self, first: Update, message_ids: list[int]) -> bool:
+        if self._update_table is None or len(message_ids) < 2:
+            return True
+        message = first.effective_message
+        return self._update_table.group(message.chat_id, message.message_id, message_ids) or not _updates.delivering()
 
     def _same_side_of_stop(self, first: Update, following: Update) -> bool:
         """Parts from before and after a /stop never become one message."""
@@ -12036,21 +12072,13 @@ class TelegramBot:
             if isinstance(status_id, int):
                 receipt_message_ids.append(status_id)
 
-        try:
+        async def normalize():
             if message.voice is not None:
-                normalized = await self._normalize_voice(
-                    update, context, report_transcription_progress,
-                )
-            else:
-                normalized = await self._normalizer.normalize_update(update)
-        except BaseException as exc:
-            pending_ids.discard(message.message_id)
-            if not pending_ids and not (state and state.busy):
-                self._outbox.finish(route)
-            if isinstance(exc, Exception):
-                self._claimed_updates.discard(update_id)  # failed, not cut off: dealt with
-            raise
-        if not normalized.agent_text.strip():
+                return await self._normalize_voice(update, context, report_transcription_progress)
+            return await self._normalizer.normalize_update(update)
+
+        normalized = await self._normalize_admitted(update, context, normalize)
+        if normalized is None or not normalized.agent_text.strip():
             self._updates_done(message.chat_id, [message.message_id], "empty")
             pending_ids.discard(message.message_id)
             if not pending_ids and not (state and state.busy):
@@ -12065,6 +12093,27 @@ class TelegramBot:
             pre_sent_status_message_ids=receipt_message_ids,
             user_warnings=normalized.user_warnings,
         )
+
+    async def _normalize_admitted(self, update, context, normalize):
+        # Never settle a failed normalization as handled or strand the next
+        # text behind it. The raw group remains recoverable through the retry.
+        try:
+            return await normalize()
+        except Exception:
+            logger.warning('Retrying media normalization id=%s', update.update_id, exc_info=True)
+        await asyncio.sleep(1)
+        try:
+            return await normalize()
+        except Exception:
+            logger.exception('Media normalization failed id=%s', update.update_id)
+            message = update.effective_message
+            await self._send_system_message(
+                route=self._route_for_message(message), bot=context.bot,
+                text='Media error: I could not read this message. Please send it again.',
+                disable_notification=False, reply_to_message_id=message.message_id,
+                key=f'media-error:{message.chat_id}:{message.message_id}',
+            )
+            return None
 
     async def _normalize_voice(
         self, update: Update, context: Any, progress: Callable[[str], Awaitable[None]],
@@ -13897,6 +13946,7 @@ class TelegramBot:
         turn_items: list[TextEvent | StatusEvent],
         jsonl_uuid: str | None = None,
         members: tuple[str, ...] = (),
+        error_key: str | None = None,
         deferred_bindings: list[tuple[int, str, str]] | None = None,
         notify_tag=None,
         tag_sent=None,
@@ -13937,7 +13987,7 @@ class TelegramBot:
         binding = (state.session_id, jsonl_uuid, 'assistant') if state.session_id and jsonl_uuid else None
         # A row of an agent on the core has one place in the outbox, also when it's read again (obs-137.8).
         key = f"{state.route.chat_id}:{state.route.thread_id}:{jsonl_uuid}" if (
-            jsonl_uuid and getattr(state.active_runner, "core", False)) else None
+            jsonl_uuid and getattr(state.active_runner, "core", False)) else error_key
         logger.info(
             "[flush_turn] enqueue %d chars (%d items) route=%s",
             len(html_text), len(turn_items), state.route,
@@ -14057,10 +14107,15 @@ class TelegramBot:
 
         if fork_turn_task_id and not _maint.is_resume_note(user_text):
             record = self._fork_tasks_by_id[fork_turn_task_id]
-            source_id = core_door.message_id('launch', fork_turn_task_id, record.launch_parent_message_id,
-                                             record.launch_child_message_id)
+            # The child's visible notice changes on restart, its parent
+            # generation does not. Reuse that generation across every resume.
+            source_id = core_door.message_id('launch', fork_turn_task_id, record.launch_parent_message_id)
         starts = []
         if self._update_table and _updates.delivering():
+            if trigger_message and (trigger_message.telegram_message_id or 0) > 0:
+                current = self._update_table.current_session(state.route.chat_id, state.route.thread_id)
+                if current and current != state.session_id:
+                    await self._activate_route_session(state, current)
             starts = [core_runner.as_message(item, state.route.chat_id).id for item in pending_messages
                       if item.callback_id or item.inbox_key]
             if source_id:
@@ -14077,7 +14132,7 @@ class TelegramBot:
             if trigger_message is not None:
                 self._updates_done(state.route.chat_id, [trigger_message.telegram_message_id], "refused")
             self._outbox.finish(state.route)
-            _, state.pending_messages = first_routing_group(pending_messages)
+            state.pending_messages = [q for q in pending_messages if q is not trigger_message]
             return _RunOutcome(assistant_text="")
         logger.info(
             "[run_and_send] preflight route=%s session_id=%s trigger_message_id=%s schedule_id=%s pending=%d msg=%.80s",
@@ -14126,7 +14181,21 @@ class TelegramBot:
         # A cancelled/failed detached delivery can then retry without losing it.
         if takeover:
             self._restore_rechecks(takeover, saved_queue)
-        core = await asyncio.to_thread(core_runner.core_of, state.session_manager)
+        try:
+            core = await asyncio.to_thread(core_runner.core_of, state.session_manager)
+        except core_door.DoorClosed as exc:
+            # No runner owns the trigger yet. Put it back before the next
+            # queued arrival, for the regular per-route retry with backoff.
+            if trigger_message and (trigger_message.telegram_message_id or 0) > 0:
+                if not any(item is trigger_message for item in pending_messages):
+                    pending_messages.append(trigger_message)
+                state.pending_messages = pending_messages
+                self._refresh_crash_snapshot('preflight_wait')
+                if not quiet_error:
+                    await self._send_system_message(route=state.route, bot=bot, text=f'waiting: {exc}',
+                                                    disable_notification=True)
+                return _RunOutcome(assistant_text='', failed=True, error=str(exc))
+            raise
         if not core:
             for mid in starts:
                 self._update_table.release(mid)
@@ -14152,6 +14221,10 @@ class TelegramBot:
         state.active_runner = runner
         # obs-145: once the backend has a message, the table is done with it.
         def _on_accepted(items) -> None:
+            if core:
+                # Publish a new session only after its claim and inputs commit.
+                self._bind_state_session(state)
+                return
             ids = {item.telegram_message_id for item in items}
             if trigger_message is not None:
                 ids.add(trigger_message.telegram_message_id)
@@ -14431,7 +14504,7 @@ class TelegramBot:
                 await runner.prepare()
             else:
                 await state.session_manager.get_client()
-            self._bind_state_session(state)
+                self._bind_state_session(state)
             latest_session_bootstrap = None
             if state.pending_obs_bootstrap:
                 latest_session_bootstrap = find_latest_obs_bootstrap_for_session(
@@ -14646,7 +14719,7 @@ class TelegramBot:
                             if not reserved_schedule:
                                 await self._flush_turn(
                                     state=state, bot=bot, turn_items=[TextEvent(text=visible_error_text)],
-                                    deferred_bindings=deferred_bindings,
+                                    error_key=event.error_key, deferred_bindings=deferred_bindings,
                                     notify_tag=_notify_tag, tag_sent=_tag_sent,
                                     force_first_notification=True,
                                 )
@@ -14896,6 +14969,11 @@ class TelegramBot:
                 completion_sent = True
 
             turn_settled = True
+        except core_door.Superseded as exc:
+            # A replay won while this process was starting. Follow its actual
+            # session, not the provisional id that never got a door row.
+            await self._activate_route_session(state, exc.args[0])
+            completion_sent = True
         except core_door.Withdrawn:
             # The batch was never committed. The normal queue drain will
             # select today's runner, including if OBS restarts before then.
@@ -15567,10 +15645,13 @@ class TelegramBot:
                 str(first_message.media_group_id),
             )
             receipt_message_ids = self._media_group_receipt_ids.pop(media_group_key, [])
-        if first_message is not None:
-            self._updates_joined(updates[0], [item.effective_message.message_id for item in updates])
-        normalized = await self._normalizer.normalize_media_group(updates)
-        if not normalized.agent_text.strip():
+        if first_message is not None and not self._updates_joined(
+            updates[0], [item.effective_message.message_id for item in updates]
+        ):
+            return
+        normalized = await self._normalize_admitted(
+            updates[0], context, lambda: self._normalizer.normalize_media_group(updates))
+        if normalized is None or not normalized.agent_text.strip():
             if first_message is not None:
                 self._updates_done(first_message.chat_id, [first_message.message_id], "empty")
             logger.info("Skipping empty normalized Telegram media group")
@@ -15795,7 +15876,12 @@ class TelegramBot:
              record.task_id, int(hold), time.time()),
         )
         notice = QueuedMessage(text=payload, callback_id=key)
+        self._reserve_notice(parent_state.route, notice)
         return notice
+
+    def _reserve_notice(self, route, notice):
+        if self._update_table and _updates.delivering():
+            self._update_table.reserve(route.chat_id, route.thread_id, core_runner.as_message(notice, route.chat_id).id)
 
     def _enqueue_parent_notice(
         self, parent_state: TelegramSessionState, record: _ForkTaskRecord, payload: str
@@ -17624,6 +17710,7 @@ class TelegramBot:
                 team_name, agent_name, _norm(sender), _norm(summary), _norm(content), None,
             )),
         )
+        self._reserve_notice(state.route, notice)
         _event_tap.emit_route("inbox_delivered", self, state.route, state=state, team=team_name, agent_name=agent_name, sender=sender, mode="post_stop" if state.busy and state.hook_state.stop_requested_at is not None else "queued")
         if state.busy and state.hook_state.stop_requested_at is not None:
             # The stopped turn discards its leftover queue when it ends; keep
@@ -18706,6 +18793,12 @@ class TelegramBot:
         parent_state: TelegramSessionState,
         wake_reserved: bool = False,
     ) -> None:
+        record = self._fork_tasks_by_id[task_id]
+        if self._update_table and _updates.delivering() and not _maint.is_resume_note(record.prompt):
+            # Scheduling a child admits its launch, before cache warmup or
+            # waiting for a client slot. The same key survives either delay.
+            self._update_table.reserve(record.child_route.chat_id, record.child_route.thread_id,
+                                       core_door.message_id('launch', task_id, record.launch_parent_message_id))
         parent_state.active_fork_task_ids.add(task_id)
         started = False
 
