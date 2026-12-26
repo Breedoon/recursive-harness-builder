@@ -238,6 +238,25 @@ def test_planned_restart(lane):
     assert lane.read() == ["M1"] and lane.told().count("A1") == 1
 
 
+def test_return_during_an_old_tool(lane):
+    """Review 3: a returning OBS waits for the old process instead of starting one on every poll."""
+    lane.server.steps[0] = kit.say(kit.bash("sleep 6; echo M1"))
+    lane.start()
+    lane.say("M1 first")
+    lane.until(lambda: any(r['type'] == 'obs-tool' for f in lane.files() for r in kit.rows(f)), 'tool running')
+    previous = lane.cores()
+    assert len(previous) == 1
+    lane.kill()
+    lane.start()
+    assert lane.cores() == previous  # Witness the overlap.
+    lane.answered(1)
+    lane.settled()
+    starts = kit.rows(lane.work / 'starts.jsonl')
+    assert 1 <= sum(r['pid'] == lane.process.pid for r in starts) <= 2, starts
+    assert lane.read() == ['M1'] and lane.told().count('A1') == 1
+    assert len(lane.server.asked) == 2
+
+
 def test_damaged_database(lane):
     """Everything stands still, nothing is lost, and agents are told once. After somebody has mended it by hand
     the message that came meanwhile gets through."""

@@ -63,6 +63,13 @@ async def main() -> None:
     SessionManager._apply_cli_runtime = lambda self, options, **k: setattr(options, "cli_path", os.environ["CORE_BIN"])
     core_runner.core_of = lambda sessions: os.environ["CORE_BIN"]
     core_runner._known_core = lambda: os.environ["CORE_BIN"]
+    start = core_runner.start
+
+    async def counted_start(*args, **kwargs):
+        driver.log("starts.jsonl")
+        return await start(*args, **kwargs)
+
+    core_runner.start = counted_start
     update_table.MAX_TRIES = 100  # OBS is killed many times within seconds here
     tg.TelegramBot._maybe_finalize_joined_allowed_user = _nothing
     tg._start_orphan_cli_reaper = lambda *a, **k: None
