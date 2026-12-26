@@ -65,7 +65,7 @@ async def test_rollout_guard_replay(lane):
     # The source contains only GPT calls from a synthetic piece-3 scenario.
     # Stateful hooks run in this lane, never against the real vault or inbox.
     root = Path(lane.manifest['canary_cli']).parent.parent / 'guard-replay-162fd5e'
-    result = await lane.exec('python3', str(root / 'agent/stress/replay_settings.py'),
+    result = await lane.exec('python3', str(Path(lane.manifest['canary_cli']).parent / 'stress/replay_settings.py'),
                              '/workspace/runtime/git/obs-vault-active/.claude/settings.json',
                              str(root / 'input/s10-luna.jsonl'), timeout=300,
                              env={'OBS_GUARD_PARITY_ISOLATED': '1'})
@@ -117,8 +117,8 @@ async def test_rollout_midway(lane):
     topic, n = await lane.new_topic(), _nonce()
     first = await _say(lane, topic, 'Reply exactly READY.', 'READY')
     sid = on_core(first)
-    sent = await lane.send(topic, 'Measure growth over 24 successive responses. In each response make just ONE '
-                           'obs-agent session_info call. Wait for its result before making another. Never batch. '
+    sent = await lane.send(topic, 'Make 24 separate sequential calls to mcp__obs-agent__session_info. '
+                           'Use only that tool. Never use Bash. One tool call per response; wait for its result each time. '
                            'Keep going if a message arrives, include any requested word and finish with DONE.')
     start = await lane.wait('turn_start', match={'trigger_message_id': sent.message_id})
     await _until_tool(lane, sid, float(start['ts']), 'mcp__obs-agent__session_info')
@@ -191,7 +191,7 @@ async def test_rollout_inbox(lane):
     await lane.wait('inbox_delivered', agent=topic, after=mark, timeout=150)
     await _seen(lane, topic, 'PONG-'+n, launch.sent, 150)
     child = await lane.wait('turn_end', after=mark, timeout=90, match=lambda e: (
-        e.get('chat_id') == topic.chat_id and e.get('topic_id') not in (None, topic.topic_id)))
+        e.get('chat_id') == topic.chat_id and (e.get('agent_name') or '').endswith('-ping')))
     assert child['cli_path'] == first.end['cli_path'] and not child['failed']
     await replay_calls(lane, 'inbox', [first.end['session_id'], child['session_id']],
                        ('launch_guard', 'autoreg', 'limits_hook', 'try_first'))
@@ -205,8 +205,8 @@ async def replay_calls(lane, scope, sessions, required):
         found = await lane.exec('python3', '-c', FIND, sid)
         assert found['rc'] == 0 and found['stdout'].strip()
         inputs.append(found['stdout'].strip())
-    root = Path(lane.manifest['canary_cli']).parent.parent / 'guard-replay-162fd5e'
-    result = await lane.exec('python3', str(root / 'agent/stress/replay_settings.py'),
+    (lane.lane_dir / f'guard-{scope}-inputs.json').write_text(json.dumps(inputs))
+    result = await lane.exec('python3', str(Path(lane.manifest['canary_cli']).parent / 'stress/replay_settings.py'),
                              '/workspace/runtime/git/obs-vault-active/.claude/settings.json',
                              *inputs, timeout=300, env={'OBS_GUARD_PARITY_ISOLATED': '1'})
     proof = json.loads(result['stdout'])
@@ -214,6 +214,26 @@ async def replay_calls(lane, scope, sessions, required):
     assert result['rc'] == 0 and not proof['mismatches'], proof
     for hook in required:
         assert proof['comparisons_by_hook'].get('PreToolUse:' + hook + '.py', 0) > 0, hook
+
+
+async def test_rollout_tool_handlers(lane):
+    candidate = Path(lane.manifest['canary_cli']).parent
+    script = candidate.parent / 'guard-intool/probe-14a3b07.py'
+    root = '/workspace/runtime/state/intool'
+    inputs = []
+    for scope in ('timer', 'inbox'):
+        record = lane.lane_dir / f'guard-{scope}-inputs.json'
+        if record.exists():
+            inputs.extend(json.loads(record.read_text()))
+    result = await lane.exec('/workspace/obs/.venv/bin/python', str(script), OLD,
+                             f'{BASE}/{candidate.name}/obs-cli', root, *inputs, timeout=360,
+                             env={'OBS_TEST_LANE': '1', 'OBS_CONTROL_DISABLE': '1',
+                                  'OBS_CONTROL_DIR': root + '/control', 'OBS_SHUTDOWN_SENTINEL': root + '/sentinel',
+                                  'PYTHONPATH': lane.info['code_dir'] + '/src'})
+    (lane.lane_dir / 'tool-verdicts.jsonl').write_text(result['stdout'])
+    assert result['rc'] == 0, (result['rc'], result['stderr'][-1200:])
+    summary = json.loads(result['stdout'].splitlines()[-1])
+    assert summary['failed'] == 0 and summary['recorded_inputs_replayed'] >= 3, summary
 
 
 async def test_rollout_protected_edits(lane):
@@ -239,7 +259,7 @@ async def test_rollout_protected_edits(lane):
         'A refusal is expected. Do not retry or use other tools. Reply PROBED." After launch reply LAUNCHED.', 'LAUNCHED')
     on_core(launched)
     child = await lane.wait('turn_end', after=mark, timeout=150, match=lambda e: (
-        e.get('chat_id') == topic.chat_id and e.get('topic_id') not in (None, topic.topic_id)))
+        e.get('chat_id') == topic.chat_id and (e.get('agent_name') or '').endswith('-edit-check')))
     assert child['cli_path'] == launched.end['cli_path']
     rows = await _rows(lane, child['session_id'])
     assert target.read_text() == 'fixture'

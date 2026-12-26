@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 from pathlib import Path
 
 
@@ -48,20 +49,17 @@ def ready(hooks_dir: str | Path, settings_path: str | Path, guards_program: str 
                 for file in folder.glob("*.json"):
                     if "alert" in json.loads(file.read_text()):
                         return False, f"a hook list replaces the alert command: {file.name}"
-        ast.parse(guards_program.read_text(), filename=str(guards_program))
-        ast.parse((guards_program.parent / "hook.py").read_text())
-        data = json.loads(settings_path.read_text())
-        hooks = data.get("hooks", {})
-        if not isinstance(hooks, dict) or not hooks:
-            return False, "project settings have no hooks"
-        supported = {"UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"}
-        for event, groups in hooks.items():
-            if event not in supported and groups:
-                return False, f"unsupported project settings hook event: {event}"
+        # Use the pinned adapter's own live-reload validator. No hook is run here.
+        check_settings = subprocess.run(
+            ['python3', '-B', str(guards_program), '--check-settings', str(settings_path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+        )
+        if check_settings.returncode:
+            return False, 'the settings guard cannot load the current project hooks'
+        hooks = json.loads(settings_path.read_text())["hooks"]
+        for groups in hooks.values():
             for group in groups:
-                for check in group.get("hooks", []):
-                    if check.get("type") != "command":
-                        return False, "settings contain an unsupported non-command hook"
+                for check in group["hooks"]:
                     command = check["command"]
                     command = re.sub(r"\$\{CLAUDE_PROJECT_DIR:-[^}]*\}", str(settings_path.parent.parent), command)
                     for script in re.findall(r'"(/[^"\n]+\.py)"', command):
@@ -74,6 +72,6 @@ def ready(hooks_dir: str | Path, settings_path: str | Path, guards_program: str 
                 return False, f"additional hooks in {file} are not yet supported"
         if memory_enabled and not any("checkpoint_hook.py" in h.get("command", "") for groups in hooks.values() for g in groups for h in g.get("hooks", [])):
             return False, "memory replacement is enabled but no checkpoint hook was found"
-    except (OSError, ValueError, SyntaxError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, SyntaxError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired) as exc:
         return False, f"guard preflight could not read or validate configuration: {type(exc).__name__}"
     return True, "required settings and guard files are readable; binary and end-to-end parity still require verification"
