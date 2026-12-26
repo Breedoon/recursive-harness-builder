@@ -175,7 +175,8 @@ def choose(sessions, canary, record):
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
         if not {b'obs-settings-guards-v1', b'responses-v1'} <= set(probe.stdout.split()):
             raise ValueError('core lacks fixed guard or native GPT support')
-        ok, why = ready(folder / 'hooks', config.vault_path / '.claude/settings.json', folder / 'programs/guards.py')
+        ok, why = ready(folder / 'hooks', config.vault_path / '.claude/settings.json',
+                        folder / 'programs/guards.py', user_hooks=sessions.user_hooks, sdk_env=env)
         if not ok:
             log.error('Guard preflight failed: %s', why)
             alarm(path, 'required guard unavailable', sid or '', stop=False)
