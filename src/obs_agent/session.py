@@ -510,6 +510,11 @@ class SessionManager:
             self.effective_model, effective, {**os.environ, **self._sdk_env_overrides}
         )  # Validate the merged body before disconnecting or changing state.
         await self.disconnect()
+        if self.session_id and effective != self.effective_effort:
+            # Effort is part of the core's immutable first row. Do not promise
+            # a change merely by reconnecting with a different environment.
+            from obs_agent import core_runner
+            await asyncio.to_thread(core_runner.change_effort, self, effective)
         self.effort_override = selection
         return effective
 

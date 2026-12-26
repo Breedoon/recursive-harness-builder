@@ -179,6 +179,30 @@ def back_to_today(session: str, state_db: Path | None = None, *, cwd: Path | Non
     return unread
 
 
+def change_effort(sessions: SessionManager, effort: str) -> None:
+    """Use the door's continuation protocol, keeping the full context budget."""
+    import json
+    import uuid
+    from obs_agent import cli_runtime
+    from obs_agent.config import resolve_model_context
+
+    db = cli_runtime.runtime_db_path(sessions.config.telegram_state_db_path)
+    record = cli_runtime.get_record(db, sessions.session_id)
+    if not record or not (record.assignment or '').startswith('core:'):
+        return
+    try:
+        agent = door().agent(Door.path_of(sessions.config.vault_path, sessions.session_id))
+        wish = json.dumps({'wish': str(uuid.uuid4()), 'effort': effort,
+                           'stretch': resolve_model_context(sessions.effective_model).context_tokens})
+        changed = door().step(lambda d: d.execute(
+            "UPDATE agent SET go_on=? WHERE id=? AND go_on IS NULL AND NOT EXISTS "
+            "(SELECT 1 FROM message WHERE agent=? AND state <> 'over')", (wish, agent, agent)).rowcount)
+        if not changed:
+            raise ValueError('effort unchanged: finish the pending checkpoint or turn first')
+    except DoorClosed as exc:
+        raise ValueError('effort unchanged: the core door is unavailable') from exc
+
+
 async def launches(sessions: SessionManager) -> tuple[str, str | None] | None:
     """Which turn of an agent on the core wants to launch a child now. Refused if it was stopped."""
     if not sessions.session_id or not door().exists():
