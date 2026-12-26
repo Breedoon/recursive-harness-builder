@@ -117,11 +117,11 @@ async def test_rollout_midway_and_stop(lane):
     topic, n = await lane.new_topic(), _nonce()
     first = await _say(lane, topic, 'Reply exactly READY.', 'READY')
     sid = on_core(first)
-    sent = await lane.send(topic, 'Make 20 separate sequential calls of the obs-agent session_info tool. '
-                           'Keep going even if interrupted by a message, include any requested word, and finish with TWENTY.')
+    sent = await lane.send(topic, 'Make 24 separate sequential calls of the obs-agent session_info tool. '
+                           'Keep going even if interrupted by a message, include any requested word, and finish with DONE.')
     start = await lane.wait('turn_start', match={'trigger_message_id': sent.message_id})
     await _until_tool(lane, sid, float(start['ts']), 'mcp__obs-agent__session_info')
-    later = await lane.send(topic, f'Include this word in the final answer: MID-{n}. Continue to twenty calls.')
+    later = await lane.send(topic, f'Include this word in the final answer: MID-{n}. Continue to 24 calls.')
     pids = [p['pid'] for p in await lane.procs() if p['args'] and p['args'][0] == first.end['cli_path'] and sid in p['args']]
     assert len(pids) == 1
     rss = await lane.exec('python3', '-c', 'import sys; print(next(l.split()[1] for l in open("/proc/"+sys.argv[1]+"/status") if l.startswith("VmRSS:")))', str(pids[0]))
@@ -133,6 +133,11 @@ async def test_rollout_midway_and_stop(lane):
     tools = [i for i,r in enumerate(rows) if r['type'] == 'assistant' for b in r['message']['content']
              if b.get('type') == 'tool_use' and b.get('name','').endswith('session_info')]
     assert len(tools) >= 20 and tools[0] < mid < tools[-1], (mid, tools)
+
+
+async def test_rollout_stop(lane):
+    topic = await lane.new_topic()
+    sid = on_core(await _say(lane, topic, 'Reply exactly READY.', 'READY'))
     sent = await lane.send(topic, 'Call obs-agent session_info 30 times, sequentially, then say DONE.')
     start = await lane.wait('turn_start', match={'trigger_message_id': sent.message_id})
     await _until_tool(lane, sid, float(start['ts']), 'mcp__obs-agent__session_info')
@@ -160,7 +165,11 @@ async def test_rollout_inbox_and_timer(lane):
                        f'max_runs 1, description "[obs-137.11] smoke", prompt "Reply exactly TIMER-{n}". '
                        'After creation answer only ARMED.', 'ARMED')
     on_core(first)
-    await lane.wait('schedule_fired', agent=topic, after=first.start, timeout=90)
+    fired = await lane.wait('schedule_fired', agent=topic, after=first.start, timeout=90)
+    # The CronCreate tool summary itself contains the expected word. Wait
+    # for the actual scheduled reply, not the echoed prompt in that summary.
+    await lane.wait('telegram_send', agent=topic, after=fired, timeout=120,
+                    match=lambda event: event.get('text_head', '').strip() == 'TIMER-' + n)
     await _seen(lane, topic, 'TIMER-'+n, first.sent, 120)
     mark = lane.events.mark()
     launch = await _say(lane, topic, 'Use AgentTask with fork=false, model luna, display_name ping, '

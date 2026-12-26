@@ -92,7 +92,7 @@ def bootstrap(by_hour, metric, threshold, seed):
         for side in usable:
             eligible[side] += len(groups[side])
             ns[side] += len(usable[side])
-            sessions[side].update(r['session'] for r in usable[side])
+            sessions[side].update(r['session'] for r in usable[side] if r['session'])
         a, b = (statistics.mean(r['metrics'][metric] for r in usable[s]) for s in ('today', 'core'))
         blocks.append((a, b))
     if not blocks:
@@ -152,7 +152,7 @@ def main():
             continue
         if end and end['ended_at'] >= until:
             end = None
-        model = end.get('model') if end else start.get('intended_model')
+        model = (end or {}).get('model') or start.get('intended_model')
         if not model:
             quality['unknown_model'] += 1
             continue
@@ -164,8 +164,9 @@ def main():
         measures = metrics(start, end, args.cache_read_weight, args.cache_write_weight)
         session = (end or {}).get('session_id') or start.get('session_id')
         if not session:
+            # A first turn can die before the CLI assigns an id. It still
+            # counts toward unfinished turns, not toward distinct sessions.
             quality['unknown_session'] += 1
-            continue
         record = {'metrics': measures, 'session': session, 'runtime': side, 'model': model, 'ended': end is not None}
         hours[int(t // 3600)][side].append(record)
         observed[key] = record

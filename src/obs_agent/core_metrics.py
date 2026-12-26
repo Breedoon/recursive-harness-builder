@@ -119,8 +119,8 @@ class Tracker:
                 st = source.stat()
                 self.identity = (st.st_dev, st.st_ino)
                 self.start_size = st.st_size
-            manager = state.session_manager
-            intended = getattr(manager, 'model_override', None) or getattr(manager.config, 'model', None)
+            from obs_agent.config import resolve_model_context
+            intended = resolve_model_context(state.session_manager.effective_model).model
             _append(path, {'kind': 'begin', 'turn_id': self.turn, 'started_at': self.started,
                            'runtime': 'core' if self.core else 'today', 'session_id': self.session,
                            'intended_model': intended})

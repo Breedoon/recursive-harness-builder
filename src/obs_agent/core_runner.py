@@ -206,8 +206,10 @@ def change_effort(sessions: SessionManager, effort: str) -> None:
         return
     try:
         agent = door().agent(Door.path_of(sessions.config.vault_path, sessions.session_id))
+        # The door compares a continuation against the core's compact JSON at dispatch.
         wish = json.dumps({'wish': str(uuid.uuid4()), 'effort': effort,
-                           'stretch': resolve_model_context(sessions.effective_model).context_tokens})
+                           'stretch': resolve_model_context(sessions.effective_model).context_tokens},
+                          separators=(',', ':'))
         changed = door().step(lambda d: d.execute(
             "UPDATE agent SET go_on=? WHERE id=? AND go_on IS NULL AND NOT EXISTS "
             "(SELECT 1 FROM message WHERE agent=? AND state <> 'over')", (wish, agent, agent)).rowcount)
