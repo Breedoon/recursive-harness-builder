@@ -431,6 +431,24 @@ def test_restart_without_resuming(lane):
     assert len(lane.server.asked) == asked + 1
 
 
+def test_restart_after_a_long_outage(lane):
+    """What stood still for too long isn't started again, and the next message gets a turn of its own."""
+    lane.start()
+    lane.say("M1 STUCK")
+    lane.until(lambda: any(r["type"] == "obs-tool" for f in lane.files() for r in kit.rows(f)), "it works")
+    lane.kill()
+    lane.kill_core()
+    time.sleep(4)
+    asked = len(lane.server.asked)
+    lane.start(OBS_MAINTENANCE_RESUME_MAX_AGE_SECONDS="3")
+    lane.settled()
+    time.sleep(2)
+    assert [r["how"] for r in lane.door("SELECT how FROM message WHERE goes <> 'work'")] == ["stopped"]
+    lane.say("M2 next")
+    lane.answered(2)
+    assert len(lane.server.asked) == asked + 1
+
+
 def test_launch_after_a_stop(lane):
     """The topic for the child takes a while, and the turn is stopped meanwhile: no child, not even when the
     next message is being worked on by then."""
