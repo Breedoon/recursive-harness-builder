@@ -29,11 +29,11 @@ from typing import Any
 
 from claude_agent_sdk import AssistantMessage, SystemMessage, TextBlock
 
-from obs_agent.agy_client import AGY_BINARY, NEON_MODEL, AgyError, AgyResultMessage, agy_home
+from obs_agent.agy_client import AGY_BINARY, CARBON_MODEL, NEON_MODEL, AgyError, AgyResultMessage, agy_home
 
 logger = logging.getLogger(__name__)
 
-ACP_MODELS = {"gemini-4-hydrogen", "gemini-helium", NEON_MODEL}
+ACP_MODELS = {"gemini-4-hydrogen", "gemini-helium", NEON_MODEL, CARBON_MODEL}
 # OBS tools an Antigravity agent gets through its tool server (obs_agent.agy_mcp). Forks stay out:
 # an Antigravity conversation cannot be forked.
 ACP_OBS_TOOLS = ("SendInboxMessage", "ReadInbox", "search_team", "session_lineage", "AgentTask",

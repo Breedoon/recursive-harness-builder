@@ -80,6 +80,7 @@ MODEL_RESOLUTION: dict[str, str] = {
     "gemini": "gemini-helium",
     "helium": "gemini-helium",
     "neon": "gemini-4-neon",
+    "carbon": "gemini-4-carbon",
     "hydrogen": "gemini-4-hydrogen",
     "gemini-4": "gemini-4-hydrogen",
     "gemini-pro": "gemini-3.1-pro-preview",
@@ -154,6 +155,7 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
 # retain provider defaults (auto); explicit efforts are validated by the provider.
 # Keep these beside MODEL_CONTEXT_WINDOWS when adding/changing model aliases.
 MODEL_EFFORT_LEVELS: dict[str, str] = {
+    "gemini-4-carbon": "high",
     "claude-opus-5-6": "high",
     "claude-opus-5-5": "high",
     "claude-opus-5": "high",
