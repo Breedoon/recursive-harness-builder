@@ -473,6 +473,27 @@ def test_a_message_answered_with_an_error_does_not_come_back(obs):
     assert obs.got("M-FAILS") == 0
 
 
+@pytest.mark.parametrize("kind", ["text", "voice"])
+def test_watch_does_not_create_an_extra_first_turn_replay(obs, kind):
+    (obs.work / "mode").write_text("watch")
+    (obs.work / "voice-ready").touch()
+    obs.start(OBS_CRASH_RESUME_SNAPSHOT_SECONDS="60")
+    snapshot = obs.work / "state" / "crash-resume.json"
+    obs.until(snapshot.exists, "the ordinary startup snapshot")
+    if kind == "voice":
+        update = obs.say(caption="SLOW FIRST", **VOICE)
+    else:
+        update = obs.say("SLOW FIRST")
+    obs.until(lambda: obs.got("SLOW FIRST") and obs.state_of(update) == "done", "accepted")
+    obs.kill()
+    assert "SLOW FIRST" not in snapshot.read_text()
+    (obs.work / "release").touch()
+    obs.start()
+    obs.say("M-NEXT")
+    obs.until(lambda: obs.got("M-NEXT"), "next input")
+    assert obs.got("SLOW FIRST") == 1
+
+
 @pytest.mark.parametrize("mode", [None, "watch\n"])
 def test_watch_mode_names_what_it_would_deliver_and_delivers_nothing(obs, mode):
     (obs.work / "mode").unlink()

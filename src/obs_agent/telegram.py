@@ -11644,7 +11644,9 @@ class TelegramBot:
 
     def _updates_first_turn(self, state: TelegramSessionState, message_id: int | None) -> None:
         """No session file yet: the message is done once the crash snapshot holds it for resume."""
-        if message_id is None or self._crash_snapshot_task is None or self._crash_snapshot_task.done():
+        # Watch must not make a new prompt replayable via the crash snapshot.
+        if (message_id is None or self._crash_snapshot_task is None
+                or self._crash_snapshot_task.done() or not _updates.delivering()):
             return
         try:
             written = self.write_crash_snapshot()
@@ -11681,8 +11683,8 @@ class TelegramBot:
         task.add_done_callback(self._detached_wake_tasks.discard)
 
     def _snapshot_after_stop(self) -> None:
-        """Write the snapshot now: after a /stop, and when a turn has just begun."""
-        if self._crash_snapshot_task is None or self._crash_snapshot_task.done():
+        """Only delivery mode changes when OBS takes crash snapshots."""
+        if self._crash_snapshot_task is None or self._crash_snapshot_task.done() or not _updates.delivering():
             return
         try:
             self.write_crash_snapshot()
