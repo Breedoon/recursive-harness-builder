@@ -66,9 +66,11 @@ async def test_rollout_return(lane):
     sid = on_core(first)
     rows = await _rows(lane, sid)
     assert any('obs-settings-guards' in json.dumps(r) for r in rows if r['type'] == 'obs-hook')
-    assert 'responses' in json.dumps(rows[0]).lower()
+    assert 'responses' in rows[0]['wire'].lower()
     await command(lane, topic, '/model terra', 'model is locked')
-    await command(lane, topic, '/session', 'session')
+    session = await lane.command(topic, '/session')
+    display = await _seen(lane, topic, 'Model & context', session, 60)
+    assert sid in display and 'gpt-' in display and '%' in display
     mark = lane.events.mark()
     await lane.command(topic, '/fork')
     child = await lane.wait('telegram_send', after=mark, timeout=90, match=lambda e: (
@@ -101,6 +103,10 @@ async def test_rollout_midway_and_stop(lane):
     start = await lane.wait('turn_start', match={'trigger_message_id': sent.message_id})
     await _until_tool(lane, sid, float(start['ts']), 'mcp__obs-agent__session_info')
     later = await lane.send(topic, f'Include this word in the final answer: MID-{n}. Continue to twenty calls.')
+    pids = [p['pid'] for p in await lane.procs() if p['args'] and p['args'][0] == first.end['cli_path'] and sid in p['args']]
+    assert len(pids) == 1
+    rss = await lane.exec('python3', '-c', 'import sys; print(next(l.split()[1] for l in open("/proc/"+sys.argv[1]+"/status") if l.startswith("VmRSS:")))', str(pids[0]))
+    (lane.lane_dir / 'rollout-rss-kib.txt').write_text(str(int(rss['stdout'])))
     await _seen(lane, topic, 'MID-'+n, later, 240)
     await lane.wait('turn_end', match={'trigger_message_id': sent.message_id}, after=start, timeout=240)
     rows = await _rows(lane, sid)
@@ -164,3 +170,37 @@ async def test_rollout_checkpoint(lane):
     changed = await _say(lane, topic, 'Repeat that same word.', 'K'+n)
     rows = await _rows(lane, on_core(changed))
     assert rows[0]['launch']['effort'] == 'high'
+
+
+async def test_rollout_breaker(lane):
+    """Feed measured usage through the same observer. The real daemon must page and switch."""
+    probe = '''
+from obs_agent import core_rollout as r
+from datetime import datetime, timezone
+from pathlib import Path
+import time,os
+assert os.environ['OBS_CONTROL_DISABLE']=='1' and os.environ['OBS_E2E_LANE']
+p = r.database()
+assert p == Path('/workspace/runtime/state/core-rollout.sqlite3')
+def row(i, gap=0):
+    return {'timestamp': datetime.fromtimestamp(time.time()-gap, timezone.utc).isoformat(),
+            'message': {'model':'gpt-fixture','id':'case-'+str(i),
+                        'usage':{'cache_read_input_tokens':0,'input_tokens':25000}}}
+r.observe(p,'fixture',[row(0,800),row(1,370),row(2,10),row(3,8),row(3,8),row(4,4)])
+assert not r.paused(p), 'expiry or duplicate counted as a failure'
+r.observe(p,'fixture',[row(5)])
+assert r.paused(p)
+'''
+    result = await lane.exec('/workspace/obs/.venv/bin/python', '-c', probe,
+                             env={'PYTHONPATH': lane.info['code_dir'] + '/src'})
+    assert result['rc'] == 0, result
+    after = await _say(lane, await lane.new_topic(), 'Reply exactly CONTROL.', 'CONTROL')
+    assert after.end['cli_path'] == OLD, after.end
+    inbox = lane.lane_dir / 'home/.claude/teams/fixture/inboxes/watcher.json'
+    for _ in range(60):
+        if inbox.exists() and 'three warm cache failures' in inbox.read_text():
+            break
+        await asyncio.sleep(.5)  # obs-e2e-lint: allow (the owner inbox has no tap event)
+    else:
+        raise AssertionError('no alarm reached the lane owner')
+    assert sum('three warm cache failures' in r['text'] for r in json.loads(inbox.read_text())) == 1
