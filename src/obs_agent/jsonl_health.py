@@ -368,6 +368,7 @@ def clear_analysis_cache() -> None:
 
 def _hold_if_owned_without_runtime(path: Path) -> None:
     """Never recover a core-owned session as legacy when its runtime record is missing."""
+    from contextlib import closing
     from obs_agent.context_jsonl import _projects_root
     from obs_agent.core_door import DoorClosed
 
@@ -384,15 +385,14 @@ def _hold_if_owned_without_runtime(path: Path) -> None:
     except OSError as exc:
         raise DoorClosed("cannot determine door ownership without a runtime record") from exc
     try:
-        with sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, timeout=1) as db:
-            if db.execute("SELECT 1 FROM agent WHERE path=?", (relative,)).fetchone():
-                raise DoorClosed("missing runtime record; the door still owns this conversation")
-            if is_core_file(path):
-                with path.open("rb") as source:
-                    start = json.loads(source.readline())
-                agent = start.get("agent") if start.get("session") == path.stem else None
-                if agent and db.execute("SELECT 1 FROM agent WHERE id=?", (agent,)).fetchone():
-                    raise DoorClosed("missing runtime record; the door still owns this conversation")
+        with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, timeout=1)) as db:
+            if not db.execute('PRAGMA user_version').fetchone()[0]:
+                return  # poll-only database, not yet initialized by a core
+            with path.open('rb') as source:
+                start = json.loads(source.readline())
+            agent = start.get('agent') if start.get('session') == path.stem else None
+            if db.execute('SELECT 1 FROM agent WHERE path=? OR id=?', (relative, agent)).fetchone():
+                raise DoorClosed('missing runtime record; the door still owns this conversation')
     except (sqlite3.Error, OSError, ValueError, AttributeError) as exc:
         raise DoorClosed("cannot determine door ownership without a runtime record") from exc
 
@@ -407,10 +407,15 @@ def analyze_jsonl_path(
     from obs_agent import cli_runtime
     from obs_agent.core_door import is_core_binary
 
-    record = cli_runtime.get_record(cli_runtime.runtime_db_path(), session_id or path.stem)
-    if record is None:
-        _hold_if_owned_without_runtime(path)
-    core_running = bool(record and is_core_binary(record.cli_path) and is_core_file(path))
+    # Takeover always creates a new file. Ordinary legacy files must not
+    # depend on either the runtime DB or the existence of the core schema.
+    core_running = False
+    if is_core_file(path):
+        record = cli_runtime.get_record(cli_runtime.runtime_db_path(), session_id or path.stem)
+        if record is None:
+            _hold_if_owned_without_runtime(path)
+        else:
+            core_running = is_core_binary(record.cli_path)
     before = _file_identity(path)
     key = (str(path), before, session_id, branch_uuid, core_running) if before is not None else None
     if key is not None:
