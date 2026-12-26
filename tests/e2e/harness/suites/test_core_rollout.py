@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-import shutil
 
 import pytest
 from .test_core import _door, _nonce, _rows, _say, _seen, _until_tool
@@ -37,7 +36,10 @@ async def rollout(lane):
     for folder in (candidate, candidate.parent / '14ffe94'):
         target = state / 'rollout' / folder.name
         if not target.exists():
-            shutil.copytree(folder, target)
+            # Only the lane has the read-only fixtures mount, not the userbot runner.
+            result = await lane.exec('python3', '-c', 'import shutil,sys; shutil.copytree(*sys.argv[1:])',
+                                     str(folder), f'{BASE}/{folder.name}')
+            assert result['rc'] == 0, result
     (state / 'rollout-owners.json').write_text(json.dumps({'trunk': {'team': 'fixture', 'agent': 'watcher'}}))
     check = await lane.exec('python3', '-c', 'import os; assert os.environ["OBS_CONTROL_DISABLE"]=="1" and os.environ["OBS_SHUTDOWN_SENTINEL"].endswith("core-rollout.shutdown")')
     assert check['rc'] == 0, check
