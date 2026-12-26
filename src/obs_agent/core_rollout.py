@@ -131,8 +131,8 @@ def _rule(pin, family, agent, team, prior):
     return None
 
 
-def choose(sessions, canary, record):
-    """Called in a worker thread once before a run. Return the path or None to drain/use today."""
+def choose(sessions, canary, record, *, draining=False):
+    """A busy withdrawal may keep its old assignment, never skip the guard checks."""
     from obs_agent.config import resolve_model_context
     from obs_agent.session import _is_cache_proxy_url
     from obs_agent.cache_proxy_lifecycle import should_use_proxy
@@ -150,7 +150,7 @@ def choose(sessions, canary, record):
     sessions.core_assignment = prior
     if sid and not prior:  # no cold draws, including forks of today's chats
         return None
-    if canary.core is None or is_core_binary(canary.cli_path):
+    if not draining and (canary.core is None or is_core_binary(canary.cli_path)):
         return None
     if any(k in env for k in ('CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', 'OBS_CLI_PROXY_BASE_URL', 'OBS_CORE_ADDRESS')):
         return None
@@ -160,8 +160,8 @@ def choose(sessions, canary, record):
     if not base and not should_use_proxy(cache_proxy_enabled=config.cache_proxy_enabled):
         return None
     try:
-        rule = _rule(canary.core, family, agent, team, prior)
-        if not rule or paused(path):
+        rule = prior if draining else _rule(canary.core, family, agent, team, prior)
+        if not rule or (not draining and paused(path)):
             return None
         binary = record.cli_path if prior else str(Path(cli.RELEASES_ROOT) / ('core-' + canary.core['release']) / 'obs-cli')
         if not binary or not cli.is_release_path(binary) or not is_core_binary(binary) or not os.access(binary, os.X_OK):
@@ -190,6 +190,8 @@ def choose(sessions, canary, record):
         alarm(path, 'core admission or guard preflight failed', sid or '', stop=False)
         return None
     sessions.core_assignment = rule
+    if prior:
+        return binary
     sessions._pending_cli_runtime = cli.Selection(
         cli.runtime_id_for_path(binary, db_path=cli.runtime_db_path(state)), binary, True,
         'core rollout', rule, canary.core.get('percentage', 0), agent, team)
@@ -273,8 +275,25 @@ class Watch:
         # input, so recheck the original chain before reporting a missing row.
         missing = {e['id'] for e in standing.ended if e['read'] and e['goes'] != 'work'
                    and e['how'] != 'dropped'} - self.seen
+        self.verify(home, agent, standing.path, missing)
+
+    def finish(self, door, agent, path, accepted):
+        # An input can vanish without a terminal receipt. A retry already shown
+        # before this run, a deliberate hook refusal or a stopped, unread input
+        # still has to be accounted for. A stopped input stays for the next turn.
+        missing = accepted - self.seen
+        if not missing:
+            return
+        def deferred(db):
+            return {mid for mid in missing if db.execute(
+                "SELECT 1 FROM message WHERE agent=? AND id=? AND state='over' AND "
+                "((read=0 AND how='stopped' AND content IS NOT NULL) OR how='dropped')",
+                (agent, mid)).fetchone()}
+        self.verify(door.home, agent, path, missing - door.step(deferred, write=False))
+
+    def verify(self, home, agent, path, missing):
         if missing:
-            file = (home / standing.path).with_name(agent + '.jsonl')
+            file = (home / path).with_name(agent + '.jsonl')
             visited = set()
             while missing and file.is_file() and file not in visited:
                 visited.add(file)
@@ -292,12 +311,13 @@ class Watch:
                     break
                 file = next_file
             if missing:
-                alarm(self.path, 'door marked an input read but no corresponding conversation row exists', agent)
+                alarm(self.path, 'accepted input has no corresponding conversation row', agent)
 
-    def stalled(self, now):
-        # Longer than the core's longest silent stream timeout. Hook, hold
-        # and network waits already shown in chat are not unexplained stalls.
-        return now.open and not self.reported and not now.held and not self.waiting and time.monotonic()-self.since > 960
+    def stalled(self, now, exhausted=False):
+        # Longer than the core's longest silent stream timeout. A process
+        # that repeatedly dies cannot still be in a visible network wait.
+        silent = not self.waiting and time.monotonic() - self.since > 960
+        return now.open and not self.reported and not now.held and (silent or (exhausted and not now.runs))
 
 
 if __name__ == '__main__':

@@ -241,14 +241,55 @@ async def test_rollout_checkpoint(lane):
 
 async def test_rollout_breaker(lane):
     """Feed measured usage through the same observer. The real daemon must page and switch."""
-    probe = '''
+    probe = r'''
 from obs_agent import core_rollout as r
+from obs_agent.core_door import Door, DoorClosed, Message, message_id
 from datetime import datetime, timezone
 from pathlib import Path
-import time,os
+from types import SimpleNamespace
+import time,os,sys,json
 assert os.environ['OBS_CONTROL_DISABLE']=='1' and os.environ['OBS_E2E_LANE']
 p = r.database()
 assert p == Path('/workspace/runtime/state/core-rollout.sqlite3')
+# A second, isolated door and latch: no interaction with the running lane's messages.
+home = p.parent / 'receipt-fault'
+home.mkdir()
+door = Door(home)
+door.make(sys.argv[1])
+agent, late, lost = [message_id('fault', i) for i in range(3)]
+path = 'test/' + agent + '.jsonl'
+(home / 'test').mkdir()
+door.put(agent, [Message(late,'stopped',{'person':'fixture'})], path=path)
+watch = r.Watch(SimpleNamespace(config=SimpleNamespace(telegram_state_db_path=home / 'state.db')))
+assert watch.path.parent == home
+standing = door.standing(agent)
+assert not watch.stalled(standing)
+watch.since -= 961
+assert watch.stalled(standing)
+standing.held = 'waiting on a real hold'
+assert not watch.stalled(standing)
+standing.held = None
+watch.waiting = True
+assert not watch.stalled(standing)
+assert watch.stalled(standing, exhausted=True)
+door.step(lambda db: db.execute("UPDATE message SET state='over',how='stopped',shown=1 WHERE id=?", (late,)))
+watch.finish(door, agent, path, {late})
+assert not r.paused(watch.path)
+try:
+    door.give_up(agent, drained=True)
+except DoorClosed:
+    pass
+else:
+    raise AssertionError('withdrew with unread input')
+# A restart sees only the receipt, but the original file already proves delivery.
+(home / path).write_text(json.dumps({'type':'user','uuid':lost})+'\n')
+watch.finish(door, agent, path, {late, lost})
+assert not r.paused(watch.path)
+vanished = message_id('fault', 3)
+door.put(agent, [Message(vanished,'gone',{'person':'fixture'})])
+door.step(lambda db: db.execute('DELETE FROM message WHERE id=?', (vanished,)))
+watch.finish(door, agent, path, {late, vanished})
+assert r.paused(watch.path) and not r.paused(p)
 def row(i, gap=0):
     return {'timestamp': datetime.fromtimestamp(time.time()-gap, timezone.utc).isoformat(),
             'message': {'model':'gpt-fixture','id':'case-'+str(i),
@@ -258,7 +299,8 @@ assert not r.paused(p), 'expiry or duplicate counted as a failure'
 r.observe(p,'fixture',[row(5)])
 assert r.paused(p)
 '''
-    result = await lane.exec('/workspace/obs/.venv/bin/python', '-c', probe,
+    candidate = Path(lane.manifest['canary_cli']).parent.name
+    result = await lane.exec('/workspace/obs/.venv/bin/python', '-c', probe, f'{BASE}/{candidate}/obs-cli',
                              env={'PYTHONPATH': lane.info['code_dir'] + '/src'})
     assert result['rc'] == 0, result
     after = await _say(lane, await lane.new_topic(), 'Reply exactly CONTROL.', 'CONTROL')

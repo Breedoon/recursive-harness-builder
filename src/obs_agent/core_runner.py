@@ -54,6 +54,13 @@ def core_of(sessions: SessionManager) -> str | None:
     had = record.cli_path if record and core_door.is_core_binary(record.cli_path) else None
     sessions.core_compare = False
     sessions.core_assignment = None
+    sessions._pending_cli_runtime = None
+    if not record and sessions.session_id:
+        path = Door.path_of(sessions.config.vault_path, sessions.session_id)
+        if core_door.is_core_file(door().home / path) and door().exists() and door().agent(path):
+            core_rollout.alarm(core_rollout.database(state_db), 'missing runtime record for an owned conversation',
+                               sessions.session_id)
+            raise DoorClosed('missing runtime record; the door still owns this conversation')
     managed = bool(record and (record.assignment or '').startswith('core:'))
     if managed or (canary.core is not None and not had):
         sessions.core = core_rollout.choose(sessions, canary, record)
@@ -67,9 +74,11 @@ def core_of(sessions: SessionManager) -> str | None:
             back_to_today(sessions.session_id, state_db, cwd=sessions.config.vault_path, automatic=True)
         except DoorClosed as exc:
             logger.info('Core withdrawal deferred: %s', exc)
-            if not had or not os.access(had, os.X_OK):
-                raise
-            sessions.core = had
+            sessions.core = core_rollout.choose(sessions, canary, record, draining=True)
+            if not sessions.core:
+                core_rollout.alarm(core_rollout.database(state_db), 'cannot safely drain the door; input retained',
+                                   sessions.session_id, stop=False)
+                raise DoorClosed('required core guard or route unavailable; input retained') from exc
         return sessions.core
     sessions.core = had if had and os.access(had, os.X_OK) else None
     if core_door.is_core_binary(canary.cli_path) or had and not sessions.core:
@@ -176,6 +185,11 @@ def back_to_today(session: str, state_db: Path | None = None, *, cwd: Path | Non
     runtime = cli_runtime.runtime_id_for_path(old, db_path=db) if old else cli_runtime.BUNDLED_RUNTIME
     cli_runtime.put_record(db, session, runtime, old, reason='taken back from the core',
                            assignment='percentage' if old else 'unselected', percentage=canary.percentage)
+    if automatic:
+        saved = cli_runtime.get_record(db, session)
+        if not saved or saved.cli_path != old:
+            core_rollout.alarm(core_rollout.database(state_db), 'return to previous program not recorded', session)
+            raise RuntimeError('cannot confirm runtime withdrawal; not launching another owner')
     return unread
 
 
@@ -270,6 +284,7 @@ class CoreRunner:
         self._trigger = trigger
         self._timer = timer
         self._items: dict[str, QueuedMessage] = {}
+        self._accepted: set[str] = set()
         self._spare: dict[int, str] = {}  # for messages without a source, the same when they're put again
         self._own: str | None = None
         self._agent = ""
@@ -399,7 +414,7 @@ class CoreRunner:
             if watch:
                 if new.rows or now.ended:
                     await asyncio.to_thread(watch.rows, door().home, self._agent, now, new.rows)
-                if watch.stalled(now) or self._starts >= MOST_STARTS and not now.runs and now.open:
+                if watch.stalled(now, self._starts >= MOST_STARTS):
                     await asyncio.to_thread(core_rollout.alarm, watch.path, 'no progress and no visible wait', self._agent)
                     watch.reported = True
             ended = {e["id"]: e for e in now.ended}
@@ -448,6 +463,8 @@ class CoreRunner:
                     watch.waiting = True
                 yield StatusEvent("status", detail)
             if done:
+                if watch:
+                    await asyncio.to_thread(watch.finish, door(), self._agent, now.path, self._accepted)
                 break
             if not new.rows:
                 if now.open:
@@ -505,6 +522,7 @@ class CoreRunner:
         except core_door.Refused:
             self._sessions.launched_by = None
             raise
+        self._accepted.update(m.id for m in messages)
         self._caller = self._new_path = self._sessions.launched_by = None
         self._pending, self._first, self.note = rest, None, ""
 
@@ -614,7 +632,8 @@ async def start(sessions: SessionManager, said: asyncio.Queue[str] | None = None
     """Starts the process of an agent of the core. It ends by itself when nothing is left to do."""
     if alive(sessions):
         return
-    if not sessions.core and core_of(sessions) is None:
+    # A detached wake has no foreground run to refresh the guard checks.
+    if (said is None or not sessions.core) and await asyncio.to_thread(core_of, sessions) is None:
         raise RuntimeError(f"the core's binary for session={sessions.session_id} is gone")
     await _gives_back(sessions, sessions._client)
     client = await sessions.get_client()
