@@ -241,6 +241,15 @@ class UpdateTable:
             (why, self._bot, update_id),
         )
 
+    def claim_core_stop(self, update_id: int):
+        """Record the stop in its door transaction without dropping the raw command yet."""
+        def claim(db: sqlite3.Connection) -> bool:
+            return db.execute(
+                "UPDATE telegram SET why='core_stop' WHERE bot=? AND id=? AND state!='done' AND why IS NOT 'core_stop'",
+                (self._bot, update_id),
+            ).rowcount != 0
+        return claim
+
     def done_messages(self, chat: int, leads: Iterable, why: str) -> None:
         leads = list(leads)
         self._run("a write", lambda conn: mark_done(conn, self._bot, chat, leads, why), None)

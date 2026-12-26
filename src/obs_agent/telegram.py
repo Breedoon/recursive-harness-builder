@@ -8393,10 +8393,11 @@ class TelegramBot:
         *,
         states: list[TelegramSessionState],
         bot: Any,
+        update_id: int,
     ) -> dict[str, int]:
         counts = {"interrupted": 0, "already_inactive": 0, "failed": 0}
         seen_routes: set[TelegramRoute] = set()
-        legacy_routes = {state.route for state in await self._stop_on_core(states)}
+        legacy_routes = {state.route for state in await self._stop_on_core(states, update_id=update_id)}
         for state in states:
             if state.route in seen_routes:
                 continue
@@ -8522,11 +8523,16 @@ class TelegramBot:
         state.hook_state.stop_latched_at = None
         logger.info("[task_stop] latch cleared route=%s reason=%s", state.route, reason)
 
-    @staticmethod
-    async def _stop_on_core(states: list[TelegramSessionState]) -> list[TelegramSessionState]:
+    def _core_stop_receipt(self, update_id: int | None):
+        if update_id is not None and self._update_table is not None and _updates.delivering():
+            return self._update_table.claim_core_stop(update_id)
+        return None
+
+    async def _stop_on_core(self, states: list[TelegramSessionState], *, update_id: int | None = None
+                            ) -> list[TelegramSessionState]:
         """Stops the agents on the new core among these, and gives back the others (obs-137.8)."""
         try:
-            return await core_runner.stop(states)
+            return await core_runner.stop(states, once=self._core_stop_receipt(update_id))
         except core_door.DoorClosed:
             logger.exception("[core] the door is closed; a stop falls back to ending the process")
             return states
@@ -11721,10 +11727,12 @@ class TelegramBot:
                 self._updates_stopped(chat_id, route.thread_id, before=update_id)
             if current is not None and current not in states:
                 states.append(current)
+            states = [state for state in states if state is not None]
+            already_stopped = core_runner.stop_saved(states, self._core_stop_receipt(update_id))
             for state in states:
-                if state is None:
-                    continue
                 self._updates_stopped(state.route.chat_id, state.route.thread_id, before=update_id)
+                if state.route in already_stopped:
+                    continue
                 self._mark_stop_requested(state)
                 self._mark_child_task_terminal_request(state.route, "stopped")
                 state.pending_messages = [
@@ -13461,7 +13469,7 @@ class TelegramBot:
         seen_routes = {candidate.route for candidate in states}
         states.extend(candidate for candidate in second_states if candidate.route not in seen_routes)
         stale += second_stale
-        counts = await self._interrupt_scoped_states(states=states, bot=context.bot)
+        counts = await self._interrupt_scoped_states(states=states, bot=context.bot, update_id=update.update_id)
         self._snapshot_after_stop()
         attempted = sum(counts.values())
         logger.info(
@@ -13534,7 +13542,7 @@ class TelegramBot:
                 current = self._get_state(route, create=False)
                 if current is not None:
                     states.insert(0, current)
-            counts = await self._interrupt_scoped_states(states=states, bot=context.bot)
+            counts = await self._interrupt_scoped_states(states=states, bot=context.bot, update_id=update.update_id)
             cancelled_tasks = await self._cancel_running_fork_tasks(status="stopped")
             self._snapshot_after_stop()
             logger.info(
@@ -13560,10 +13568,11 @@ class TelegramBot:
         states, apply_all = self._command_targets(
             route=route, args=["all"] if parsed.scope == "chat" else []
         )
+        legacy_routes = {state.route for state in await self._stop_on_core(states, update_id=update.update_id)}
         interrupt_sent = 0
         for state in states:
             state.last_bot = context.bot
-            if await self._request_route_interrupt(state):
+            if await self._request_route_interrupt(state, on_core=state.route not in legacy_routes):
                 interrupt_sent += 1
             if apply_all:
                 await self._cancel_route_fork_tasks(state.route, status="stopped")

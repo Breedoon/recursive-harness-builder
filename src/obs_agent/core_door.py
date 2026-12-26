@@ -324,10 +324,12 @@ class Door:
             os.fdatasync(out.fileno())
 
     def stop(self, agents: list[str], by: dict[str, str], first: dict[str, list[Message]] | None = None,
-             also: Callable[[sqlite3.Connection], None] | None = None) -> None:
-        """Stops agents, a whole tree in one step. ``first``: messages OBS still had for them, which came
-        before the stop. ``also`` as in ``put``."""
-        def work(db: sqlite3.Connection) -> None:
+             also: Callable[[sqlite3.Connection], None] | None = None,
+             *, once: Callable[[sqlite3.Connection], bool] | None = None) -> bool:
+        """Stops agents in one step. ``first`` is earlier OBS input; ``once`` claims a saved command."""
+        def work(db: sqlite3.Connection) -> bool:
+            if once is not None and not once(db):
+                return False
             who, at = json.dumps(by), now()
             for agent in agents:
                 messages = (first or {}).get(agent, [])
@@ -336,8 +338,9 @@ class Door:
                 db.execute("INSERT INTO stopping VALUES(?,?,?,NULL)", (agent, who, at))
             if also is not None:
                 also(db)
+            return True
 
-        self.step(work)
+        return self.step(work)
 
     def give_up(self, agent: str) -> list[str]:
         """The agent goes back to today's binary: its rows are taken away, unless something is still open or
