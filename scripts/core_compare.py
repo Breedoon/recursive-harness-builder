@@ -65,18 +65,22 @@ def metrics(begin, end, cache_read_weight, write_weight):
     requests = end.get('requests')
     if not end.get('usage_unknown') and isinstance(requests, list) and requests:
         weights = []
-        adjusted = []
+        hits = []
+        read = total = 0
         for r in requests:
             vals = [r.get(k) for k in ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens')]
             if any(not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in vals):
                 return out
             weights.append(vals[0] + cache_read_weight * vals[1] + write_weight * vals[2] + 5 * vals[3])
-            a = r.get('adjusted_cache')
-            if isinstance(a, (int, float)) and math.isfinite(a):
-                adjusted.append(a)
+            read += vals[1]
+            total += sum(vals[:3])
+            if type(r.get('adjusted_cache_hit')) is bool:
+                hits.append(int(r['adjusted_cache_hit']))
         out['weighted_tokens'] = sum(weights)
-        if adjusted:
-            out['adjusted_cache'] = statistics.mean(adjusted)
+        if total:
+            out['cache_read_share'] = read / total
+        if hits:
+            out['adjusted_cache_hit_share'] = statistics.mean(hits)
     return out
 
 
@@ -107,7 +111,7 @@ def bootstrap(by_hour, metric, threshold, seed):
         deltas.append(statistics.mean(y - x for x, y in sample))
     deltas.sort()
     lo, hi = deltas[74], deltas[2924]
-    margin = threshold if metric in ('unfinished', 'error', 'adjusted_cache', 'task_success') else abs(a) * threshold
+    margin = threshold if metric in ('unfinished', 'error', 'adjusted_cache_hit_share', 'cache_read_share', 'task_success') else abs(a) * threshold
     sufficient = (len(blocks) >= 8 and min(ns.values()) >= 30 and min(map(len, sessions.values())) >= 10
                   and all(ns[s] / eligible[s] >= .8 for s in ns))
     verdict = 'inconclusive'
@@ -115,6 +119,8 @@ def bootstrap(by_hour, metric, threshold, seed):
         verdict = 'higher than practical threshold (observational)'
     elif sufficient and hi < -margin:
         verdict = 'lower than practical threshold (observational)'
+    elif sufficient and -margin <= lo <= hi <= margin:
+        verdict = 'within practical threshold (observational)'
     return {'matched_hours': len(blocks), 'turns': ns, 'eligible_turns': eligible,
             'sessions': {k: len(v) for k, v in sessions.items()},
             'today_mean': a, 'core_mean': b, 'core_minus_today': diff,
@@ -206,12 +212,14 @@ def main():
             task_hours[int(started // 3600)][side].append({'metrics': measures, 'session': tid})
     report = {'model': args.model, 'since': args.since, 'until': args.until,
               'notes': ['Comparisons are observational, not causal; hours are bootstrap blocks and session dependence across hours is not captured.',
+                        'Cache read share is cached input / all input per turn. Adjusted hit share counts HITs among classifiable requests per turn (95% of adjusted prefix or >=50% and <2000 tokens apart).',
                         'Unmatched starts older than one hour are unfinished as of the cutoff, not necessarily failed; recent starts are censored.',
                         'Visible waits exclude unreported waits and queue delay. Transcript usage can differ from provider billing; unknown cache write TTL uses the specified assumption.',
                         'Task outcomes and cost per task require an independently complete task-to-turn and outcome ledger; completeness is asserted by that ledger, not verified here.',
                         'Coverage excludes events that failed before a begin was persisted; a dropped end looks unfinished.'],
               'quality': dict(quality), 'metrics': {}}
-    for metric, threshold in [('weighted_tokens', .05), ('adjusted_cache', .02), ('error', .02),
+    for metric, threshold in [('weighted_tokens', .05), ('cache_read_share', .02),
+                              ('adjusted_cache_hit_share', .02), ('error', .02),
                               ('unfinished', .02), ('visible_wait_seconds', .05)]:
         result = bootstrap(hours, metric, threshold, 137)
         result['coverage_all_hours'] = {side: sum(metric in r['metrics'] for groups in hours.values() for r in groups[side]) for side in ('today', 'core')}

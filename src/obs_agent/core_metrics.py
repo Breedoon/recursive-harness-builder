@@ -93,19 +93,23 @@ def _usage(path: Path, start: int, end: int, fresh_session: str | None = None) -
     for i, r in enumerate(requests):
         if r['pos'] < start:
             continue
-        adjusted = None
+        adjusted = hit = None
         if i and r['cache_read_input_tokens'] is not None and requests[i - 1]['cache_read_input_tokens'] is not None:
             prev = requests[i - 1]
             denom = prev['input_tokens'] + prev['cache_read_input_tokens'] + prev['cache_creation_input_tokens'] - baseline
-            if denom > 0:
-                adjusted = (r['cache_read_input_tokens'] - baseline) / denom
+            if denom > 0 and prev['model'] == r['model']:
+                read = r['cache_read_input_tokens'] - baseline
+                adjusted = read / denom
+                # jsonl-analysis/cache_hit.py: rates can be negative or >1.
+                # Compare HIT frequencies, not the unbounded raw ratios.
+                hit = adjusted >= .95 or (abs(denom - read) < 2000 and adjusted >= .5)
         measured = {k: r[k] for k in ('model', *names)}
         if r['cache_read_input_tokens'] is None:
             # Native Responses supplies the total less any known writes here,
             # not a measured count of uncached tokens.
             measured['total_input_tokens'] = r['input_tokens'] + r['cache_creation_input_tokens']
             measured['input_tokens'] = None
-        out.append(measured | {'adjusted_cache': adjusted})
+        out.append(measured | {'adjusted_cache': adjusted, 'adjusted_cache_hit': hit})
     missing = any(r['cache_read_input_tokens'] is None for r in out)
     return out, 'missing cache detail' if missing else None
 
