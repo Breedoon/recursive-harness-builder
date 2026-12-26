@@ -216,10 +216,18 @@ async def replay_calls(lane, scope, sessions, required):
         assert proof['comparisons_by_hook'].get('PreToolUse:' + hook + '.py', 0) > 0, hook
 
 
+async def test_rollout_tool_smoke(lane):
+    await paired_tools(lane, smoke=True)
+
+
 async def test_rollout_tool_handlers(lane):
+    await paired_tools(lane, smoke=False)
+
+
+async def paired_tools(lane, *, smoke):
     candidate = Path(lane.manifest['canary_cli']).parent
-    script = candidate.parent / 'guard-intool/probe-14a3b07.py'
-    root = '/workspace/runtime/state/intool'
+    script = candidate.parent / 'guard-intool/probe-ea2d417.py'
+    root = '/workspace/runtime/state/intool-smoke' if smoke else '/workspace/runtime/state/intool'
     inputs = []
     for scope in ('timer', 'inbox'):
         record = lane.lane_dir / f'guard-{scope}-inputs.json'
@@ -229,11 +237,13 @@ async def test_rollout_tool_handlers(lane):
                              f'{BASE}/{candidate.name}/obs-cli', root, *inputs, timeout=360,
                              env={'OBS_TEST_LANE': '1', 'OBS_CONTROL_DISABLE': '1',
                                   'OBS_CONTROL_DIR': root + '/control', 'OBS_SHUTDOWN_SENTINEL': root + '/sentinel',
+                                  'OBS_PROBE_CASES': 'launch_valid,cron_negative,send_r38' if smoke else '',
                                   'PYTHONPATH': lane.info['code_dir'] + '/src'})
-    (lane.lane_dir / 'tool-verdicts.jsonl').write_text(result['stdout'])
+    name = 'tool-smoke.jsonl' if smoke else 'tool-verdicts.jsonl'
+    (lane.lane_dir / name).write_text(result['stdout'])
     assert result['rc'] == 0, (result['rc'], result['stderr'][-1200:])
     summary = json.loads(result['stdout'].splitlines()[-1])
-    assert summary['failed'] == 0 and summary['recorded_inputs_replayed'] >= 3, summary
+    assert summary['failed'] == 0 and (summary['cases'] == 3 if smoke else summary['recorded_inputs_selected'] >= 3), summary
 
 
 async def test_rollout_protected_edits(lane):
