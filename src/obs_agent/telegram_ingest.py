@@ -6,6 +6,7 @@ import asyncio
 import fcntl
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -14,9 +15,12 @@ import signal
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from obs_agent.voice_chunks import chunks, recut
 
 if TYPE_CHECKING:
     from telegram import Message, Update
@@ -39,6 +43,7 @@ TranscriptionProgress = Callable[[str], Awaitable[None]]
 
 logger = logging.getLogger(__name__)
 _DEFAULT_FAST_VOICE = "/workspace/runtime/bin/voice-asr"
+_TRANSCRIPTION_GPU_FIFO = Path("/workspace/runtime/transcription/run/gpu-fifo")
 _FAST_MAX_SECONDS = 185.0
 _FAST_CALL_TIMEOUT = 16.0
 _DEFAULT_CPU_PYTHON = "/workspace/runtime/transcription/venv/bin/python"
@@ -168,6 +173,7 @@ class TelegramInboundNormalizer:
         self._fast_voice_script = fast_voice_script or Path(
             os.environ.get("OBS_FAST_VOICE_SCRIPT", _DEFAULT_FAST_VOICE)
         )
+        self._long_voice_slot = asyncio.Lock()
         self._boot_id = uuid.uuid4().hex
         self._boot_root = self._temp_root / self._boot_id
         self._initialized = False
@@ -581,13 +587,26 @@ class TelegramInboundNormalizer:
             "correlation_id": correlation_id,
             "report_progress": report_progress,
         }
+        transcript = dest_dir / f"{title}.md"
         if 0 < duration <= _FAST_MAX_SECONDS:
             try:
-                await self._run_fast_transcription(audio_file, dest_dir / f"{title}.md", correlation_id)
+                await self._run_fast_transcription(audio_file, transcript, correlation_id)
                 return
             except Exception as exc:
                 write_voice_stage(dest_dir, "fast_unavailable", correlation_id=correlation_id,
                                   error=type(exc).__name__)
+        elif duration > _FAST_MAX_SECONDS:
+            try:
+                if self._long_voice_slot.locked():
+                    raise RuntimeError("another long voice is using the fast lane")
+                async with self._long_voice_slot:
+                    await self._run_chunked_transcription(audio_file, transcript, correlation_id,
+                                                          duration, report_progress)
+                return
+            except Exception as exc:
+                write_voice_stage(dest_dir, "fast_chunked_unavailable", correlation_id=correlation_id,
+                                  error=type(exc).__name__)
+                started = time.monotonic()  # Give today's whole-file route its normal budget.
 
         long = duration > LONG_VOICE_SECONDS
         errors = []
@@ -625,20 +644,126 @@ class TelegramInboundNormalizer:
         raise RuntimeError("voice transcription failed on GPU and CPU: " + " | ".join(errors))
 
     async def _run_fast_transcription(self, audio: Path, transcript: Path, correlation_id: str) -> None:
+        data = await self._decode_fast_voice(audio, correlation_id)
+        self._write_fast_transcript(transcript, data)
+        write_voice_stage(transcript.parent, "fast_complete", correlation_id=correlation_id,
+                          **{k: data.get(k) for k in ("queue_seconds", "audio_seconds", "decode_seconds")})
+
+    async def _run_chunked_transcription(
+        self, audio: Path, transcript: Path, correlation_id: str, duration: float,
+        report_progress: TranscriptionProgress,
+    ) -> None:
+        started = last_report = time.monotonic()
+        progress_task = None
+        segments = []
+        languages = set()
+        ends = []
+        totals = dict.fromkeys(("queue_seconds", "audio_seconds", "decode_seconds"), 0.0)
+        quality_recuts = 0
+        if not self._fast_voice_script.is_file():
+            raise FileNotFoundError("local voice lane unavailable")
+
+        async def decode(path: Path, span: float) -> dict[str, Any]:
+            # Yield before each serial request, including a recut. Never take
+            # the canonical lock or queue multiple long-voice requests.
+            if (any(_TRANSCRIPTION_GPU_FIFO.glob("*.ticket.json"))
+                    or (_TRANSCRIPTION_GPU_FIFO / "owner.json").exists()):
+                raise RuntimeError("canonical transcription has GPU priority")
+            reply = await self._decode_fast_voice(path, uuid.uuid4().hex)
+            if not math.isclose(reply["duration_seconds"], span, abs_tol=0.005):
+                raise ValueError("fast voice chunk duration mismatch")
+            for key in totals:
+                totals[key] += float(reply.get(key, 0) or 0)
+            return reply
+
+        def timing_issue(reply: dict[str, Any]) -> bool:
+            return any(type(reply.get(key)) is int and reply[key] > 0
+                       for key in ("segments_dropped_past_end", "segments_end_overrun"))
+
+        def append(reply: dict[str, Any], start: float, end: float) -> None:
+            if reply["status"] != "ok" or timing_issue(reply):
+                raise ValueError("incomplete fast voice chunk")
+            for segment in reply["segments"]:
+                segments.append({**segment, "start": min(end, start + segment["start"]),
+                                 "end": min(end, start + segment["end"])})
+            if reply["segments"]:
+                languages.add(reply["language"])
+            ends.append(end)
+
+        async def recover_timing(path: Path, span: float):
+            # Try at most two distinct contexts, and only for valid replies
+            # whose timeline overran. Never retry transport or no-speech failures.
+            previous = None
+            for horizon in (65, 45):
+                split = await recut(path, horizon)
+                if split is None or split[2] == previous:
+                    continue
+                left, right, offset = split
+                previous = offset
+                first = await decode(left, offset)
+                if timing_issue(first):
+                    continue
+                if first["status"] != "ok":
+                    break
+                second = await decode(right, span - offset)
+                if timing_issue(second):
+                    continue
+                if second["status"] == "ok":
+                    return first, second, offset
+                break
+            raise ValueError("could not recover fast voice chunk timing")
+
+        try:
+            async with aclosing(chunks(audio, transcript.parent, duration)) as pieces:
+                async for path, start, end in pieces:
+                    result = await decode(path, end - start)
+                    if timing_issue(result):
+                        first, result, offset = await recover_timing(path, end - start)
+                        middle = start + offset
+                        append(first, start, middle)
+                        start = middle
+                        quality_recuts += 1
+                    append(result, start, end)
+                    now = time.monotonic()
+                    if (duration >= LONG_VOICE_SECONDS and end < duration - 5
+                            and now - last_report >= (15 if progress_task is None else 30)
+                            and (progress_task is None or progress_task.done())):
+                        last_report = now
+                        progress_task = asyncio.create_task(report_progress(
+                            f"Transcribing voice message: {min(99, int(100 * end / duration))}% of audio processed."
+                        ))
+        finally:
+            if progress_task is not None:
+                progress_task.cancel()
+                await asyncio.gather(progress_task, return_exceptions=True)
+        if not ends:
+            raise ValueError("empty long voice input")
+        data = {"transcription_lane": "interactive_chunked", "status": "ok",
+                "correlation_id": correlation_id, "device": "cuda", "compute_type": "float16",
+                "model": result["model"], "language": next(iter(languages)) if len(languages) == 1 else (
+                    "mul" if languages else "und"), "duration_seconds": round(ends[-1], 3),
+                "chunk_ends_seconds": [round(x, 3) for x in ends], "segments": segments,
+                "text": " ".join(s["text"] for s in segments), "seconds": time.monotonic() - started}
+        self._write_fast_transcript(transcript, data)
+        write_voice_stage(transcript.parent, "fast_chunked_complete", correlation_id=correlation_id,
+                          chunks=len(ends), quality_recuts=quality_recuts, elapsed_seconds=data["seconds"], **totals)
+
+    async def _decode_fast_voice(self, audio: Path, correlation_id: str) -> dict[str, Any]:
         proc = await asyncio.create_subprocess_exec(
             str(self._fast_voice_script), str(audio), "--json", "--correlation-id", correlation_id,
             "--timeout", str(_FAST_CALL_TIMEOUT), stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
+        communication = asyncio.create_task(proc.communicate())
         try:
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=_FAST_CALL_TIMEOUT + 0.5)
+            stdout, _ = await asyncio.wait_for(asyncio.shield(communication), timeout=_FAST_CALL_TIMEOUT + 0.5)
         except BaseException:
             if proc.returncode is None:
                 try:
                     proc.kill()
                 except ProcessLookupError:
                     pass
-                await proc.wait()
+            await asyncio.gather(communication, return_exceptions=True)
             raise
         if proc.returncode != 0:
             raise RuntimeError("local voice lane unavailable")
@@ -655,7 +780,6 @@ class TelegramInboundNormalizer:
         if not 0 < duration <= _FAST_MAX_SECONDS or not isinstance(data["segments"], list):
             raise RuntimeError("invalid local voice duration or segments")
         segments = []
-        words = []
         previous_start = 0.0
         for segment in data["segments"]:
             start, end = float(segment["start"]), float(segment["end"])
@@ -663,27 +787,33 @@ class TelegramInboundNormalizer:
             if not line or not previous_start <= start <= end <= duration:
                 raise RuntimeError("invalid local voice segment")
             previous_start = start
-            words.append(line)
-            segments.append(f"- `{start:.3f}-{end:.3f}` {line}")
-        if text != " ".join(words):
+            segments.append({"start": start, "end": end, "text": line})
+        if text != " ".join(s["text"] for s in segments):
             raise RuntimeError("inconsistent local voice result")
-        note = "\n\n> [!warning] Automatic transcription may be incomplete." if status == "degraded" else ""
-        metadata = {"transcription_status": status, "transcription_engine": "faster-whisper",
-                    "transcription_lane": "interactive", "correlation_id": correlation_id,
-                    **{k: data[k] for k in ("device", "compute_type", "model", "language", "duration_seconds")},
+        return {**data, "text": text, "duration_seconds": duration, "segments": segments}
+
+    @staticmethod
+    def _write_fast_transcript(transcript: Path, data: dict[str, Any]) -> None:
+        note = "\n\n> [!warning] Automatic transcription may be incomplete." if data["status"] == "degraded" else ""
+        metadata = {"transcription_status": data["status"], "transcription_engine": "faster-whisper",
+                    "transcription_lane": data.get("transcription_lane", "interactive"),
+                    **{k: data[k] for k in ("correlation_id", "device", "compute_type", "model", "language",
+                                            "duration_seconds")},
                     "elapsed_seconds": data["seconds"]}
+        if "chunk_ends_seconds" in data:
+            metadata["chunk_ends_seconds"] = data["chunk_ends_seconds"]
         header = "\n".join(f"{key}: {json.dumps(value)}" for key, value in metadata.items())
-        staged = transcript.with_suffix(f".{correlation_id}.part")
+        staged = transcript.with_suffix(f".{data['correlation_id']}.part")
         fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as out:
-                out.write(f"---\n{header}\n---\n\n# Transcript\n\n{text or '[No speech detected]'}{note}\n\n## Segments\n\n")
-                out.write("\n".join(segments) + "\n")
+                text = data["text"] or "[No speech detected]"
+                out.write(f"---\n{header}\n---\n\n# Transcript\n\n{text}{note}\n\n## Segments\n\n")
+                for s in data["segments"]:
+                    out.write(f"- `{s['start']:.3f}-{s['end']:.3f}` {s['text']}\n")
             staged.replace(transcript)
         finally:
             staged.unlink(missing_ok=True)
-        write_voice_stage(transcript.parent, "fast_complete", correlation_id=correlation_id,
-                          **{k: data.get(k) for k in ("queue_seconds", "audio_seconds", "decode_seconds")})
 
     async def _run_cpu_transcription(
         self,

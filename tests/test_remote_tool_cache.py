@@ -21,6 +21,29 @@ import uuid
 import pytest
 
 
+def test_spark_proxy_and_daemon_use_one_tool_store_without_merging_logs(tmp_path, monkeypatch):
+    from obs_agent import remote_tool_snapshot as snapshots
+
+    monkeypatch.setattr(snapshots, "_DEFAULT_LOG_DIR", tmp_path / "daemon")
+    spark = Path("/workspace/runtime/logs/spark-cache-proxy")
+    private = tmp_path / "spark-cache-proxy"
+    monkeypatch.setenv("SUPERVISOR_PROCESS_NAME", "spark-cache-proxy")
+    monkeypatch.setenv("CACHE_PROXY_LOG_DIR", str(spark))
+    assert snapshots._db_path(private).is_relative_to(private)
+    assert snapshots._db_path(spark).is_relative_to(tmp_path / "daemon")
+    sid = str(uuid.uuid4())
+    tool = "mcp__test__weather"
+    for arg in ("string", "integer"):
+        snapshots.pin_external_tools({"messages": [{}], "tools": [
+            {"name": tool, "input_schema": {"type": arg}},
+        ]}, sid, log_dir=spark)
+    assert os.environ["CACHE_PROXY_LOG_DIR"] == str(spark)
+    monkeypatch.delenv("SUPERVISOR_PROCESS_NAME")
+    monkeypatch.delenv("CACHE_PROXY_LOG_DIR")
+    assert snapshots._db_path(spark).is_relative_to(spark)
+    assert "changed the arguments" in snapshots.external_tool_error(sid, tool)
+
+
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = "mcp__cache_fixture__"
 MODEL = "gpt-6.2-sol"

@@ -25,6 +25,11 @@ _DEFAULT_LOG_DIR = Path(__file__).resolve().parents[2] / ".obs-agent" / "cache-p
 
 def _db_path(log_dir=None):
     root = Path(log_dir or os.environ.get("CACHE_PROXY_LOG_DIR", _DEFAULT_LOG_DIR))
+    # The supervised Spark proxy has private request logs, but its tool calls
+    # run in the same OBS daemon as hosted calls. Share only the snapshot DB.
+    if (root == Path("/workspace/runtime/logs/spark-cache-proxy")
+            and os.environ.get("SUPERVISOR_PROCESS_NAME") == "spark-cache-proxy"):
+        root = _DEFAULT_LOG_DIR
     return root / "remote-tools" / "snapshots.sqlite3"
 
 

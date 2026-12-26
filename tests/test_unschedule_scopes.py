@@ -634,6 +634,17 @@ def _remaining(bot):
     return set(bot._topic_schedules_by_id)
 
 
+async def _reply(bot, ctx):
+    import asyncio
+
+    # The daemon starts the outbox at boot. Direct handler tests must start it too.
+    await bot._ensure_background_poller(ctx.bot)
+    async with asyncio.timeout(10):
+        while not ctx.bot.send_message.await_count:
+            await asyncio.sleep(0.01)
+    return ctx.bot.send_message.await_args.kwargs["text"]
+
+
 class TestParseScopeArgs:
     def test_scopes_flags_and_mentions(self):
         assert schedule_scope.parse_scope_args([]).scope is None
@@ -665,7 +676,8 @@ class TestScopedUnschedule:
             ctx.args = ["branch"]
             await bot.handle_unschedule(_make_update("/unschedule branch", thread_id=101), ctx)
         assert _remaining(bot) == {"s-root", "s-sibling", "s-other"}
-        text = " ".join(c.kwargs["text"] for c in ctx.bot.send_message.call_args_list)
+        await _reply(bot, ctx)
+        text = " ".join(c.kwargs["text"] for c in ctx.bot.send_message.await_args_list)
         assert "removed 2 schedule(s)" in text and "s-leaf" in text
 
     async def test_tree_from_leaf_covers_whole_tree_not_other_trees(self, config, ownership_files):
@@ -691,7 +703,7 @@ class TestScopedUnschedule:
             ctx.args = ["tree"]
             await bot.handle_unschedule(_make_update("/unschedule tree", thread_id=101), ctx)
             assert _remaining(bot) == {"s-resp", "s-adopted"}
-            text = ctx.bot.send_message.call_args.kwargs["text"]
+            text = await _reply(bot, ctx)
             assert "kept 2 protected" in text and "--include-protected" in text
             ctx = _make_context()
             ctx.args = ["tree", "--include-protected"]
@@ -709,7 +721,7 @@ class TestScopedUnschedule:
         ctx.args = ["all"]
         await bot.handle_unschedule(_make_update("/unschedule all", thread_id=1), ctx)
         assert _remaining(bot) == {"s-resp"}
-        text = ctx.bot.send_message.call_args.kwargs["text"]
+        text = await _reply(bot, ctx)
         assert f"- {OTHER_TEAM}: 1" in text and f"- {TEAM}: 2" in text
 
     async def test_unreadable_owner_data_degrades_to_report(self, config, monkeypatch, tmp_path):
@@ -725,7 +737,7 @@ class TestScopedUnschedule:
             ctx.args = ["tree"]
             await bot.handle_unschedule(_make_update("/unschedule tree"), ctx)
         assert _remaining(bot) == set()
-        assert "owner data incomplete" in ctx.bot.send_message.call_args.kwargs["text"]
+        assert "owner data incomplete" in await _reply(bot, ctx)
 
     async def test_single_id_with_scope_words_still_works(self, config):
         bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
@@ -757,7 +769,7 @@ class TestStopAllEveryTree:
         elsewhere.session_manager._client.interrupt.assert_awaited_once()
         assert elsewhere.hook_state.interrupt_flag is True
         assert idle.hook_state.interrupt_flag is False  # idle disconnected routes untouched
-        text = ctx.bot.send_message.call_args.kwargs["text"]
+        text = await _reply(bot, ctx)
         assert "every tree" in text and "interrupted 2" in text and "/unschedule all" in text
 
     async def test_stop_all_marks_child_tasks_stopped_not_resumed(self, config):
