@@ -166,8 +166,15 @@ def choose(sessions, canary, record):
         binary = record.cli_path if prior else str(Path(cli.RELEASES_ROOT) / ('core-' + canary.core['release']) / 'obs-cli')
         if not binary or not cli.is_release_path(binary) or not is_core_binary(binary) or not os.access(binary, os.X_OK):
             raise ValueError('core release unavailable')
+        import subprocess
         from obs_agent.core_guards import ready
         folder = Path(binary).parent
+        if folder.is_symlink() or Path(binary).is_symlink():
+            raise ValueError('release must be pinned, not a symlink')
+        probe = subprocess.run([binary, '--obs-capabilities'], timeout=5, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
+        if not {b'obs-settings-guards-v1', b'responses-v1'} <= set(probe.stdout.split()):
+            raise ValueError('core lacks fixed guard or native GPT support')
         ok, why = ready(folder / 'hooks', config.vault_path / '.claude/settings.json', folder / 'programs/guards.py')
         if not ok:
             log.error('Guard preflight failed: %s', why)
@@ -192,6 +199,8 @@ def configure(sessions, options):
     folder = Path(sessions.core).parent
     options.env.update(OBS_CORE_HOOKS=str(folder / 'hooks'),
                        OBS_CORE_GUARDS_PROGRAM=str(folder / 'programs/guards.py'),
+                       OBS_CORE_MEMORY_ENABLED='0',  # piece 5 replaces checkpoint_hook.py, not a child env
+                       OBS_CORE_ADDRESS='',
                        OBS_CORE_GUARDS_SETTINGS=str(cfg.vault_path / '.claude/settings.json'),
                        OBS_CORE_ROLLOUT_DB=str(database(cfg.telegram_state_db_path)),
                        OBS_CORE_RESPONSES_MODELS=model if model.startswith('gpt-') else '',
