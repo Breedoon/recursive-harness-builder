@@ -412,8 +412,10 @@ Any change to one of these (each carries a `CACHE-PREFIX WARNING` comment;
 - **External MCP tool snapshots (vault-ogfwp).** On 25 December, an Exa
   description change and optional argument changed `tools[13]`; the next
   request of a warm Claude conversation read zero cached tokens. The legacy
-  proxy now freezes external MCP definitions (not built-ins or the OBS SDK
-  server) by the actual CLI session UUID, including an empty external list.
+  proxy freezes external MCP definitions and the two resource wrappers that
+  the CLI adds or removes with remote resource support. Other built-ins and
+  the OBS SDK server stay live. The snapshot is keyed by the actual CLI
+  session UUID and includes an empty external list.
   The DB lives at `CACHE_PROXY_LOG_DIR/remote-tools/snapshots.sqlite3` and is
   not part of the evictable request log. Keep it with session state across
   restarts and preserve JSONL fork provenance. Forks/recoveries with copied
@@ -426,14 +428,17 @@ Any change to one of these (each carries a `CACHE-PREFIX WARNING` comment;
     pre-start capture when one is available in the prior two hours. That protects
     the shape actually cached; using an older original shape could cause a miss.
     If evidence was evicted, never captured or redacted in a tool definition,
-    the session still resumes with its first observed list. `norm.remote_tools`
-    distinguishes `legacy-warm`, `inherited`, `recorded-without-prior` and
+    the session still resumes with its first observed list. Tool-less helpers
+    and recognized compaction calls never seed or update a snapshot.
+    `norm.remote_tools` distinguishes `legacy-warm`, `inherited`, `recorded-without-prior` and
     ordinary pins; read `norm.as_is` for persistence errors. This does not
     repair an already-changed cache or make a provider report a hit.
   - **Calls:** Removed/renamed tools stay visible in the cached prefix but the
     CLI reports them unavailable; it never substitutes a replacement. A known
     incompatible input schema is rejected as a tool result with a reason; a
     proven optional addition to a closed schema can continue serving old calls.
+    If OBS cannot read an existing snapshot, that call gets a retryable error
+    instead of executing without the contract check.
     A change not advertised by the server can only be caught by the call's own
     server response. A fresh conversation can see and call the new list.
   - **Checks:** `scripts/cache_regression.py remote_tools` drives a real HTTP

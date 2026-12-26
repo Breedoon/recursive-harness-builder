@@ -2268,11 +2268,9 @@ class RequestLogger:
         self._put(("barrier", done))
         done.wait(timeout)
 
-    # -- writer thread --
-
     def legacy_tools(self, session_id: str) -> list | None:
         """Rollout: recover the latest warm tool shape from before this start."""
-        from obs_agent.remote_tool_snapshot import is_external_mcp
+        from obs_agent.remote_tool_snapshot import is_mcp_advertisement
 
         with self._legacy_tools_lock:
             if self._legacy_tools_index is None:
@@ -2305,8 +2303,8 @@ class RequestLogger:
             except (OSError, ValueError, EOFError):
                 continue
             tools = body.get("tools")
-            if isinstance(tools, list):
-                if any("[REDACTED:" in json.dumps(t) for t in tools if is_external_mcp(t.get("name"))):
+            if isinstance(tools, list) and tools and not _is_compaction_request(body):
+                if any("[REDACTED:" in json.dumps(t) for t in tools if is_mcp_advertisement(t.get("name"))):
                     return None  # never advertise a request-log redaction as a tool definition
                 return sorted(tools, key=lambda t: t.get("name", ""))
         return None
@@ -2998,7 +2996,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             data, info = normalize_request(data)
             # Pin after tool sorting, before provider schema/TTL edits. Those
             # edits still run on every request; pinning does not replace them.
-            if self.path.split("?", 1)[0] == "/v1/messages":
+            if self.path.split("?", 1)[0] == "/v1/messages" and not _is_compaction_request(data):
                 try:
                     from obs_agent.remote_tool_snapshot import pin_external_tools
                     info["remote_tools"] = pin_external_tools(
@@ -3197,7 +3195,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                      ("action", "billing", "strings", "reminders", "git_status",
                       "tools", "metadata", "effort_stripped", "schema_sanitized",
                       "dynamic_boundary", "ws_trimmed", "volatile_pin", "ttl_pin", "cache_key",
-                      "local_compact", "media_floor", "max_tokens", "turn_priority", "spark_pi_night", "as_is")
+                      "remote_tools", "local_compact", "media_floor", "max_tokens", "turn_priority",
+                      "spark_pi_night", "as_is")
                      if isinstance(info, dict) and k in info},
             # which proxy code produced these bytes (load-time hash, short)
             "proxy_source": _LOADED_SOURCE_SHA256[:12],

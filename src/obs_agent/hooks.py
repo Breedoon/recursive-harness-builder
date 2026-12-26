@@ -725,7 +725,7 @@ def _make_immutable_check(config: OBSConfig) -> CheckFn:
             reason = external_tool_error(hook_input.get("session_id"), tool_name)
         except (OSError, ValueError, sqlite3.Error) as e:
             _log.warning("Could not check the remote tool snapshot: %s", type(e).__name__)
-            return None
+            return _deny("Cannot check the saved remote tool definition right now. Retry the call or use another tool.")
         return _deny(reason) if reason else None
 
     return _check

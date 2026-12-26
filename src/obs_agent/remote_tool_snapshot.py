@@ -19,6 +19,7 @@ import zlib
 
 
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+_MCP_RESOURCE_TOOLS = {"ListMcpResourcesTool", "ReadMcpResourceTool"}
 _DEFAULT_LOG_DIR = Path(__file__).resolve().parents[2] / ".obs-agent" / "cache-proxy-log"
 
 
@@ -32,6 +33,12 @@ def is_external_mcp(name: str) -> bool:
     return isinstance(name, str) and name.startswith("mcp__") and not name.startswith("mcp__obs-agent__")
 
 
+def is_mcp_advertisement(name: str) -> bool:
+    # The CLI adds these native wrappers only while an MCP server advertises
+    # resources. A server disappearing must not move this part of the prefix.
+    return name in _MCP_RESOURCE_TOOLS or is_external_mcp(name)
+
+
 def _dump(value) -> str:
     # Keep field order: reading the snapshot must not re-order tool bytes.
     return json.dumps(value, separators=(",", ":"))
@@ -39,10 +46,10 @@ def _dump(value) -> str:
 
 def _capture(tools):
     return {
-        "external": [t for t in tools if is_external_mcp(t.get("name"))],
-        "native_names": [t.get("name") for t in tools if not is_external_mcp(t.get("name"))],
+        "mcp": [t for t in tools if is_mcp_advertisement(t.get("name"))],
+        "native_names": [t.get("name") for t in tools if not is_mcp_advertisement(t.get("name"))],
         "native_markers": {t["name"]: [list(t).index("cache_control"), t["cache_control"]]
-                           for t in tools if not is_external_mcp(t.get("name"))
+                           for t in tools if not is_mcp_advertisement(t.get("name"))
                            and "name" in t and "cache_control" in t},
     }
 
@@ -112,7 +119,7 @@ def _read(db, session_id):
 def pin_external_tools(body: dict, session_id: str, *, log_dir=None, legacy_tools=None) -> dict:
     """Record or replay the wire-equivalent external MCP list before route edits."""
     tools = body.get("tools")
-    if not _UUID.fullmatch(session_id) or not isinstance(tools, list) or not body.get("messages"):
+    if not _UUID.fullmatch(session_id) or not isinstance(tools, list) or not tools or not body.get("messages"):
         return {}  # tool-less utility calls are not the conversation
     current = _capture(tools)
     status = "pinned"
@@ -140,8 +147,8 @@ def pin_external_tools(body: dict, session_id: str, *, log_dir=None, legacy_tool
                 db.execute("INSERT OR IGNORE INTO snapshots(session_id, tools) VALUES (?, ?)", (session_id, seed))
             row = _read(db, session_id)
         frozen = json.loads(zlib.decompress(row[0]))
-        live_by_name = {t["name"]: t for t in current["external"]}
-        frozen_by_name = {t["name"]: t for t in frozen["external"]}
+        live_by_name = {t["name"]: t for t in current["mcp"] if is_external_mcp(t["name"])}
+        frozen_by_name = {t["name"]: t for t in frozen["mcp"] if is_external_mcp(t["name"])}
         blocked = {name: "not advertised at the start of this conversation"
                    for name in live_by_name.keys() - frozen_by_name.keys()}
         for name, tool in frozen_by_name.items():
@@ -155,15 +162,15 @@ def pin_external_tools(body: dict, session_id: str, *, log_dir=None, legacy_tool
             with db:
                 db.execute("UPDATE snapshots SET blocked=? WHERE session_id=?", (blocked_json, session_id))
 
-    changed = _dump(current["external"]) != _dump(frozen["external"])
+    changed = _dump(current["mcp"]) != _dump(frozen["mcp"])
     # A CLI marker can move from a built-in to a newly added external tool or
     # vice versa. Restore placement only when the native tool roster is intact;
     # never hide a deliberate change to native/OBS capabilities or definitions.
     same_native = current["native_names"] == frozen["native_names"]
-    restore_markers = (same_native and bool(current["external"] or frozen["external"])
+    restore_markers = (same_native and bool(current["mcp"] or frozen["mcp"])
                        and _dump(current["native_markers"]) != _dump(frozen["native_markers"]))
     if changed or restore_markers:
-        native = [t for t in tools if not is_external_mcp(t.get("name"))]
+        native = [t for t in tools if not is_mcp_advertisement(t.get("name"))]
         if restore_markers:
             marks = frozen["native_markers"]
             for i, t in enumerate(native):
@@ -174,8 +181,8 @@ def pin_external_tools(body: dict, session_id: str, *, log_dir=None, legacy_tool
                         pos, value = marks[name]
                         fields.insert(pos, ("cache_control", value))
                     native[i] = dict(fields)
-        body["tools"] = sorted(native + frozen["external"], key=lambda t: t.get("name", ""))
-    return {"status": status, "restored": changed or restore_markers, "unavailable": len(blocked)}
+        body["tools"] = sorted(native + frozen["mcp"], key=lambda t: t.get("name", ""))
+    return {"status": status, "restored": changed or restore_markers, "blocked_external": len(blocked)}
 
 
 def external_tool_error(session_id, name) -> str | None:

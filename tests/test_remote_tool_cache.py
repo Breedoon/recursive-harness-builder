@@ -2,13 +2,14 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import sys
 from threading import Lock, Thread
@@ -33,7 +34,8 @@ def _mcp_tool(name, description, *, required=(), properties=None):
 
 @contextmanager
 def _fixture_service():
-    state = SimpleNamespace(cache=set(), wire={}, calls=[], results={}, listing=[], lock=Lock())
+    state = SimpleNamespace(cache=set(), wire={}, calls=[], results={}, listing=[], resources=False,
+                            lock=Lock(), lock_snapshot_db=None)
 
     class Fixture(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -66,10 +68,15 @@ def _fixture_service():
             method = body["method"]
             result = {}
             if method == "initialize":
-                result = {"protocolVersion": body["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                capabilities = {"tools": {}}
+                if state.resources:
+                    capabilities["resources"] = {}
+                result = {"protocolVersion": body["params"]["protocolVersion"], "capabilities": capabilities,
                           "serverInfo": {"name": "fixture", "version": "1"}}
             elif method == "tools/list":
                 result = {"tools": state.listing}
+            elif method == "resources/list":
+                result = {"resources": []}
             elif method == "tools/call":
                 state.calls.append(body["params"])
                 result = {"content": [{"type": "text", "text": "remote call succeeded"}]}
@@ -93,10 +100,18 @@ def _fixture_service():
                      "cache_creation_input_tokens": 100 - cached, "output_tokens": 1}
             blocks = [{"type": "text", "text": "continued"}]
             if label == "Exercise the stale tools.":
-                blocks = [{"type": "tool_use", "name": PREFIX + name, "id": f"toolu_fixture_{name}", "input": args}
-                          for name, args in (("removed", {}), ("changed", {"q": "example"}), ("compatible", {}))]
+                calls = [(PREFIX + "removed", {}), (PREFIX + "changed", {"q": "example"}),
+                         (PREFIX + "compatible", {}), ("ListMcpResourcesTool", {}),
+                         ("ReadMcpResourceTool", {"server": "cache_fixture", "uri": "fixture://resource"})]
+                blocks = [{"type": "tool_use", "name": name, "input": args,
+                           "id": f"toolu_fixture_{name.removeprefix(PREFIX)}"} for name, args in calls]
+            lock_path = state.lock_snapshot_db if label == "Check the stale tool under contention." else None
+            if lock_path:
+                state.lock_snapshot_db = None  # one tool response, then the fixture lets the turn continue
+                blocks = [{"type": "tool_use", "name": PREFIX + "changed",
+                           "input": {"q": "example"}, "id": "toolu_fixture_locked"}]
             stop = "tool_use" if blocks[0]["type"] == "tool_use" else "end_turn"
-            reply = {"id": "msg_fixture", "type": "message", "role": "assistant", "model": body["model"],
+            reply = {"id": "msg_fixture_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "model": body["model"],
                      "content": blocks, "stop_reason": stop, "stop_sequence": None, "usage": usage}
             if not body.get("stream"):
                 self._reply(reply)
@@ -111,8 +126,16 @@ def _fixture_service():
                                {"type": "content_block_stop", "index": i}])
             events += [{"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
                         "usage": {"output_tokens": 1}}, {"type": "message_stop"}]
-            self._reply("".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode(),
-                        "text/event-stream")
+            wire = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+            if lock_path:
+                # The proxy already compared the schemas. Hide that known
+                # incompatible state only while the real SDK hook reads it.
+                with closing(sqlite3.connect(lock_path, timeout=1)) as db:
+                    db.execute("BEGIN EXCLUSIVE")
+                    self._reply(wire, "text/event-stream")
+                    time.sleep(3.1)  # longer than the hook's two-second read timeout
+            else:
+                self._reply(wire, "text/event-stream")
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -153,7 +176,7 @@ def _proxy(upstream, tmp_path, log_dir, label, request_log_dir=None):
                 proc.wait(timeout=10)
 
 
-def _send(url, sid, label, tools, *, first=False):
+def _send(url, sid, label, tools, *, first=False, system=None):
     # Deliberately identical first messages even across independent sessions.
     cc = {"type": "ephemeral"}
     initial = {"role": "user", "content": [{"type": "text", "text": "shared first message"}]}
@@ -164,6 +187,8 @@ def _send(url, sid, label, tools, *, first=False):
                    {"role": "user", "content": [{"type": "text", "text": label, "cache_control": cc}]}]
     request = {"model": MODEL, "max_tokens": 8, "metadata": {"user_id": f"user_fixture_account__session_{sid}"},
                "messages": [initial] if first else initial, "tools": tools}
+    if system is not None:
+        request["system"] = [{"type": "text", "text": system}]
     req = urllib.request.Request(url + "/v1/messages", json.dumps(request).encode(),
                                  {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=20) as response:
@@ -204,8 +229,11 @@ def test_upgrade_reuses_recent_wire_without_requiring_old_snapshot(tmp_path):
     with _fixture_service() as (upstream, state):
         with _proxy(upstream, tmp_path, tmp_path / "previous", "previous", reports) as url:
             assert _send(url, sid, "", _wire_tools("old"), first=True) == 0
+            assert _send(url, sid, "side call without tools", []) == 0
+            compaction_prompt = "You are a helpful AI assistant tasked with summarizing conversations."
+            assert _send(url, sid, "compaction", _wire_tools("summary"), system=compaction_prompt) == 0
             deadline = time.monotonic() + 5
-            while not any(sid in p.read_text() for p in reports.glob("*/index.jsonl")):
+            while sum(p.read_text().count(sid) for p in reports.glob("*/index.jsonl")) < 3:
                 assert time.monotonic() < deadline, "scratch request logger did not flush its index"
                 time.sleep(0.03)
         with _proxy(upstream, tmp_path, tmp_path / "empty-store", "upgrade", reports) as url:
@@ -237,13 +265,15 @@ def test_real_cli_gets_tool_errors_and_continues(tmp_path, monkeypatch):
         args = SimpleNamespace(base_url=url, model=MODEL, cli_path=None)
         servers = {"cache_fixture": {"type": "http", "url": upstream + "/mcp"}}
         config = OBSConfig(vault_path=tmp_path / "cli" / "cwd")
-        state.listing = deepcopy(initial)
+        state.listing, state.resources = deepcopy(initial), True
         await driver._session(args, ["Start with the original list."], session_id=sid, mcp_servers=servers)
-        state.listing = deepcopy(current)
+        state.listing, state.resources = deepcopy(current), False
         async with driver.ClaudeSDKClient(options=driver._options(
             args, resume=sid, mcp_servers=servers, hooks=create_hook_matchers(config, HookState()),
         )) as client:
             assert await driver._turn(client, "Exercise the stale tools.") == "done"
+            state.lock_snapshot_db = log_dir / "remote-tools" / "snapshots.sqlite3"
+            assert await driver._turn(client, "Check the stale tool under contention.") == "done"
             assert await driver._turn(client, "Continue after errors.") == "done"
 
     with _fixture_service() as (upstream, state), _proxy(upstream, tmp_path, log_dir, "cli") as url:
@@ -254,4 +284,11 @@ def test_real_cli_gets_tool_errors_and_continues(tmp_path, monkeypatch):
     assert removed["is_error"] and PREFIX + "removed" in str(removed["content"])
     assert changed["is_error"] and "changed the arguments it accepts" in str(changed["content"])
     assert not state.results["toolu_fixture_compatible"].get("is_error")
-    assert "Continue after errors." in state.wire
+    locked = state.results["toolu_fixture_locked"]
+    assert locked["is_error"] and "Retry the call or use another tool" in str(locked["content"])
+    opening = next(v for k, v in state.wire.items() if k.startswith("Start with the original list."))
+    for name in ("ListMcpResourcesTool", "ReadMcpResourceTool"):
+        result = state.results[f"toolu_fixture_{name}"]
+        assert name in opening and result["is_error"] and "No such tool available" in str(result["content"])
+    continued = next(v for k, v in state.wire.items() if k.endswith("Continue after errors."))
+    assert state.wire["Exercise the stale tools."] == continued == opening

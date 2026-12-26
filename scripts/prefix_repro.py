@@ -138,7 +138,7 @@ def _options(args, *, session_id=None, resume=None, env_extra=None, hooks=None, 
     extra = {}
     if session_id:
         extra["session-id"] = session_id
-    if mcp_servers:
+    if mcp_servers is not None:
         extra["strict-mcp-config"] = None
     cli_path = getattr(args, "cli_path", None)
     return ClaudeAgentOptions(
@@ -1189,6 +1189,12 @@ async def sc_remote_tools(args):
         def log_message(self, *_):
             pass
 
+        def handle(self):
+            try:
+                super().handle()
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # rotating a registration can close its old socket
+
         def do_GET(self):
             self.send_error(405)
 
@@ -1199,12 +1205,18 @@ async def sc_remote_tools(args):
                 self.end_headers()
                 return
             method = msg["method"]
+            resource_server = self.path == "/resources"
             if method == "initialize":
-                result = {"protocolVersion": msg["params"]["protocolVersion"],
-                          "capabilities": {"tools": {}},
+                if resource_server:
+                    capabilities = {"resources": {}} if revision == 0 else {}
+                else:
+                    capabilities = {"tools": {}}
+                result = {"protocolVersion": msg["params"]["protocolVersion"], "capabilities": capabilities,
                           "serverInfo": {"name": "fixture", "version": "1"}}
             elif method == "tools/list":
-                result = {"tools": listings[revision]}
+                result = {"tools": [] if resource_server else listings[revision]}
+            elif method == "resources/list":
+                result = {"resources": []}
             elif method == "tools/call":
                 result = {"content": [{"type": "text", "text": "fixture succeeded"}]}
             else:
@@ -1222,22 +1234,27 @@ async def sc_remote_tools(args):
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                yield {"cache_fixture": {"type": "http", "url": f"http://127.0.0.1:{server.server_port}/mcp"}}
+                url = f"http://127.0.0.1:{server.server_port}"
+                yield {"cache_fixture": {"type": "http", "url": url + "/mcp"},
+                       "resource_fixture": {"type": "http", "url": url + "/resources"}}
             finally:
                 server.shutdown()
                 thread.join()
 
     sid, reset = str(uuid.uuid4()), str(uuid.uuid4())
     with fixture() as servers:
-        async with ClaudeSDKClient(options=_options(args, session_id=sid, mcp_servers=servers)) as client:
+        static = {"resource_fixture": servers["resource_fixture"]}
+        dynamic = {"cache_fixture": servers["cache_fixture"]}
+        async with ClaudeSDKClient(options=_options(args, session_id=sid, mcp_servers=static)) as client:
+            await client._query._send_control_request({"subtype": "mcp_set_servers", "servers": dynamic})
             first = (f"Unique cache fixture {sid}. " + "Synthetic conversation padding. " * 650
                      + " Do not use any tools. Reply only `one`.")
             await _turn(client, _initial_user_prompt(first, sid))
             revision = 1
-            # Rotate the remote registration inside this CLI process. A plain
-            # reconnect to the same URL can reuse the CLI's earlier tools/list.
+            # Only dynamic registrations can be replaced inside this CLI. The
+            # static resource server's capability is refreshed on resume.
             updated = {name: {**server, "url": server["url"] + "?revision=1"}
-                       for name, server in servers.items()}
+                       for name, server in dynamic.items()}
             await client._query._send_control_request({"subtype": "mcp_set_servers", "servers": updated})
             await _turn(client, "Do not use any tools. Reply only `two`.")
         await _session(args, ["Do not use any tools. Reply only `resumed`."], resume=sid, mcp_servers=servers)
@@ -1345,21 +1362,29 @@ def _run(args, name):
             pairs = list(zip(rows_p, rows_p[1:3])) + [(rows_p[2], rows_c[0]), (rows_p[2], rows_p[3])]
 
             def tools(row, part):
-                return [t for t in pd.load_request(row["req_id"], part, args.log_dir)["tools"]
-                        if t.get("name", "").startswith("mcp__cache_fixture__")]
+                return pd.load_request(row["req_id"], part, args.log_dir)["tools"]
 
+            def fixture_tools(tool_list):
+                return {t["name"].rsplit("__", 1)[-1]: {k: v for k, v in t.items() if k != "cache_control"}
+                        for t in tool_list if t.get("name", "").startswith("mcp__cache_fixture__")}
+
+            resource_tools = {"ListMcpResourcesTool", "ReadMcpResourceTool"}
             old = tools(rows_p[0], "wire")
             new = tools(rows_new[0], "wire")
             meta["remote_tools_changed_at_input"] = (
-                {t["name"].rsplit("__", 1)[-1] for t in old} == {"lookup", "removed"}
-                and {t["name"].rsplit("__", 1)[-1] for t in new} == {"lookup", "renamed", "added"}
-                and any(t["name"].endswith("__lookup") and "query" in t["input_schema"].get("required", ())
-                        for t in new)
-                and all(any(t["name"].endswith("__added") for t in tools(r, "pre"))
-                        for r in rows_p[1:] + rows_c))
+                fixture_tools(old).keys() == {"lookup", "removed"}
+                and fixture_tools(new).keys() == {"lookup", "renamed", "added"}
+                and "query" in fixture_tools(new)["lookup"]["input_schema"].get("required", ())
+                and resource_tools <= {t.get("name") for t in old}
+                and not resource_tools.intersection(t.get("name") for t in new)
+                and all(fixture_tools(tools(r, "pre")) == fixture_tools(new) for r in rows_p[1:] + rows_c)
+                and all(not resource_tools.intersection(t.get("name") for t in tools(r, "pre"))
+                        for r in rows_p[2:] + rows_c))
             meta["remote_tools_wire_identical"] = all(
                 json.dumps(tools(r, "wire"), separators=(",", ":")) == json.dumps(old, separators=(",", ":"))
                 for r in rows_p[1:] + rows_c)
+            meta["snapshot_states"] = [r["norm"].get("remote_tools", {}).get("status")
+                                       for r in rows_p + rows_c + rows_new]
     if name == "image_cap":
         time.sleep(3)
         pairs, counts = _image_cap_pairs(args.log_dir, sids, since)
@@ -1409,7 +1434,8 @@ def _run(args, name):
                            and meta.get("final_response_preserved", True)
                            and meta.get("enough_pairs_at_cap", True))
     if name == "remote_tools":
-        meta_ok = meta.get("remote_tools_changed_at_input") and meta.get("remote_tools_wire_identical")
+        meta_ok = (meta.get("remote_tools_changed_at_input") and meta.get("remote_tools_wire_identical")
+                   and meta.get("snapshot_states") == ["recorded", "pinned", "pinned", "pinned", "inherited", "recorded"])
     ok = bool(verdicts) and route_ok and bool(meta_ok) and all(v["ok"] for v in verdicts)
     errs = [{"req_id": r["req_id"], "http_status": r.get("http_status")} for r in scoped_rows
             if (r.get("http_status") or 0) >= 500]
