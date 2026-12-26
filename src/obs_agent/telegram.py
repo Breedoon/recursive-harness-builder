@@ -11920,7 +11920,7 @@ class TelegramBot:
         if user_id in self._config.direct_human_user_ids and update.effective_user.is_bot is False:
             username = getattr(update.effective_user, "username", None)
             self._remember_verified_name(user_id, username)
-            self._outbox.prioritize(route, fresh=True)
+            self._outbox.prioritize(route, fresh=True, human=True)
         await self._ensure_background_poller(context.bot)
         # Cache the group chat title for General topic naming
         chat = getattr(message, "chat", None)
@@ -13797,6 +13797,7 @@ class TelegramBot:
         origin_markers: tuple[str, str] | None = None,
         system: bool = False,
         binding: tuple[str, str, str] | None = None,
+        purpose: str | None = None,
     ) -> list:
         text = html_text.strip() if html_text.strip() else "(no response)"
         chunks = pack_html(text, origin_markers)
@@ -13859,8 +13860,13 @@ class TelegramBot:
         for chunk in chunks:
             await send_chunk(chunk, ParseMode.HTML, reply_to_message_id if not prepared else None)
         # Do not yield between parts, or commit a partial turn if storage fills.
+        if purpose == 'progress' and len(prepared) != 1:
+            purpose = None  # never retire only part of a split message
         with self._state_store.transaction():
-            tickets = [self._outbox.put(route, *part, system=system, binding=binding) for part in prepared]
+            tickets = [self._outbox.put(route, *part, system=system, binding=binding, purpose=purpose)
+                       for part in prepared]
+            if tickets and purpose == 'answer':
+                self._outbox.answer_ready(route)
         if tickets:
             self._ensure_typing(route.chat_id)
         return tickets
@@ -13936,6 +13942,14 @@ class TelegramBot:
             names, user_ids = _visible_mentions(text, is_html=is_html)
             return await notify_tag(names, user_ids) if notify_tag else False
 
+        # Only a final answer to actual human input can supersede pure tool
+        # status. Neither a notification, a mention nor /priority implies that.
+        purpose = None
+        if force_first_notification and state.answer_pending and any(isinstance(i, TextEvent) for i in turn_items):
+            purpose = 'answer'
+        elif all(isinstance(i, StatusEvent) and i.type in ('tool_use', 'thinking') for i in turn_items):
+            purpose = 'progress'
+
         if markers is None:
             # With no unused marker, keep event origin by sending each item
             # separately rather than conflating status and assistant text.
@@ -13952,6 +13966,7 @@ class TelegramBot:
                     notify_tag=chunk_mentions if assistant_item and notify_tag else None,
                     tag_sent=(lambda _starts: tag_sent(False)) if assistant_item and tag_sent else None,
                     force_first_notification=force_pending and assistant_item, binding=binding,
+                    purpose=purpose if assistant_item else None,
                 ))
                 if assistant_item:
                     force_pending = False
@@ -13965,7 +13980,7 @@ class TelegramBot:
                 notify_tag=chunk_mentions if notify_tag else None,
                 tag_sent=tag_sent,
                 force_first_notification=force_first_notification,
-                origin_markers=markers, binding=binding,
+                origin_markers=markers, binding=binding, purpose=purpose,
             )
             if binding:
                 return
@@ -15326,7 +15341,7 @@ class TelegramBot:
                 logger.debug("Failed to send receipt marker for a held message", exc_info=True)
             return
         if incoming.direct_human:
-            self._outbox.prioritize(route, fresh=not inbound_admitted)
+            self._outbox.prioritize(route, fresh=not inbound_admitted, human=not inbound_admitted)
         if lock.locked() or state.busy:
             target = incoming.reply_to_message_id
             if target is not None:

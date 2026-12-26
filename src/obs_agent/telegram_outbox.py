@@ -67,6 +67,8 @@ class Outbox:
         self.worker = None
         self.active = {}
         self.focus = {}
+        self.recent = {}  # human input only; a /priority command is not a conversation
+        self.last_admission = {}
         self.foreground_streak = 0
         self.chat_streak = Counter()
         self.receipts = {}  # A known ID whose SQLite write must still be retried.
@@ -130,8 +132,11 @@ class Outbox:
                                  self.db.execute('SELECT chat,topic FROM telegram_root_unreachable')}
         # A second bot may not be able to address the first bot's own
         # messages. Store the author with the original durable receipt.
-        if "receipt_sender" not in {r[1] for r in self.db.execute("PRAGMA table_info(telegram_outbox)")}:
+        columns = {r[1] for r in self.db.execute("PRAGMA table_info(telegram_outbox)")}
+        if "receipt_sender" not in columns:
             self.db.execute("ALTER TABLE telegram_outbox ADD COLUMN receipt_sender INTEGER")
+        if "purpose" not in columns:
+            self.db.execute("ALTER TABLE telegram_outbox ADD COLUMN purpose TEXT")
         # Legacy urgent=1 remains ahead of background rows. A new input gets
         # a higher generation. Re-entering its runner must not refresh its rank.
         self.generation = self.db.execute(
@@ -172,7 +177,13 @@ class Outbox:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    def prioritize(self, route, *, fresh=False, active=True):
+    def prioritize(self, route, *, fresh=False, active=True, human=False):
+        if human:
+            now = time.time()
+            self.recent = {r: until for r, until in self.recent.items() if until > now}
+            # The active turn keeps its existing durable rank even after this short
+            # preference for follow-ups expires (foreground answer p90 was 134 s).
+            self.recent[route] = now + 150
         if fresh or route not in self.focus:
             self.generation += 1
             rank = self.generation
@@ -216,7 +227,7 @@ class Outbox:
             "SELECT count(*), min(created), sum(attempts), sum(confirmed IS NOT NULL) "
             "FROM telegram_outbox WHERE sent IS NULL AND failed IS NULL"
         ).fetchone()
-        failed = self.db.execute("SELECT count(*) FROM telegram_outbox WHERE failed IS NOT NULL").fetchone()[0]
+        failed = self.db.execute("SELECT count(*) FROM telegram_outbox WHERE failed != 'superseded progress'").fetchone()[0]
         cleanup, rejected = self.db.execute(
             'SELECT count(*) - count(failed),count(failed) FROM telegram_retraction'
         ).fetchone()
@@ -224,13 +235,27 @@ class Outbox:
                     retries=row[2] or 0, projecting=row[3] or 0, failed=failed,
                     retract_pending=cleanup + len(self.unsaved_retractions), retract_failed=rejected)
 
-    def put(self, route, body, mode, silent, reply, *, system=False, binding=None):
+    def answer_ready(self, route):
+        # Called inside the answer's transaction. Retire only standalone, silent
+        # tool progress, never prose, notices, reply anchors, or an active head.
+        # Keep a terminal record even for older readers; never invent a receipt.
+        key = route.chat_id, route.thread_id or 0
+        active = self.db.execute('''SELECT min(seq) FROM telegram_outbox WHERE chat=? AND topic=?
+            AND sent IS NULL AND failed IS NULL''', key).fetchone()[0] if route in self.active else None
+        self.db.execute('''UPDATE telegram_outbox AS p SET failed='superseded progress', body=NULL
+            WHERE chat=? AND topic=? AND purpose='progress' AND seq IS NOT ?
+            AND sent IS NULL AND failed IS NULL AND confirmed IS NULL AND attempts=0
+            AND silent=1 AND system=0 AND reply IS NULL AND tried='' AND missing=0
+            AND NOT EXISTS (SELECT 1 FROM telegram_outbox r WHERE r.chat=p.chat AND r.topic=p.topic
+                            AND r.sent IS NULL AND r.failed IS NULL AND r.reply=-p.seq)''', (*key, active))
+
+    def put(self, route, body, mode, silent, reply, *, system=False, binding=None, purpose=None):
         session, uuid, role = binding or (None, None, None)
         result = self.db.execute('''INSERT INTO telegram_outbox
-            (chat,topic,created,body,mode,silent,reply,urgent,system,session,uuid,role)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
+            (chat,topic,created,body,mode,silent,reply,urgent,system,session,uuid,role,purpose)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''',
             (route.chat_id, route.thread_id or 0, time.time(), body, mode, silent, reply,
-             self.focus.get(route, 0), system, session, uuid, role))
+             self.focus.get(route, 0), system, session, uuid, role, purpose))
         self.wake.set()
         return Ticket(-result.lastrowid)
 
@@ -718,9 +743,16 @@ class Outbox:
             return self.defer_until
         # Consider only each topic's oldest outstanding row, including when
         # that row is delayed. Never queue a sleeping task per message.
-        heads = self.db.execute('''SELECT o.* FROM telegram_outbox o JOIN (
-            SELECT min(seq) AS seq FROM telegram_outbox WHERE sent IS NULL AND failed IS NULL
-            GROUP BY chat,topic) USING(seq) ORDER BY urgent DESC, seq''').fetchall()
+        heads = self.db.execute('''SELECT o.*, answering FROM telegram_outbox o JOIN (
+            SELECT min(seq) AS seq, max(purpose IS 'answer') AS answering
+            FROM telegram_outbox WHERE sent IS NULL AND failed IS NULL
+            GROUP BY chat,topic) USING(seq) ORDER BY answering DESC, urgent DESC, seq''').fetchall()
+        now = time.time()
+        if self.recent:
+            # Break ordinary ties by recent human activity; never promote an
+            # entire forum's background traffic above a waiting answer.
+            heads.sort(key=lambda r: not (r['answering'] or r['urgent'] or
+                       self.recent.get(self.route_type(r['chat'], r['topic'] or None), 0) > now))
         # Each ready event stays set until its owner's network call returns.
         if self.confirmations:
             oldest = {self.route_type(r["chat"], r["topic"] or None): r["seq"] for r in heads}
@@ -747,9 +779,15 @@ class Outbox:
         if self.chat_streak:
             heads.sort(key=lambda r: (0, r["seq"]) if not r["urgent"] and
                        self.chat_streak[r["chat"]] >= 8 else (1, 0))
-        # One eligibility instant for the entire scan. A sender whose slot
-        # opens halfway through must be offered to the front of the queue.
-        now = time.time()
+        # Give a waiting topic a turn after 20 s, leaving room for the next
+        # pacing slots. One old backlog must not take all the aged turns.
+        self.last_admission = {k: t for k, t in self.last_admission.items() if t > now - 30}
+
+        def age_key(row):
+            since = max(row['created'], self.last_admission.get((row['chat'], row['topic']), 0))
+            return since if since <= now - 20 else now
+
+        heads.sort(key=age_key)
         for row in heads:
             if len(self.active) >= 16:
                 break
@@ -834,7 +872,7 @@ class Outbox:
             # stale answer can land first even with the correct admission
             # order. Let the higher-ranked call finish, for at most 350 ms.
             # A delayed/retrying row has no hold, and aging still wins.
-            if (self.priority_calls and self.foreground_streak < 8
+            if (self.priority_calls and age_key(row) == now and not row['answering'] and self.foreground_streak < 8
                     and self.chat_streak[chat] < 8 and self.urgent_age[chat] < 16):
                 lead = max((until for other, (rank, until) in self.priority_calls.items()
                             if other.chat_id == chat and rank > (row["urgent"] or 0)), default=0)
@@ -953,6 +991,10 @@ class Outbox:
                     age = (age + 1) % 17
                 with self.store.transaction():
                     self.reserve(sender, chat, now)
+                    # Even a crash with an unknown remote outcome must not turn
+                    # an attempted delivery back into disposable progress.
+                    if row['purpose'] == 'progress':
+                        self.db.execute('UPDATE telegram_outbox SET purpose=NULL WHERE seq=?', (seq,))
                     if row["urgent"]:
                         if age:
                             self.db.execute("INSERT OR REPLACE INTO telegram_urgent_age VALUES(?,?)", (chat, age))
@@ -969,6 +1011,7 @@ class Outbox:
                     self.urgent_age[chat] = age
                 else:
                     self.urgent_age.pop(chat, None)
+                self.last_admission[chat, row['topic']] = now
                 self.foreground_streak = global_streak
                 if streak:
                     self.chat_streak[chat] = streak
