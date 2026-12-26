@@ -216,6 +216,45 @@ async def replay_calls(lane, scope, sessions, required):
         assert proof['comparisons_by_hook'].get('PreToolUse:' + hook + '.py', 0) > 0, hook
 
 
+# Direct SDK probes have no OBS session_build or turn_end. Capture every
+# child at exec (the lane's 50ms sampler can miss short-lived processes),
+# independently checking the supplied path, argv0, kernel image and parent.
+PROBE = r'''
+import json, os, runpy, subprocess, sys
+from pathlib import Path
+witness = Path('/workspace/runtime/state') / sys.argv[1]
+sys.argv = sys.argv[2:]
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+original = subprocess.Popen.__init__
+def observe(self, *args, **kwargs):
+    original(self, *args, **kwargs)
+    if '--output-format' not in self.args or 'stream-json' not in self.args:
+        return
+    proc = Path('/proc') / str(self.pid)
+    fields = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
+    argv0 = os.fsdecode((proc / 'cmdline').read_bytes().split(b'\0')[0])
+    assert argv0 == self.args[0] and (proc / 'exe').samefile(argv0)
+    assert int(fields[1]) == os.getpid()
+    with witness.open('a') as out:
+        print(json.dumps(dict(pid=self.pid, start=int(fields[19]), ppid=os.getpid(), argv0=argv0)), file=out)
+subprocess.Popen.__init__ = observe
+runpy.run_path(sys.argv[0], run_name='__main__')
+'''
+
+
+def verify_probe(lane, name, pairs):
+    path = lane.lane_dir / 'state' / name
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    new = f'{BASE}/{Path(lane.manifest["canary_cli"]).parent.name}/obs-cli'
+    assert len({r['ppid'] for r in rows}) == 1
+    assert len({(r['pid'], r['start']) for r in rows}) == len(rows) == pairs * 2
+    for program in (OLD, new):
+        assert sum(r['argv0'] == program for r in rows) == pairs
+    with (lane.lane_dir / 'verified-probes.jsonl').open('a') as out:
+        for row in rows:
+            print(json.dumps(row), file=out)
+
+
 async def test_rollout_tool_smoke(lane):
     await paired_tools(lane, smoke=True)
 
@@ -233,7 +272,8 @@ async def paired_tools(lane, *, smoke):
         record = lane.lane_dir / f'guard-{scope}-inputs.json'
         if record.exists():
             inputs.extend(json.loads(record.read_text()))
-    result = await lane.exec('/workspace/obs/.venv/bin/python', str(script), OLD,
+    witness = 'tool-smoke-pids.jsonl' if smoke else 'tool-pids.jsonl'
+    result = await lane.exec('/workspace/obs/.venv/bin/python', '-c', PROBE, witness, str(script), OLD,
                              f'{BASE}/{candidate.name}/obs-cli', root, *inputs, timeout=360,
                              env={'OBS_TEST_LANE': '1', 'OBS_CONTROL_DISABLE': '1',
                                   'OBS_CONTROL_DIR': root + '/control', 'OBS_SHUTDOWN_SENTINEL': root + '/sentinel',
@@ -244,17 +284,22 @@ async def paired_tools(lane, *, smoke):
     assert result['rc'] == 0, (result['rc'], result['stderr'][-1200:])
     summary = json.loads(result['stdout'].splitlines()[-1])
     assert summary['failed'] == 0 and (summary['cases'] == 3 if smoke else summary['recorded_inputs_selected'] >= 3), summary
+    verify_probe(lane, witness, summary['cases'])
 
 
-async def test_rollout_protected_edits(lane):
+async def test_rollout_permission_probe(lane):
     candidate = Path(lane.manifest['canary_cli']).parent
-    script = candidate.parent / 'guard-permission-63ba816/agent/stress/protected_edit_parity.py'
-    result = await lane.exec('/workspace/obs/.venv/bin/python', str(script), OLD, timeout=180, env={
+    script = candidate / 'stress/protected_edit_parity.py'
+    result = await lane.exec('/workspace/obs/.venv/bin/python', '-c', PROBE, 'edit-pids.jsonl', str(script), OLD, timeout=180, env={
         'OBS_CORE': f'{BASE}/{candidate.name}/obs-cli', 'OBS_CORE_WORK': '/workspace/runtime/state/guard-permission',
         'PYTHONPATH': lane.info['code_dir'] + '/src', 'OBS_CONTROL_DISABLE': '1',
         'OBS_SHUTDOWN_SENTINEL': '/workspace/runtime/state/guard-permission.shutdown'})
     assert result['rc'] == 0, result
     (lane.lane_dir / 'protected-edit-verdicts.json').write_text(result['stdout'])
+    verify_probe(lane, 'edit-pids.jsonl', 5)
+
+
+async def test_rollout_protected_edits(lane):
     # Exercise OBS's real callback, not just its SDK protocol double. A normal
     # child avoids the additional reasoning-only root guard; only fixture bytes
     # can change even if the permission check is broken.
@@ -295,6 +340,36 @@ async def test_rollout_checkpoint(lane):
     changed = await _say(lane, topic, 'Repeat that same word.', 'K'+n)
     rows = await _rows(lane, on_core(changed))
     assert rows[0]['launch']['effort'] == 'high'
+
+
+async def test_rollout_guard_fallback(lane):
+    owner = await lane.new_topic()
+    initial = await _say(lane, owner, 'Reply READY. If you get a rollout alert, reply GUARD-SEEN.', 'READY')
+    on_core(initial)
+    state = lane.lane_dir / 'state'
+    (state / 'rollout-owners.json').write_text(json.dumps({
+        'trunk': {'team': initial.end['team'], 'agent': initial.end['agent_name']}}))
+    candidate = Path(lane.manifest['canary_cli']).parent.name
+    program = state / 'rollout' / candidate / 'programs/guards.py'
+    saved = program.with_suffix('.saved')
+    mark = lane.events.mark()
+    program.rename(saved)
+    try:
+        missing = await _say(lane, await lane.new_topic(), 'Reply exactly FIRST.', 'FIRST')
+        assert missing.end['cli_path'] == OLD
+        program.write_text('invalid syntax!')
+        malformed = await _say(lane, await lane.new_topic(), 'Reply exactly SECOND.', 'SECOND')
+        assert malformed.end['cli_path'] == OLD
+    finally:
+        if program.exists():
+            program.rename(program.with_suffix('.malformed'))
+        saved.rename(program)
+    await lane.wait('inbox_delivered', agent=owner, after=mark, timeout=90)
+    awake = await lane.wait('turn_end', agent=owner, after=mark, timeout=120)
+    assert awake['session_id'] == initial.end['session_id'] and not awake['failed']
+    inbox = lane.lane_dir / 'home/.claude/teams' / initial.end['team'] / 'inboxes' / (initial.end['agent_name'] + '.json')
+    assert sum('required guard unavailable' in r['text'] for r in json.loads(inbox.read_text())) == 1
+    on_core(await _say(lane, await lane.new_topic(), 'Reply exactly RESTORED.', 'RESTORED'))
 
 
 async def test_rollout_breaker(lane):

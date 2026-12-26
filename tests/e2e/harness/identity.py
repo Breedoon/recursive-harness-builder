@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from pathlib import Path
+from uuid import UUID
 
 BUNDLED_PATH = "/workspace/obs/.venv/lib/python3.12/site-packages/claude_agent_sdk/_bundled/claude"
 
@@ -11,6 +13,50 @@ def _records(path: Path) -> list[dict]:
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _idle_checkpoints(lane_dir, rows, events, new):
+    """Prove idle native process → continued file → real successful turn on the new leaf."""
+    project = lane_dir / 'home/.claude/projects/-workspace-runtime-git-obs-vault-active'
+    def actor(e):
+        return e.get('team'), e.get('agent_name')
+    for index, row in enumerate(rows):
+        if row['errors'] != ['missing turn_end'] or row['requested'] != new or len(row['processes']) != 1:
+            continue
+        build, proc = row['session_build'], row['processes'][0]
+        sid, agent = build.get('session_id'), actor(build)
+        if (not sid or proc.get('resume') != sid or proc.get('ppid') != build['pid']
+                or build.get('source') != 'resume' or not all(agent)):
+            continue
+        successor = next((r for r in rows[index+1:] if actor(r['session_build']) == agent), None)
+        if not successor or successor['status'] != 'MATCH' or successor['requested'] != new:
+            continue
+        following = successor['session_build']
+        if following.get('session_id') != sid or following['pid'] != build['pid']:
+            continue
+        turns = [e for e in events if e['kind'] in ('turn_start', 'turn_end')
+                 and actor(e) == agent and e['ts'] < following['ts']]
+        if len(turns) < 2:
+            continue
+        previous, start = turns[-2:]
+        if (previous['kind'] != 'turn_end' or previous.get('session_id') != sid or previous.get('failed')
+                or start['kind'] != 'turn_start' or start.get('session_id') != sid
+                or not previous['ts'] < build['ts'] < start['ts']):
+            continue
+        history = _records(project / (str(UUID(sid)) + '.jsonl'))
+        transition = history[-1] if history else {}
+        leaf = transition.get('in')
+        if (transition.get('type') != 'obs-state' or transition.get('state') != 'continued'
+                or not leaf or leaf == sid or not build['ts'] <= datetime.fromisoformat(
+                    transition['timestamp'].replace('Z', '+00:00')).timestamp() < start['ts']):
+            continue
+        if not any(e.get('session_id') == leaf and not e.get('failed') and e.get('trigger_message_id') ==
+                   start.get('trigger_message_id') for e in successor['turn_ends']):
+            continue
+        continuation = _records(project / (str(UUID(leaf)) + '.jsonl'))
+        if not continuation or continuation[0].get('type') != 'obs-start':
+            continue
+        row.update(status='MATCH', errors=[], idle_checkpoint={'to': leaf, 'next_build': following['seq']})
 
 
 def lane_identity(lane_dir: Path, manifest: dict) -> dict:
@@ -93,6 +139,19 @@ def lane_identity(lane_dir: Path, manifest: dict) -> dict:
             row["errors"] = []
             row["status"] = "MATCH"
             row["recovered_interruption"] = {"recovery": recovery, "next_build": next_build}
+    # This fixture also exercises idle checkpoint transitions (not turns)
+    # and scripted SDK processes (not agents). Neither is a session waiver.
+    if manifest.get('suite') == 'core-rollout' and manifest.get('canary_cli') and not manifest.get('cli_path'):
+        new = '/workspace/runtime/state/rollout/' + Path(manifest['canary_cli']).parent.name + '/obs-cli'
+        _idle_checkpoints(lane_dir, rows, events, new)
+        keys = ('pid', 'start', 'ppid', 'argv0')
+        witnessed = {tuple(p[k] for k in keys) for p in _records(lane_dir / 'verified-probes.jsonl')}
+        for proc in processes:
+            if (not proc.get('team') and not proc.get('agent_name')
+                    and proc['ppid'] not in {b['pid'] for b in builds}
+                    and proc['argv0'] in (new, '/workspace/runtime/state/rollout/14ffe94/obs-cli')
+                    and tuple(proc[k] for k in keys) in witnessed):
+                used_processes.add((proc['pid'], proc['start']))
     for row in rows:
         build = row["session_build"]
         errors.extend({"agent_name": build.get("agent_name"), "build_seq": build["seq"], "reason": error}
