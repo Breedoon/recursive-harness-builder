@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ def store(path):
     # Separate from both Telegram and the door: a fault in either must still be reportable.
     with contextlib.closing(sqlite3.connect(path, timeout=5)) as db, db:
         db.executescript('''
+            CREATE TABLE IF NOT EXISTS inventory(project TEXT PRIMARY KEY, digest TEXT);
             CREATE TABLE IF NOT EXISTS misses(id TEXT PRIMARY KEY, at REAL);
             CREATE TABLE IF NOT EXISTS alarms(id INTEGER PRIMARY KEY, at REAL, reason TEXT,
                 session TEXT, stop INTEGER, sent INTEGER DEFAULT 0, cleared INTEGER DEFAULT 0);
@@ -98,16 +100,20 @@ async def deliver(state, route_status, notify):
                 if not isinstance(owner, dict) or not owner.get('team') or not owner.get('agent'):
                     continue
                 team, agent = owner['team'], owner['agent']
-                if not route_status(team_name=team, agent_name=agent).get('deliverable'):
+                try:
+                    if not route_status(team_name=team, agent_name=agent).get('deliverable'):
+                        continue
+                    await append_inbox_entry_once(team, agent, {
+                        'from': 'OBS', 'summary': summary, 'read': False, 'text': text, 'timestamp': stamp,
+                    }, delivery_id=f'core-rollout:{at}:{n}')
+                    # After restart the alarm can predate the inbox poller's wake floor.
+                    # Reuse its exact fingerprint so either path can win, but not both.
+                    result = await notify({'team_name': team, 'recipient': agent, 'sender': 'OBS',
+                                           'summary': summary, 'content': text, '_inbox_timestamp': stamp,
+                                           '_direct_send': True})
+                except Exception:
+                    log.exception('Could not reach core rollout alarm destination for alarm %s', n)
                     continue
-                await append_inbox_entry_once(team, agent, {
-                    'from': 'OBS', 'summary': summary, 'read': False, 'text': text, 'timestamp': stamp,
-                }, delivery_id=f'core-rollout:{at}:{n}')
-                # After restart the alarm can predate the inbox poller's wake floor.
-                # Reuse its exact fingerprint so either path can win, but not both.
-                result = await notify({'team_name': team, 'recipient': agent, 'sender': 'OBS',
-                                       'summary': summary, 'content': text, '_inbox_timestamp': stamp,
-                                       '_direct_send': True})
                 if result and result.get('delivered'):
                     await asyncio.to_thread(_sent, path, n)
                     break
@@ -191,12 +197,23 @@ def choose(sessions, canary, record, *, draining=False):
         if not required <= set(probe.stdout.split()):
             alarm(path, 'binary lacks required settings, protected-edit or GPT support', sid or '', stop=False)
             return None
-        ok, why = ready(folder / 'hooks', config.vault_path / '.claude/settings.json',
-                        folder / 'programs/guards.py', user_hooks=sessions.user_hooks, sdk_env=env)
+        settings = config.vault_path / '.claude/settings.json'
+        snapshot = settings.read_bytes()
+        ok, why = ready(folder / 'hooks', settings, folder / 'programs/guards.py',
+                        user_hooks=sessions.user_hooks, sdk_env=env)
         if not ok:
             log.error('Guard preflight failed: %s', why)
             alarm(path, 'required guard unavailable', sid or '', stop=False)
             return None
+        if settings.read_bytes() != snapshot:
+            raise ValueError('settings changed during guard preflight')
+        digest = hashlib.sha256(json.dumps(json.loads(snapshot)['hooks'], sort_keys=True).encode()).hexdigest()
+        with store(path) as db:
+            previous = db.execute('SELECT digest FROM inventory WHERE project=?', (str(settings),)).fetchone()
+            if previous and previous[0] != digest:
+                _alarm(db, 'settings hook inventory changed', sid or '', False)
+            db.execute('INSERT OR REPLACE INTO inventory VALUES(?,?)', (str(settings), digest))
+        sessions.core_guard_inventory = digest
         if not cli.mark_used(binary, state):
             raise ValueError('cannot persist core binary')
     except Exception as exc:
@@ -221,6 +238,7 @@ def configure(sessions, options):
                        OBS_CORE_MEMORY_ENABLED='0',  # piece 5 replaces checkpoint_hook.py, not a child env
                        OBS_CORE_ADDRESS='',
                        OBS_CORE_GUARDS_SETTINGS=str(cfg.vault_path / '.claude/settings.json'),
+                       OBS_CORE_GUARD_INVENTORY=sessions.core_guard_inventory,
                        OBS_CORE_ROLLOUT_DB=str(database(cfg.telegram_state_db_path)),
                        OBS_CORE_RESPONSES_MODELS=model if model.startswith('gpt-') else '',
                        OBS_CLI_PROXY_BASE_URL=cfg.cli_proxy_base_url,
@@ -284,9 +302,12 @@ class Watch:
                 self.seen.add(row.get('uuid'))
             if kind == 'assistant':
                 usage.setdefault(Path(file).stem, []).append(row)
-            if kind == 'obs-hook' and any(a.get('hook') == 'obs-settings-guards' and a.get('note')
-                                          for a in row.get('asked', [])):
-                alarm(self.path, 'settings guard reported a fault; inspect the pinned hooks', Path(file).stem, stop=False)
+            if kind == 'obs-hook':
+                for check in row.get('asked', []):
+                    if check.get('hook') == 'obs-settings-guards' and check.get('note'):
+                        reason = ('settings hook inventory changed' if check['note'] == 'settings hook inventory changed'
+                                  else 'settings guard reported a fault; inspect the pinned hooks')
+                        alarm(self.path, reason, Path(file).stem, stop=False)
             if kind == 'obs-alert':
                 alarm(self.path, 'core hook reported a fault' if row.get('hook') else 'core reported a fault',
                       Path(file).stem, stop=False)

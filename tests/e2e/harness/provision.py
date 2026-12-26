@@ -17,6 +17,9 @@ FIXTURE_PATHS = (
     ".mcp.json",
     "Projects/Personal Projects/Agentic/Agent Operations/scripts/",
     "Projects/Personal Projects/Agentic/Agentic Fractals/hooks/",
+    # safe_sync imports both even when the Bash command needs no sync.
+    ".beads/beads_store.py",
+    "Projects/Personal Projects/Vault System/Scripts/obs_artifacts_reconcile.py",
     # The settings file names this Stop hook, not just scripts/ops and Fractals.
     "Projects/Personal Projects/OBS Platform/Local LLM/Decision Model/turn_look.py",
 )
