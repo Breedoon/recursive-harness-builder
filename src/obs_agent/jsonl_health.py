@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 import json
 import hashlib
 import os
+import sqlite3
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -343,9 +344,9 @@ def _recovered_poison_uuids(
 
 
 # Event-loop stall fix (2026-10-21): the bot re-analyzed whole multi-MB session
-# JSONLs several times per turn on the asyncio loop. Results are a pure function
-# of the file bytes, so memoize them by file identity (dev, inode, size, mtime_ns)
-# and the call arguments. Any append or rewrite changes the key; a file that
+# JSONLs several times per turn on the asyncio loop. Memoize by file identity
+# (dev, inode, size, mtime_ns), call arguments, and selected runtime policy.
+# Any append, rewrite, or runtime-policy change changes the key; a file that
 # changes while being read is never cached.
 _ANALYSIS_CACHE_MAX = 32
 _analysis_cache: "OrderedDict[tuple, JsonlSessionHealth]" = OrderedDict()
@@ -365,6 +366,37 @@ def clear_analysis_cache() -> None:
         _analysis_cache.clear()
 
 
+def _hold_if_owned_without_runtime(path: Path) -> None:
+    """Never recover a core-owned session as legacy when its runtime record is missing."""
+    from obs_agent.context_jsonl import _projects_root
+    from obs_agent.core_door import DoorClosed
+
+    home = _projects_root(None)
+    try:
+        relative = str(path.resolve().relative_to(home.resolve()))
+    except ValueError:
+        return
+    database = home / "door.db"
+    try:
+        database.stat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise DoorClosed("cannot determine door ownership without a runtime record") from exc
+    try:
+        with sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, timeout=1) as db:
+            if db.execute("SELECT 1 FROM agent WHERE path=?", (relative,)).fetchone():
+                raise DoorClosed("missing runtime record; the door still owns this conversation")
+            if is_core_file(path):
+                with path.open("rb") as source:
+                    start = json.loads(source.readline())
+                agent = start.get("agent") if start.get("session") == path.stem else None
+                if agent and db.execute("SELECT 1 FROM agent WHERE id=?", (agent,)).fetchone():
+                    raise DoorClosed("missing runtime record; the door still owns this conversation")
+    except (sqlite3.Error, OSError, ValueError, AttributeError) as exc:
+        raise DoorClosed("cannot determine door ownership without a runtime record") from exc
+
+
 def analyze_jsonl_path(
     *, path: Path, session_id: str | None = None, branch_uuid: str | None = None,
 ) -> JsonlSessionHealth:
@@ -372,8 +404,15 @@ def analyze_jsonl_path(
 
     Memoized by file identity; see ``_analysis_cache``.
     """
+    from obs_agent import cli_runtime
+    from obs_agent.core_door import is_core_binary
+
+    record = cli_runtime.get_record(cli_runtime.runtime_db_path(), session_id or path.stem)
+    if record is None:
+        _hold_if_owned_without_runtime(path)
+    core_running = bool(record and is_core_binary(record.cli_path) and is_core_file(path))
     before = _file_identity(path)
-    key = (str(path), before, session_id, branch_uuid) if before is not None else None
+    key = (str(path), before, session_id, branch_uuid, core_running) if before is not None else None
     if key is not None:
         with _analysis_cache_lock:
             cached = _analysis_cache.get(key)
@@ -381,7 +420,7 @@ def analyze_jsonl_path(
                 _analysis_cache.move_to_end(key)
                 return cached
     health = _analyze_jsonl_path_uncached(path=path, session_id=session_id, branch_uuid=branch_uuid)
-    if is_core_file(path):
+    if core_running:
         # The new core goes on from any row by itself (an open call gets a stand-in result), so
         # nothing in its file is cut or recovered for it (obs-137).
         health = replace(
