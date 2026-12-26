@@ -342,6 +342,30 @@ def test_new_session_in_the_middle(lane):
     assert [lane.told().count(f"A{n}") for n in (1, 2, 3)] == [1, 1, 1] and len(lane.files()) == 2
 
 
+def test_told_an_older_session(lane):
+    """A resting agent goes on in a new session twice, and OBS still names an older one. It's the same agent
+    all the time, OBS starts it, and what somebody leaves for it is read."""
+    lane.start()
+    lane.say("M1 hello")
+    lane.answered(1)
+    lane.settled()
+    command = lambda *words: subprocess.run([os.environ["CORE_BIN"], *map(str, words)], check=True, timeout=20,
+                                            env={**os.environ, "HOME": str(lane.work / "home")})
+    names = [lane.door("SELECT path FROM agent")[0]["path"]]
+    for name in ("one", "two"):
+        command("continue_from", lane.home / names[-1], name)
+        lane.until(lambda: lane.door("SELECT path FROM agent")[0]["path"] != names[-1], f"new session {name}", 20)
+        names.append(lane.door("SELECT path FROM agent")[0]["path"])
+    from obs_agent.core_door import Door
+    assert len({Door(lane.home).agent(name) for name in names}) == 1
+    command("send", lane.home / names[1], "--from", "helper", "M2 from outside")
+    lane.answered(2)
+    lane.say("M3 again")
+    lane.answered(3)
+    lane.settled()
+    assert lane.read() == ["M1", "M2", "M3"] and len(lane.door("SELECT id FROM agent")) == 1
+
+
 @pytest.mark.parametrize("how", ["", "FORK "])
 @pytest.mark.parametrize("dies", [False, True])
 def test_a_child(lane, how, dies):

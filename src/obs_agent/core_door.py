@@ -134,6 +134,7 @@ class Door:
         self._lock = threading.RLock()
         self._checking = threading.Lock()
         self.checked = float("-inf")
+        self._older: dict[str, list[str]] = {}
 
     def exists(self) -> bool:
         """Version zero is Telegram alone; no binary is needed then."""
@@ -239,9 +240,31 @@ class Door:
         return f"{folder}/{session}.jsonl"
 
     def agent(self, path: str) -> str | None:
-        """The agent whose conversation this is, or whose first one it was."""
-        row = self.step(lambda db: db.execute(_FIND, (path, Path(path).stem)).fetchone(), write=False)
+        """The agent whose conversation this is or was. One in the middle says in its first row whose it is."""
+        own = self._start(path).get("agent") or Path(path).stem
+        row = self.step(lambda db: db.execute(_FIND, (path, own)).fetchone(), write=False)
         return row["id"] if row else None
+
+    def _start(self, path: str) -> dict:
+        """The first row of a conversation. Nothing if it isn't there, or is a copy under another name."""
+        try:
+            with open(self.home / path, "rb") as file:
+                start = json.loads(file.readline())
+            return start if start.get("session") == Path(path).stem else {}
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    def _sessions(self, agent: str, path: str) -> list[str]:
+        """The session an agent is in, and those before it. OBS names an older one until it has shown the new one."""
+        if path not in self._older:
+            out = [Path(path).stem]
+            while out[-1] != agent:
+                before = (self._start(str(Path(path).with_name(f"{out[-1]}.jsonl"))).get("from") or {}).get("session")
+                if not before or before in out:
+                    return [*out, agent]
+                out.append(before)
+            self._older[path] = out  # a first row never changes
+        return self._older[path]
 
     def turn(self, agent: str) -> str | None:
         """One of the messages of the turn that runs now, or of the last one if none runs."""
@@ -344,7 +367,7 @@ class Door:
             old = []
             for row in db.execute("SELECT id, path, running, began FROM agent WHERE by = 'obs' AND id IN "
                                   "(SELECT agent FROM message WHERE state <> 'over')").fetchall():
-                if Path(row["path"]).stem in keep:
+                if not keep.isdisjoint(self._sessions(row["id"], row["path"])):
                     continue
                 if seconds is None:
                     old.append(row["id"])
@@ -397,12 +420,12 @@ class Door:
         self.step(work)
 
     def due(self) -> dict[str, str]:
-        """What OBS has to do for its agents, by the session each is in: ``turn`` if there's something to
-        answer or to show, ``run`` if one only has to be started."""
+        """What OBS has to do for its agents, by any session each is or was in: ``turn`` if there's
+        something to answer or to show, ``run`` if one only has to be started."""
         if not self.exists() or self.damaged():
             return {}
         rows = self.step(lambda db: db.execute(
-            "SELECT a.path, a.running, a.began, "
+            "SELECT a.id, a.path, a.running, a.began, "
             "EXISTS(SELECT 1 FROM message m WHERE m.agent = a.id AND m.goes <> 'work' "
             "       AND (m.state <> 'over' OR (m.shown = 0 AND m.read = 1))) AS turn, "
             "(EXISTS(SELECT 1 FROM message m WHERE m.agent = a.id AND m.goes = 'work' AND m.state <> 'over') "
@@ -410,10 +433,8 @@ class Door:
             "FROM agent a WHERE a.by = 'obs'", (now(),)).fetchall(), write=False)
         out = {}
         for row in rows:
-            if row["turn"]:
-                out[Path(row["path"]).stem] = "turn"
-            elif row["run"] and not process_runs(row["running"], row["began"]):
-                out[Path(row["path"]).stem] = "run"
+            if row["turn"] or row["run"] and not process_runs(row["running"], row["began"]):
+                out.update(dict.fromkeys(self._sessions(row["id"], row["path"]), "turn" if row["turn"] else "run"))
         return out
 
 
