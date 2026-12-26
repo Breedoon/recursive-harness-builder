@@ -24,6 +24,7 @@ import importlib.util
 import inspect
 import logging
 import os
+import sqlite3
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -712,10 +713,20 @@ def _make_immutable_check(config: OBSConfig) -> CheckFn:
         tool_input = hook_input.get("tool_input", {})
 
         result = on_pre_tool_use(tool_name, tool_input, config=config)
-        if result is None:
-            return None
+        if result is not None:
+            return result
 
-        return result
+        # CACHE-PREFIX WARNING: stale remote definitions are deliberate. Fail
+        # the individual call in the transcript instead of re-listing tools or
+        # injecting a transient reminder that would disappear on replay.
+        from obs_agent.remote_tool_snapshot import external_tool_error
+
+        try:
+            reason = external_tool_error(hook_input.get("session_id"), tool_name)
+        except (OSError, ValueError, sqlite3.Error) as e:
+            _log.warning("Could not check the remote tool snapshot: %s", type(e).__name__)
+            return None
+        return _deny(reason) if reason else None
 
     return _check
 

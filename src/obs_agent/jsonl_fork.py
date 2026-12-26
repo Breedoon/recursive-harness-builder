@@ -248,7 +248,8 @@ def fork_session_jsonl(
     provenance = Path(os.environ.get("OBS_SESSION_REPLAY_PROVENANCE_DIR", "/workspace/runtime/state/session-replay")) / "forks"
     provenance.mkdir(parents=True, exist_ok=True)
     (provenance / f"{fork_session_id}.json").write_text(json.dumps({
-        "fork_session_id": fork_session_id, "source_path": str(source_path),
+        "fork_session_id": fork_session_id, "source_session_id": session_id,
+        "source_path": str(source_path),
         "requested_target_uuid": requested_target_uuid, "target_uuid": target_uuid,
         "target_reason": resolved.reason, "target_on_inactive_branch": resolved.branch_health is not None,
         "source_prefix_bytes": len(source_bytes), "source_prefix_sha256": hashlib.sha256(source_bytes).hexdigest(),

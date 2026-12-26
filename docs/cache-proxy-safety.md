@@ -409,6 +409,40 @@ Any change to one of these (each carries a `CACHE-PREFIX WARNING` comment;
 
 ## Special cases
 
+- **External MCP tool snapshots (vault-ogfwp).** On 25 December, an Exa
+  description change and optional argument changed `tools[13]`; the next
+  request of a warm Claude conversation read zero cached tokens. The legacy
+  proxy now freezes external MCP definitions (not built-ins or the OBS SDK
+  server) by the actual CLI session UUID, including an empty external list.
+  The DB lives at `CACHE_PROXY_LOG_DIR/remote-tools/snapshots.sqlite3` and is
+  not part of the evictable request log. Keep it with session state across
+  restarts and preserve JSONL fork provenance. Forks/recoveries with copied
+  history inherit the source snapshot; a checkpoint reset or fresh session
+  with no source takes the current list. Moving a JSONL to another host alone
+  does not move its legacy snapshot. The new binary is designed to put the
+  tool list in the first transcript row instead.
+  - **Rollout:** Leave request logging on and preserve the existing log path.
+    A conversation without a snapshot takes its latest successful tool-bearing
+    pre-start capture when one is available in the prior two hours. That protects
+    the shape actually cached; using an older original shape could cause a miss.
+    If evidence was evicted, never captured or redacted in a tool definition,
+    the session still resumes with its first observed list. `norm.remote_tools`
+    distinguishes `legacy-warm`, `inherited`, `recorded-without-prior` and
+    ordinary pins; read `norm.as_is` for persistence errors. This does not
+    repair an already-changed cache or make a provider report a hit.
+  - **Calls:** Removed/renamed tools stay visible in the cached prefix but the
+    CLI reports them unavailable; it never substitutes a replacement. A known
+    incompatible input schema is rejected as a tool result with a reason; a
+    proven optional addition to a closed schema can continue serving old calls.
+    A change not advertised by the server can only be caught by the call's own
+    server response. A fresh conversation can see and call the new list.
+  - **Checks:** `scripts/cache_regression.py remote_tools` drives a real HTTP
+    MCP re-list in one process, resume, fork, return to parent and a fresh ID on
+    both providers. The full runner includes it automatically. The targeted
+    offline `tests/test_remote_tool_cache.py` checks ten independent live request
+    paths, an actual proxy restart, the warm rollout, and the real CLI's tool
+    error and continuation. A wire difference is a failure even if GPT happens
+    to report a high raw read for a shared portion.
 - **Model aliases (2026-12-23).** A route stores an alias (`opus`, `terra`) and it
   resolves to the newest version only when a session starts. Every later build of the
   same conversation (resume, restart, reconnect, recovery fork, a reply that brings back

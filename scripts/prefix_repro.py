@@ -112,7 +112,8 @@ CCH_PLACEHOLDER = "cch=" + "0" * 5
 
 # ── driving the CLI ─────────────────────────────────────────────────────
 
-def _options(args, *, session_id=None, resume=None, env_extra=None, hooks=None, system_append=None):
+def _options(args, *, session_id=None, resume=None, env_extra=None, hooks=None, system_append=None,
+             mcp_servers=None):
     # The driver may itself run inside an agent's CLI; the nested-session guard
     # keys on CLAUDECODE in the inherited environment.
     os.environ.pop("CLAUDECODE", None)
@@ -137,6 +138,8 @@ def _options(args, *, session_id=None, resume=None, env_extra=None, hooks=None, 
     extra = {}
     if session_id:
         extra["session-id"] = session_id
+    if mcp_servers:
+        extra["strict-mcp-config"] = None
     cli_path = getattr(args, "cli_path", None)
     return ClaudeAgentOptions(
         **({"cli_path": cli_path} if cli_path else {}),
@@ -160,6 +163,7 @@ def _options(args, *, session_id=None, resume=None, env_extra=None, hooks=None, 
         permission_mode="bypassPermissions",
         allowed_tools=["Bash", "Read"],
         hooks=hooks,
+        mcp_servers=mcp_servers or {},
     )
 
 
@@ -1160,7 +1164,94 @@ async def sc_ttl_flip_down(args):
     return [sid], meta
 
 
+async def sc_remote_tools(args):
+    """Change a real HTTP MCP tools/list between turns of the same CLI session."""
+    from contextlib import contextmanager
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from obs_agent.jsonl_fork import fork_session_jsonl
+    from obs_agent.jsonl_health import resolve_safe_jsonl_target
+
+    def definition(name, description, required=()):
+        return {"name": name, "description": description, "inputSchema": {
+            "type": "object", "properties": {k: {"type": "string"} for k in required},
+            "required": list(required), "additionalProperties": False}}
+
+    listings = [
+        [definition("lookup", "Original lookup description."), definition("removed", "Original second tool.")],
+        [definition("lookup", "Changed lookup description.", ("query",)),
+         definition("renamed", "Replacement under a different name."),
+         definition("added", "A completely new tool.")],
+    ]
+    revision = 0
+
+    class MCP(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            self.send_error(405)
+
+        def do_POST(self):
+            msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if "id" not in msg:
+                self.send_response(202)
+                self.end_headers()
+                return
+            method = msg["method"]
+            if method == "initialize":
+                result = {"protocolVersion": msg["params"]["protocolVersion"],
+                          "capabilities": {"tools": {}},
+                          "serverInfo": {"name": "fixture", "version": "1"}}
+            elif method == "tools/list":
+                result = {"tools": listings[revision]}
+            elif method == "tools/call":
+                result = {"content": [{"type": "text", "text": "fixture succeeded"}]}
+            else:
+                result = {}
+            data = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    @contextmanager
+    def fixture():
+        with ThreadingHTTPServer(("127.0.0.1", 0), MCP) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                yield {"cache_fixture": {"type": "http", "url": f"http://127.0.0.1:{server.server_port}/mcp"}}
+            finally:
+                server.shutdown()
+                thread.join()
+
+    sid, reset = str(uuid.uuid4()), str(uuid.uuid4())
+    with fixture() as servers:
+        async with ClaudeSDKClient(options=_options(args, session_id=sid, mcp_servers=servers)) as client:
+            first = (f"Unique cache fixture {sid}. " + "Synthetic conversation padding. " * 650
+                     + " Do not use any tools. Reply only `one`.")
+            await _turn(client, _initial_user_prompt(first, sid))
+            revision = 1
+            # Rotate the remote registration inside this CLI process. A plain
+            # reconnect to the same URL can reuse the CLI's earlier tools/list.
+            updated = {name: {**server, "url": server["url"] + "?revision=1"}
+                       for name, server in servers.items()}
+            await client._query._send_control_request({"subtype": "mcp_set_servers", "servers": updated})
+            await _turn(client, "Do not use any tools. Reply only `two`.")
+        await _session(args, ["Do not use any tools. Reply only `resumed`."], resume=sid, mcp_servers=servers)
+        cwd = WORK_ROOT / "cwd"
+        target = resolve_safe_jsonl_target(session_id=sid, cwd=cwd)
+        child = fork_session_jsonl(session_id=sid, target_uuid=target.target_uuid, cwd=cwd)
+        await _session(args, ["Do not use any tools. Reply only `child`."], resume=child, mcp_servers=servers)
+        await _session(args, ["Do not use any tools. Reply only `parent`."], resume=sid, mcp_servers=servers)
+        await _session(args, ["Do not use any tools. Reply only `one`."], session_id=reset, mcp_servers=servers)
+    return [sid, child, reset], {"parent": sid, "child": child, "reset": reset}
+
+
 SCENARIOS = {
+    "remote_tools": (sc_remote_tools, "real remote MCP schema drift and removal across resume and fork"),
     "baseline": (sc_baseline, "control; must pass"),
     "utility_route": (sc_utility_route, "Bash file-path utility remains on the explicit provider"),
     "empty_result_resume": (sc_empty_result_resume, "no-output Bash tool result then new-process replay"),
@@ -1244,6 +1335,31 @@ def _run(args, name):
         if rows_p and rows_c:
             pairs.append((rows_p[-1], rows_c[0]))  # the recovery boundary
         pairs += list(zip(rows_c, rows_c[1:]))
+    if name == "remote_tools":
+        time.sleep(3)  # let the asynchronously captured wire bodies land
+        rows_p = _rows(args.log_dir, [meta["parent"]], since)
+        rows_c = _rows(args.log_dir, [meta["child"]], since)
+        rows_new = _rows(args.log_dir, [meta["reset"]], since)
+        pairs = []
+        if len(rows_p) == 4 and len(rows_c) == len(rows_new) == 1:
+            pairs = list(zip(rows_p, rows_p[1:3])) + [(rows_p[2], rows_c[0]), (rows_p[2], rows_p[3])]
+
+            def tools(row, part):
+                return [t for t in pd.load_request(row["req_id"], part, args.log_dir)["tools"]
+                        if t.get("name", "").startswith("mcp__cache_fixture__")]
+
+            old = tools(rows_p[0], "wire")
+            new = tools(rows_new[0], "wire")
+            meta["remote_tools_changed_at_input"] = (
+                {t["name"].rsplit("__", 1)[-1] for t in old} == {"lookup", "removed"}
+                and {t["name"].rsplit("__", 1)[-1] for t in new} == {"lookup", "renamed", "added"}
+                and any(t["name"].endswith("__lookup") and "query" in t["input_schema"].get("required", ())
+                        for t in new)
+                and all(any(t["name"].endswith("__added") for t in tools(r, "pre"))
+                        for r in rows_p[1:] + rows_c))
+            meta["remote_tools_wire_identical"] = all(
+                json.dumps(tools(r, "wire"), separators=(",", ":")) == json.dumps(old, separators=(",", ":"))
+                for r in rows_p[1:] + rows_c)
     if name == "image_cap":
         time.sleep(3)
         pairs, counts = _image_cap_pairs(args.log_dir, sids, since)
@@ -1255,6 +1371,16 @@ def _run(args, name):
         rows, verdicts = _rows(args.log_dir, sids, since), meta["direct_verdicts"]
     else:
         rows, verdicts = evaluate(args.log_dir, sids, since, args.threshold, pairs=pairs)
+    if name == "remote_tools" and pairs:
+        # The nonce comes before the padding, so the opening request's cache
+        # read is shared prefix, not this conversation's history. Report each
+        # continuation above that baseline without changing the release gate.
+        baseline = (pairs[0][0].get("usage") or {}).get("cache_read") or 0
+        meta["shared_cache_baseline"] = baseline
+        for v in verdicts:
+            remaining = v["prior_prompt"] - baseline
+            v["adjusted_hit"] = round((v["cache_read"] - baseline) / remaining, 4) if remaining > 0 else None
+
     def scoped_requests():
         return [r for r in pd.read_index(args.log_dir) if r.get("session_id") in set(sids)
                 and r.get("ts", 0) >= since and str(r.get("path", "")).startswith("/v1/messages")
@@ -1282,7 +1408,9 @@ def _run(args, name):
     meta_ok = not meta or (meta.get("effects_unchanged", True) and meta.get("source_unchanged", True)
                            and meta.get("final_response_preserved", True)
                            and meta.get("enough_pairs_at_cap", True))
-    ok = bool(verdicts) and route_ok and meta_ok and all(v["ok"] for v in verdicts)
+    if name == "remote_tools":
+        meta_ok = meta.get("remote_tools_changed_at_input") and meta.get("remote_tools_wire_identical")
+    ok = bool(verdicts) and route_ok and bool(meta_ok) and all(v["ok"] for v in verdicts)
     errs = [{"req_id": r["req_id"], "http_status": r.get("http_status")} for r in scoped_rows
             if (r.get("http_status") or 0) >= 500]
     # A FAIL whose sessions also hit 5xx upstream errors is reported separately:

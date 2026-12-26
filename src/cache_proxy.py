@@ -2232,6 +2232,8 @@ class RequestLogger:
         self.errors = 0
         self.written = 0
         self._bytes = None  # lazily measured on first write
+        self._legacy_tools_index = None
+        self._legacy_tools_lock = threading.Lock()
         os.makedirs(root, exist_ok=True)
         self._thread = threading.Thread(target=self._run, name="request-log", daemon=True)
         self._thread.start()
@@ -2267,6 +2269,47 @@ class RequestLogger:
         done.wait(timeout)
 
     # -- writer thread --
+
+    def legacy_tools(self, session_id: str) -> list | None:
+        """Rollout: recover the latest warm tool shape from before this start."""
+        from obs_agent.remote_tool_snapshot import is_external_mcp
+
+        with self._legacy_tools_lock:
+            if self._legacy_tools_index is None:
+                start = _LOADED_AT - 7200
+                days = {time.strftime("%Y-%m-%d", time.gmtime(t)) for t in (start, _LOADED_AT)}
+                index = {}
+                for day in sorted(days):
+                    try:
+                        with open(os.path.join(self.root, day, "index.jsonl"), "rb") as handle:
+                            for line in handle:
+                                try:
+                                    r = json.loads(line)
+                                except ValueError:
+                                    continue
+                                ts, path = r.get("ts", 0), r.get("path", "")
+                                if (start <= ts < _LOADED_AT and r.get("session_id")
+                                        and r.get("http_status") == 200 and path.split("?", 1)[0] == "/v1/messages"):
+                                    index.setdefault(r["session_id"], []).append(r["req_id"])
+                    except FileNotFoundError:
+                        continue
+                self._legacy_tools_index = index
+            candidates = self._legacy_tools_index.get(session_id, ())
+        for req_id in sorted(candidates, reverse=True):
+            # Pre has the raw schema (before the GPT sanitizer) and breakpoint
+            # placement. Reapplying the same normalizers is exact.
+            filename = os.path.join(self.root, self._day_of(req_id), f"{req_id}.pre.json.gz")
+            try:
+                with gzip.open(filename, "rb") as handle:
+                    body = json.load(handle)
+            except (OSError, ValueError, EOFError):
+                continue
+            tools = body.get("tools")
+            if isinstance(tools, list):
+                if any("[REDACTED:" in json.dumps(t) for t in tools if is_external_mcp(t.get("name"))):
+                    return None  # never advertise a request-log redaction as a tool definition
+                return sorted(tools, key=lambda t: t.get("name", ""))
+        return None
 
     @staticmethod
     def _day_of(req_id: str) -> str:
@@ -2945,7 +2988,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     json.dump(data, f, indent=2)
 
             # CACHE-PREFIX WARNING: from here to the json.dumps() below is the
-            # whole request-byte pipeline (normalize -> variant pin -> GPT cache
+            # whole request-byte pipeline (normalize -> MCP snapshot -> variant pin -> GPT cache
             # key -> route-specific schema/ttl/effort edits -> one compact
             # re-serialization). Order, the compact separators and every step
             # must be deterministic for the same conversation, or each request
@@ -2953,6 +2996,17 @@ class ProxyHandler(BaseHTTPRequestHandler):
             # norm.* field in the request index and a prefix_repro scenario.
             # Live check: scripts/cache_regression.py (docs/cache-proxy-safety.md).
             data, info = normalize_request(data)
+            # Pin after tool sorting, before provider schema/TTL edits. Those
+            # edits still run on every request; pinning does not replace them.
+            if self.path.split("?", 1)[0] == "/v1/messages":
+                try:
+                    from obs_agent.remote_tool_snapshot import pin_external_tools
+                    info["remote_tools"] = pin_external_tools(
+                        data, self._rl["session_id"], log_dir=LOG_DIR,
+                        legacy_tools=rlog.legacy_tools if rlog is not None else None,
+                    )
+                except Exception as e:
+                    log_as_is("remote tool snapshot", e, info, self._rl["session_id"], clean_model)
             try:
                 info["max_tokens"] = raise_default_max_tokens(data)
             except Exception as e:
