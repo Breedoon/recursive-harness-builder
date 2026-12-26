@@ -86,7 +86,10 @@ async def test_rollout_return(lane):
     await command(lane, topic, '/model terra', 'model is locked')
     session = await lane.command(topic, '/session')
     display = await _seen(lane, topic, 'Model & context', session, 60)
-    assert sid in display and 'gpt-' in display and '%' in display
+    assert sid in display and 'gpt-6-luna' in display
+    summary = next(line for line in display.splitlines() if line.startswith('context: '))
+    used, budget = summary.removeprefix('context: ').split(' / ')
+    assert budget == '500k' and 0 < float(used.removesuffix('k')) < 500, summary
     mark = lane.events.mark()
     await lane.command(topic, '/fork')
     child = await lane.wait('telegram_send', after=mark, timeout=90, match=lambda e: (
