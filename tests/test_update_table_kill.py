@@ -81,7 +81,8 @@ class Obs:
 
     def confirmed(self, update_id: int) -> bool:
         path = self.work / "confirmed"
-        return path.exists() and path.read_text() != "" and int(path.read_text()) > update_id
+        offset = path.read_text() if path.exists() else ""
+        return bool(offset) and int(offset) > update_id
 
     def rows(self) -> dict[int, str]:
         path = self.work / "home" / ".claude" / "projects" / "door.db"
@@ -169,6 +170,20 @@ def test_kill_while_on_the_way(obs, kind):
     time.sleep(3)
     for marker in markers[1:] if kind == "busy" else markers:
         assert obs.got(marker, obs.process.pid) == 0, marker
+
+
+def test_bad_pending_voice_uses_saved_update_once(obs):
+    obs.start()
+    update = obs.say(None, **VOICE)
+    pending = obs.work / "state" / "telegram-voice" / str(CHAT) / "100" / "pending.json"
+    obs.until(lambda: pending.exists() and obs.confirmed(update), "transcribing")
+    obs.kill()
+    pending.write_text("{")
+    (obs.work / "voice-ready").touch()
+    obs.start()
+    obs.until(lambda: obs.state_of(update) == "done", "the saved voice reached its agent")
+    assert obs.got("media 100") == 1
+    assert not pending.exists()
 
 
 @pytest.mark.parametrize("kind", KINDS)

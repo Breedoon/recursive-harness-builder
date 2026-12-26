@@ -11938,7 +11938,8 @@ class TelegramBot:
                     sent_at = getattr(message, "date", None)
                     write_voice_stage(folder, "receipt_processed",
                                       telegram_sent_at=sent_at.timestamp() if isinstance(sent_at, datetime) else None,
-                                      telegram_sender_id=user_id, receipt_enqueued=bool(receipt_message_ids))
+                                      telegram_sender_id=user_id, receipt_enqueued=bool(receipt_message_ids),
+                                      receipt_seq=-receipt_message_ids[0] if receipt_message_ids else None)
                 normalized = await self._normalize_voice(
                     update, context, report_transcription_progress,
                 )
@@ -12035,7 +12036,30 @@ class TelegramBot:
 
     async def _resume_voice(self, pending: Path, bot: Any) -> None:
         try:
-            update = Update.de_json(json.loads(pending.read_text(encoding="utf-8")), bot)
+            chat, number = int(pending.parent.parent.name), int(pending.parent.name)
+
+            def load(payload: str) -> Update:
+                saved = Update.de_json(json.loads(payload), bot)
+                message = saved.effective_message
+                if message.voice is None or (message.chat_id, message.message_id) != (chat, number):
+                    raise ValueError("pending voice does not match its folder")
+                return saved
+
+            try:
+                update = load(pending.read_text(encoding="utf-8"))
+            except Exception:
+                # Table replay skipped this row because pending.json existed. If
+                # its contents are broken, recover here, never in both paths.
+                if self._update_table is None or not _updates.delivering():
+                    self._update_table_trouble(f"invalid pending voice chat={chat} message_id={number}")
+                    raise
+                raw = self._update_table.pending_raw(chat, number)
+                if not raw:
+                    raise
+                update = load(raw)
+                if update.effective_user is None or not self._is_authorized(update.effective_user.id):
+                    raise ValueError("unauthorized saved voice")
+                logger.warning("[voice] recovered invalid pending file chat=%s message_id=%s", chat, number)
             context = SimpleNamespace(bot=bot)
             message = update.effective_message
             # Telegram may hand the same update over again; take it once.
@@ -14015,13 +14039,18 @@ class TelegramBot:
             spark_night_role=self._spark_night_role(state),
         )
         state.active_runner = runner
-        # obs-145: once the backend has a message, the table is done with it.
+        # The trigger belongs to the first submission, not each later queued batch.
+        trigger_id = trigger_message.telegram_message_id if trigger_message is not None else None
+
         def _on_accepted(items) -> None:
+            nonlocal trigger_id
             ids = {item.telegram_message_id for item in items}
-            if trigger_message is not None:
-                ids.add(trigger_message.telegram_message_id)
+            if trigger_id is not None:
+                ids.add(trigger_id)
+                trigger_id = None
             ids.discard(None)
             if ids:
+                logger.info("[update_table] backend accepted route=%s message_ids=%s", state.route, ids)
                 asyncio.get_running_loop().call_soon(self._updates_begun, state, ids)
 
         runner.on_accepted = _on_accepted
@@ -15230,6 +15259,8 @@ class TelegramBot:
                 state.pending_messages = [*state.pending_messages, incoming]
                 self._outbox.finish(route)
             self._refresh_crash_snapshot("kept_after_stop")
+            if pre_sent_status_message_ids:
+                return
             try:
                 await self._send_received_marker(
                     route=route, bot=context.bot, reply_to_message_id=incoming.telegram_message_id,
@@ -15256,6 +15287,8 @@ class TelegramBot:
                 # A turn of this route still waiting on the live-CLI cap starts now.
                 state.session_manager.turn_direct_human = True
             logger.info("[process_message] queued while busy route=%s", route)
+            if pre_sent_status_message_ids:
+                return
             try:
                 await self._send_received_marker(
                     route=route,

@@ -315,6 +315,18 @@ async def test_delayed_voice_is_queued_once_when_newer_turn_is_busy(ingress, mon
         await asyncio.gather(task, return_exceptions=True)
 
 
+async def test_busy_voice_has_only_one_receipt(ingress, monkeypatch):
+    bot, context, _ = ingress
+    state = bot._get_state(TelegramRoute(67890))
+    state.busy = True
+    monkeypatch.setattr(bot._normalizer, "normalize_update", AsyncMock(
+        return_value=SimpleNamespace(agent_text="voice words", user_warnings=[])))
+    await bot.handle_message(update(751, kind="voice", attachment=Attachment()), context)
+    bot._send_received_marker.assert_awaited_once()
+    assert bot._send_received_marker.await_args.kwargs["text"] == "Voice message received; transcribing."
+    assert state.hook_state.message_queue.get_nowait().telegram_message_id == 751
+
+
 async def test_cancelled_voice_normalization_can_be_retried(ingress, monkeypatch):
     bot, context, delivered = ingress
     entered, release = asyncio.Event(), asyncio.Event()

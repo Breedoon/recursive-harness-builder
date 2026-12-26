@@ -346,6 +346,13 @@ class UpdateTable:
             f"SELECT *, {_LEAD} AS lead FROM telegram WHERE bot=? AND state!='done' ORDER BY id", (self._bot,)
         )
 
+    def pending_raw(self, chat: int, message: int) -> str | None:
+        rows = self._read(
+            "SELECT raw FROM telegram WHERE bot=? AND chat=? AND message=? AND state!='done' LIMIT 1",
+            (self._bot, chat, message),
+        )
+        return rows[0][0] if rows else None
+
     def count_try(self, update_id: int) -> bool:
         """Committed before the update is sent again, so a crash it causes is counted."""
         return self._write("UPDATE telegram SET tries=tries+1 WHERE bot=? AND id=?", (self._bot, update_id))
