@@ -11666,10 +11666,11 @@ class TelegramBot:
         now = time.time()
         if now - getattr(self, "_update_table_alarm_at", 0.0) < 3600:
             return
+        policy = ("OBS will not acknowledge updates it could not save." if _updates.delivering() else
+                  "In watch mode, a hard crash may lose an update that was not saved.")
         self._alert_agents(
             "Telegram message table is failing",
-            f"OBS could not use its table of Telegram updates (door.db): {what}. Messages are still "
-            "handled, but a hard crash may now lose one. Check the file and the disk.",
+            f"OBS could not use its table of Telegram updates (door.db): {what}. {policy} Check the file and the disk.",
             f"update-table:{int(now // 3600)}",
         )
         self._update_table_alarm_at = now
@@ -20094,6 +20095,8 @@ class _TelegramPollingRequest(HTTPXRequest):
                         raise NetworkError(str(exc)) from exc  # retry with the same offset
                     except Exception as exc:
                         logger.error("[update_table] could not save updates error=%s", type(exc).__name__)
+                        if _updates.delivering():
+                            raise NetworkError("Telegram updates were not saved") from exc
             except BadRequest:
                 raise
             except (Conflict, NetworkError) as exc:

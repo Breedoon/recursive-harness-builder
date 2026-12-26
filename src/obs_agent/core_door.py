@@ -118,6 +118,18 @@ def _full(exc: BaseException) -> bool:
         isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT))
 
 
+def reclaim_reserve(home: Path, exc: BaseException) -> bool:
+    """On a full disk, give back one 64 MB reserve set aside by the core."""
+    if _full(exc):
+        for reserve in home.glob("*/.obs-reserve"):
+            try:
+                reserve.unlink()
+                return True
+            except OSError:
+                pass
+    return False
+
+
 class Refused(RuntimeError):
     """The turn that wants to launch this agent was stopped."""
 
@@ -207,23 +219,13 @@ class Door:
                         db.execute("ROLLBACK")
                     except sqlite3.Error:
                         pass
-                if write and _full(exc) and self._makes_room():
+                if write and reclaim_reserve(self.home, exc):
                     return self.step(work, caller=caller)
                 if isinstance(exc, (sqlite3.Error, OSError)):
                     self.close()
                     note_damage(self.home, exc)
                     raise DoorClosed("the door is damaged" if self.damaged() else f"the door's database: {exc}") from exc
                 raise
-
-    def _makes_room(self) -> bool:
-        """The disk is full: gives back the space that the core has set aside, 64 MB for each folder."""
-        for reserve in self.home.glob("*/.obs-reserve"):
-            try:
-                reserve.unlink()
-                return True
-            except OSError:
-                pass
-        return False
 
     def close(self) -> None:
         with self._lock:

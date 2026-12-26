@@ -464,6 +464,28 @@ def test_launch_after_a_stop(lane):
     assert lane.read() == ["M1", "M5", "M2"] and len(lane.door("SELECT 1 FROM agent")) == 1
 
 
+def test_telegram_does_not_confirm_a_batch_when_the_door_is_busy(lane):
+    lane.start(PAUSE_INBOUND="1")
+    first = lane.say("M1 first")
+    lane.answered(1)
+    lane.settled()
+    lane.until(lambda: lane.confirmed(first), "first polling offset confirmed")
+    with sqlite3.connect(lane.home / "door.db", timeout=10) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        wanted = lane.say("M2 before storage")
+        lane.until(lambda: lane.confirmed(wanted) or "[polling_retry]" in (lane.work / "obs.log").read_text(),
+                   "poller tried to persist while a writer had the door", 10)
+        assert lane.state_of(wanted) is None
+        falsely_confirmed = lane.confirmed(wanted)
+        lane.kill()
+    lane.start()
+    lane.say("M3 after restart")
+    lane.answered(3)
+    lane.settled()
+    assert not falsely_confirmed and lane.read() == ["M1", "M2", "M3"], (falsely_confirmed, lane.read())
+    lane.answered(2)
+
+
 @pytest.mark.parametrize("seed", range(int(os.environ.get("ROUNDS", 3))))
 def test_killed_at_any_moment(lane, seed):
     """OBS, the core or both die while messages and stops come. Each message once, in order; each answer once."""
