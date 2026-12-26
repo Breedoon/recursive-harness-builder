@@ -2773,7 +2773,18 @@ class TestAgentTaskTools:
         # Set file mtime to a DISTINCT value lower than the best event timestamp
         os.utime(jsonl_path, (50.0, 50.0))
 
-        # Do NOT monkeypatch find_session_jsonl_index — use the real function
+        # Exercise the real index; even the path probes must run off the loop.
+        import threading
+        from obs_agent import context_jsonl
+
+        probe_threads = []
+        probe = context_jsonl._session_file_mtime
+
+        def track_probe(path):
+            probe_threads.append(threading.get_ident())
+            return probe(path)
+
+        monkeypatch.setattr(context_jsonl, "_session_file_mtime", track_probe)
         captured = _capture_tools(monkeypatch)
         monkeypatch.setattr("obs_agent.tools.Path.home", lambda: tmp_path)
         monkeypatch.setattr(
@@ -2787,6 +2798,7 @@ class TestAgentTaskTools:
         payload = result["tool_use_result"]
         member = next(m for m in payload["members"] if m["agent_name"] == child)
 
+        assert probe_threads and threading.get_ident() not in probe_threads
         # Valid event timestamp (300.0) beats distinct file mtime (50.0)
         assert member["last_activity_epoch"] == 300.0
         assert member["last_activity_source"] == "jsonl_event_timestamp"

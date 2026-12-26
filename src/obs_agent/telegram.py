@@ -1272,6 +1272,7 @@ class TelegramBot:
         self._topic_schedules_by_id: dict[str, _TopicScheduleRecord] = {}
         self._pending_schedule_owners: dict[str, tuple[_TopicScheduleRecord, Any]] = {}
         self._pending_schedule_owner_retirements: set[str] = set()
+        self._creating_schedule_owners: dict[str, asyncio.Task] = {}
         self._schedule_owner_sweep_pending = False
         self._schedule_owner_repair_task: asyncio.Task | None = None
         self._schedule_ids_by_route: dict[TelegramRoute, set[str]] = {}
@@ -6041,18 +6042,26 @@ class TelegramBot:
             prompt_file=record.prompt_file,
         )
 
-    def _ensure_topic_schedule_owner(self, record: _TopicScheduleRecord, *, inherited_from=None):
+    def _try_topic_schedule_owner(self, record: _TopicScheduleRecord, *, inherited_from=None):
         try:
             return self._resolve_topic_schedule_owner(record, inherited_from=inherited_from, background=False)
         except Exception:
             logger.warning("Schedule owner deferred; registration continues schedule_id=%s",
                            record.schedule_id, exc_info=True)
+            return {"bead": None, "source": "pending", "pending": True,
+                    "note": "Schedule registered; ownership repair queued off the event loop"}
+
+    def _queue_pending_owner(self, record, assignment, inherited_from=None):
+        if assignment and assignment.get("pending"):
             if not hasattr(self, "_pending_schedule_owners"):
                 self._pending_schedule_owners = {}
             prior_parent = self._pending_schedule_owners.get(record.schedule_id, (None, None))[1]
             self._pending_schedule_owners[record.schedule_id] = (record, inherited_from or prior_parent)
-            return {"bead": None, "source": "pending", "pending": True,
-                    "note": "Schedule registered; ownership repair queued off the event loop"}
+
+    def _ensure_topic_schedule_owner(self, record: _TopicScheduleRecord, *, inherited_from=None):
+        assignment = self._try_topic_schedule_owner(record, inherited_from=inherited_from)
+        self._queue_pending_owner(record, assignment, inherited_from)
+        return assignment
 
     def _retire_topic_schedule_owner(self, sid):
         try:
@@ -6068,7 +6077,7 @@ class TelegramBot:
             ownership = await asyncio.to_thread(_schedule_scope.ScheduleOwnership.load, self._config.vault_path)
             if not any("owners map unreadable" in error for error in ownership.load_errors):
                 self._pending_schedule_owner_retirements.update(
-                    ownership.owners.keys() - self._topic_schedules_by_id.keys())
+                    ownership.owners.keys() - self._topic_schedules_by_id.keys() - self._creating_schedule_owners.keys())
                 self._schedule_owner_sweep_pending = False
         for sid in list(getattr(self, "_pending_schedule_owner_retirements", ())):
             try:
@@ -6131,9 +6140,9 @@ class TelegramBot:
             team=team, agent=agent, session_id=state.session_id if state is not None else None, contexts=contexts,
             allow_create=background, blocking=background)
 
-    def _register_topic_schedule(self, record: _TopicScheduleRecord) -> None:
+    def _register_topic_schedule(self, record: _TopicScheduleRecord, *, owner_checked: bool = False) -> None:
         previous = self._topic_schedules_by_id.get(record.schedule_id)
-        if previous is None:
+        if previous is None and not owner_checked:
             self._ensure_topic_schedule_owner(record)
         if previous is not None and previous.route != record.route:
             schedule_ids = self._schedule_ids_by_route.get(previous.route)
@@ -6422,8 +6431,38 @@ class TelegramBot:
                 record.next_run_at = self._next_timed_run_at(record, base_ts=now)
             except ValueError as exc:
                 return self._cron_error_result(f"CronCreate failed: invalid cron expression: {exc}")
-        owner_assignment = await asyncio.to_thread(self._ensure_topic_schedule_owner, record)
-        self._register_topic_schedule(record)
+
+        def prepare_owner():
+            assignment = self._try_topic_schedule_owner(record)
+            # Successful resolution already checked for an open bead. Only
+            # deferred ownership needs a separate scan for diagnostics.
+            if not (assignment and assignment.get("pending")):
+                return assignment, []
+            try:
+                warnings = _schedule_scope.ScheduleOwnership.load(self._config.vault_path).creation_warnings(
+                    schedule_id=record.schedule_id, description=record.description)
+            except Exception:
+                logger.warning("Schedule ownership diagnostics failed schedule_id=%s", record.schedule_id, exc_info=True)
+                warnings = ["Schedule ownership diagnostics unavailable"]
+            return assignment, warnings
+
+        # The worker may publish an owner before registration. Exclude it from
+        # the orphan sweep and retire it only after a cancelled call stops writing.
+        def abandon_owner(_):
+            self._creating_schedule_owners.pop(schedule_id, None)
+            if schedule_id not in self._topic_schedules_by_id:
+                self._pending_schedule_owner_retirements.add(schedule_id)
+
+        worker = asyncio.create_task(asyncio.to_thread(prepare_owner))
+        self._creating_schedule_owners[schedule_id] = worker
+        try:
+            owner_assignment, warnings = await asyncio.shield(worker)
+        except BaseException:
+            worker.add_done_callback(abandon_owner)
+            raise
+        self._creating_schedule_owners.pop(schedule_id)
+        self._queue_pending_owner(record, owner_assignment)
+        self._register_topic_schedule(record, owner_checked=True)
 
         bot = self._bot_for_state(state)
         if bot is not None:
@@ -6441,8 +6480,6 @@ class TelegramBot:
             except Exception:
                 logger.debug("Failed sending schedule create marker route=%s", route, exc_info=True)
 
-        warnings = _schedule_scope.ScheduleOwnership.load(self._config.vault_path).creation_warnings(
-            schedule_id=record.schedule_id, description=record.description)
         for warning in warnings:
             logger.warning("[schedule_ownership] %s", warning)
         payload = {

@@ -264,13 +264,80 @@ def test_adopted_nonbead_route_tag_matches_inventory_and_stays_protected():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("broken", [False, True])
+async def test_cron_owner_scans_off_loop_even_on_failure(config, ownership_files, monkeypatch, broken):
+    import threading
+
+    bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
+    state = _state(bot, thread_id=104)
+    loads = []
+    load = schedule_scope.ScheduleOwnership.load
+
+    def tracked_load(path):
+        loads.append(threading.get_ident())
+        if broken:
+            raise OSError("read failure")
+        return load(path)
+
+    monkeypatch.setattr(schedule_scope.ScheduleOwnership, "load", staticmethod(tracked_load))
+    result = await bot._cron_create(route=state.route, args={
+        "interval_seconds": 3600, "prompt": "continue", "description": "[ops-1] owned",
+    })
+    payload = result["tool_use_result"]
+    sid = payload["schedule"]["id"]
+    assert sid in bot._topic_schedules_by_id
+    assert (sid in bot._pending_schedule_owners) == broken
+    assert bool(payload["warnings"]) == broken
+    assert loads and threading.get_ident() not in loads
+
+
+@pytest.mark.asyncio
+async def test_cancelled_owner_survives_sweep_until_worker_finishes(config, ownership_files, monkeypatch):
+    import asyncio
+    import threading
+
+    bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
+    state = _state(bot, thread_id=104)
+    state.inflight_user_text = "Task bead: ops-1"
+    written, release = threading.Event(), threading.Event()
+    assign = schedule_scope.assign_creation_owner
+
+    def pause_after_write(**kwargs):
+        result = assign(**kwargs)
+        written.set()
+        release.wait(5)
+        return result
+
+    monkeypatch.setattr(schedule_scope, "assign_creation_owner", pause_after_write)
+    create = asyncio.create_task(bot._cron_create(route=state.route, args={
+        "interval_seconds": 3600, "prompt": "continue",
+    }))
+    try:
+        assert await asyncio.to_thread(written.wait, 3)
+        (sid, worker), = bot._creating_schedule_owners.items()
+        create.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await create
+        bot._schedule_owner_sweep_pending = True
+        await bot._repair_pending_schedule_owners()
+        assert sid in schedule_scope.ScheduleOwnership.load(config.vault_path).owners
+    finally:
+        release.set()
+    await worker
+    await asyncio.sleep(0)
+    await bot._repair_pending_schedule_owners()
+    assert sid not in bot._creating_schedule_owners and sid not in bot._topic_schedules_by_id
+    assert sid in schedule_scope.ScheduleOwnership.load(config.vault_path).retired
+
+
+@pytest.mark.asyncio
 async def test_prefixless_cron_is_owned_before_registration(config, ownership_files, monkeypatch):
     bot = TelegramBot(config, fragment_gap=_TEST_GAP, enable_background_poller=False)
     register = bot._register_topic_schedule
-    def owned_before_register(record):
+    def owned_before_register(record, **kwargs):
         owners = schedule_scope.ScheduleOwnership.load(config.vault_path)
         assert owners.owner_of(schedule_id=record.schedule_id, description=record.description)[0] == "ops-1"
-        register(record)
+        register(record, **kwargs)
     monkeypatch.setattr(bot, "_register_topic_schedule", owned_before_register)
     state = _state(bot, thread_id=104)
     state.inflight_user_text = "Task bead: ops-1. Continue the registered work."

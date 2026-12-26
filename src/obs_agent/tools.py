@@ -2512,16 +2512,16 @@ def create_obs_tools(
             for details in merged_known.values()
             if isinstance(details.get("session_id"), str) and details["session_id"].strip()
         }
-        session_paths = find_session_jsonl_index(
-            session_ids=session_ids,
-            cwd=config.vault_path,
-        )
-        # obs-54: reading the members' session files is file and CPU work;
-        # keep it off the event loop that serves every topic and agent.
-        jsonl_activity = await asyncio.get_running_loop().run_in_executor(
-            _jsonl_scan_executor(),
-            _jsonl_activities,
-            [path for path in session_paths.values() if path is not None],
+        # Path discovery can stat every missing session in every project.
+        # Queue it with the reads on the same bounded worker (obs-137.9.5).
+        cwd = config.vault_path
+
+        def scan_sessions():
+            paths = find_session_jsonl_index(session_ids=session_ids, cwd=cwd)
+            return paths, _jsonl_activities([path for path in paths.values() if path is not None])
+
+        session_paths, jsonl_activity = await asyncio.get_running_loop().run_in_executor(
+            _jsonl_scan_executor(), scan_sessions,
         )
         for name, details in merged_known.items():
             details["team_name"] = team_name
