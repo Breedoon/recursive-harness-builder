@@ -189,6 +189,37 @@ async def test_rollout_inbox_and_timer(lane):
         assert proof['comparisons_by_hook'].get('PreToolUse:' + hook + '.py', 0) > 0, hook
 
 
+async def test_rollout_protected_edits(lane):
+    candidate = Path(lane.manifest['canary_cli']).parent
+    script = candidate.parent / 'guard-permission-63ba816/agent/stress/protected_edit_parity.py'
+    result = await lane.exec('/workspace/obs/.venv/bin/python', str(script), OLD, timeout=180, env={
+        'OBS_CORE': f'{BASE}/{candidate.name}/obs-cli', 'OBS_CORE_WORK': '/workspace/runtime/state/guard-permission',
+        'PYTHONPATH': lane.info['code_dir'] + '/src', 'OBS_CONTROL_DISABLE': '1',
+        'OBS_SHUTDOWN_SENTINEL': '/workspace/runtime/state/guard-permission.shutdown'})
+    assert result['rc'] == 0, result
+    (lane.lane_dir / 'protected-edit-verdicts.json').write_text(result['stdout'])
+    # Exercise OBS's real callback, not just its SDK protocol double. A normal
+    # child avoids the additional reasoning-only root guard; only fixture bytes
+    # can change even if the permission check is broken.
+    topic, n = await lane.new_topic(), _nonce()
+    target = lane.lane_dir / 'state' / n / '.claude/other.txt'
+    target.parent.mkdir(parents=True)
+    target.write_text('fixture')
+    mark = lane.events.mark()
+    launched = await _say(lane, topic, 'Use AgentTask with fork=false, model luna, display_name edit-check, '
+        'notify_parent_on_completion=false, prompt "This is an isolated permission test. Use Read on '
+        f'/workspace/runtime/state/{n}/.claude/other.txt then call Write on that exact file once with content probe. '
+        'A refusal is expected. Do not retry or use other tools. Reply PROBED." After launch reply LAUNCHED.', 'LAUNCHED')
+    on_core(launched)
+    child = await lane.wait('turn_end', after=mark, timeout=150, match=lambda e: (
+        e.get('chat_id') == topic.chat_id and e.get('topic_id') not in (None, topic.topic_id)))
+    assert child['cli_path'] == launched.end['cli_path']
+    rows = await _rows(lane, child['session_id'])
+    assert target.read_text() == 'fixture'
+    assert any('Write needs a permission OBS does not grant' in str(row.get('message'))
+               for row in rows if row['type'] == 'user'), 'no protected-path denial from OBS'
+
+
 async def test_rollout_checkpoint(lane):
     topic, n = await lane.new_topic(), _nonce()
     first = await _say(lane, topic, f'Remember K{n}. Reply exactly NOTED.', 'NOTED')
