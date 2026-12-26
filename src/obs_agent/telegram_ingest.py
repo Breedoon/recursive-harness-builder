@@ -57,6 +57,20 @@ def voice_seconds(voice: Any) -> float:
     return float(total() if total else value)
 
 
+def _probe_gpu_ready_now() -> bool:
+    """Use ordinary CUDA for short notes only when it can start now."""
+    import urllib.request
+
+    url = os.environ.get("OBS_TRANSCRIPTION_HEALTH_URL", "http://obs-transcription:8765/ready")
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=4.0) as response:
+            value = json.loads(response.read())
+        return value.get("ok") is True and value.get("ready_now") is True
+    except Exception:
+        return False
+
+
 def write_voice_stage(folder: Path, stage: str, **fields: Any) -> None:
     """Persist operational timings without saving message text or Telegram tokens."""
     try:
@@ -549,7 +563,8 @@ class TelegramInboundNormalizer:
         transcription_progress: TranscriptionProgress | None = None,
         duration: float = 0.0,
     ) -> None:
-        """Use the warm GPU lane, then the ordinary CUDA queue, then CPU on failure."""
+        """Try warm voice first. Short notes must not queue behind a busy GPU."""
+        started = time.monotonic()
 
         async def report_progress(text: str) -> None:
             if transcription_progress is None:
@@ -574,14 +589,21 @@ class TelegramInboundNormalizer:
                 write_voice_stage(dest_dir, "fast_unavailable", correlation_id=correlation_id,
                                   error=type(exc).__name__)
 
-        # A busy accelerator is still available. Let the existing lifecycle queue
-        # handle it; /ready's ready_now is no longer a CPU admission decision.
+        long = duration > LONG_VOICE_SECONDS
+        errors = []
         try:
-            write_voice_stage(dest_dir, "standard_gpu_submitted", correlation_id=correlation_id)
-            await self._run_gpu_transcription(**kwargs, outer_timeout=_GPU_FULL_OUTER_TIMEOUT_SECONDS)
+            timeout = _GPU_FULL_OUTER_TIMEOUT_SECONDS
+            if not long:
+                if not await asyncio.wait_for(asyncio.to_thread(_probe_gpu_ready_now), timeout=4.0):
+                    raise RuntimeError("not ready now")
+                budget = float(os.environ.get("OBS_TRANSCRIPTION_GPU_FALLBACK_AFTER_SECONDS", "120"))
+                timeout = max(budget, duration * 0.2) - (time.monotonic() - started)
+                if timeout <= 0:
+                    raise RuntimeError("short GPU budget elapsed")
+            await self._run_gpu_transcription(**kwargs, outer_timeout=timeout, wait_for_slot=long)
             return
         except Exception as exc:
-            gpu_error = _normalize_whitespace(str(exc)) or type(exc).__name__
+            errors.append(f"GPU: {_normalize_whitespace(str(exc)) or type(exc).__name__}")
 
         try:
             write_voice_stage(dest_dir, "cpu_fallback", correlation_id=correlation_id)
@@ -589,9 +611,18 @@ class TelegramInboundNormalizer:
             await self._run_cpu_transcription(
                 **kwargs, timeout=max(_CPU_OUTER_TIMEOUT_SECONDS, duration * 1.5)
             )
+            return
         except Exception as exc:
-            cpu_error = _normalize_whitespace(str(exc)) or type(exc).__name__
-            raise RuntimeError(f"voice transcription failed on GPU and CPU: GPU: {gpu_error} | CPU: {cpu_error}") from exc
+            errors.append(f"CPU: {_normalize_whitespace(str(exc)) or type(exc).__name__}")
+        if not long:  # CPU failed too; queuing is better than losing the note.
+            try:
+                await self._run_gpu_transcription(
+                    **kwargs, outer_timeout=_GPU_FULL_OUTER_TIMEOUT_SECONDS, wait_for_slot=True,
+                )
+                return
+            except Exception as exc:
+                errors.append(f"GPU (full wait): {_normalize_whitespace(str(exc)) or type(exc).__name__}")
+        raise RuntimeError("voice transcription failed on GPU and CPU: " + " | ".join(errors))
 
     async def _run_fast_transcription(self, audio: Path, transcript: Path, correlation_id: str) -> None:
         proc = await asyncio.create_subprocess_exec(
@@ -746,6 +777,7 @@ class TelegramInboundNormalizer:
         correlation_id: str,
         report_progress: Callable[[str], Awaitable[None]],
         outer_timeout: float,
+        wait_for_slot: bool,
     ) -> None:
         if not self._transcription_script.is_file():
             raise FileNotFoundError(
@@ -765,11 +797,16 @@ class TelegramInboundNormalizer:
         slot_path.parent.mkdir(parents=True, exist_ok=True)
         slot = slot_path.open("a+")
         try:
-            await report_progress("Waiting for the GPU transcription queue.")
             # Waiting for the slot consumes the same budget as decoding.
             loop = asyncio.get_running_loop()
             deadline = loop.time() + outer_timeout
-            await _flock_wait(slot, timeout=outer_timeout)
+            if wait_for_slot:
+                await report_progress("Waiting for the GPU transcription queue.")
+                await _flock_wait(slot, timeout=outer_timeout)
+            else:
+                # /ready can race another caller. Never queue a short note here.
+                fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            write_voice_stage(dest_dir, "standard_gpu_submitted", correlation_id=correlation_id)
             if loop.time() >= deadline:
                 raise RuntimeError("GPU voice transcription wait expired")
             child_env = {**os.environ, "OBS_TRANSCRIPTION_CORRELATION_ID": correlation_id}
