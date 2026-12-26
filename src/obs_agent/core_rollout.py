@@ -173,8 +173,10 @@ def choose(sessions, canary, record):
             raise ValueError('release must be pinned, not a symlink')
         probe = subprocess.run([binary, '--obs-capabilities'], timeout=5, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
-        if not {b'obs-settings-guards-v1', b'responses-v1'} <= set(probe.stdout.split()):
-            raise ValueError('core lacks fixed guard or native GPT support')
+        required = {b'obs-settings-guards-v1', b'obs-protected-edits-v1', b'responses-v1'}
+        if not required <= set(probe.stdout.split()):
+            alarm(path, 'binary lacks required settings, protected-edit or GPT support', sid or '', stop=False)
+            return None
         ok, why = ready(folder / 'hooks', config.vault_path / '.claude/settings.json',
                         folder / 'programs/guards.py', user_hooks=sessions.user_hooks, sdk_env=env)
         if not ok:
