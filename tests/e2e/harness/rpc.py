@@ -253,6 +253,25 @@ class TelegramRPCServer:
             return await self._close_topic(chat_id, topic_id)
         if path == "/topic/delete":
             return await self._delete_topic(chat_id, topic_id)
+        if path == '/rollout-fixture':
+            # Fixed synthetic fixtures only. Never let a lane name a file on the runner.
+            import io
+            import struct
+            import zlib
+            def chunk(name, data):
+                return struct.pack('>I', len(data)) + name + data + struct.pack('>I', zlib.crc32(name + data))
+            document = body['kind'] == 'document'
+            if document:
+                file = io.BytesIO(b'The test code is OAK741.\n')
+                file.name = 'rollout.txt'
+            else:
+                header = struct.pack('>2I5B', 128, 128, 8, 2, 0, 0, 0)
+                data = zlib.compress((b'\0' + b'\xff\0\0' * 128) * 128)
+                file = io.BytesIO(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', data) + chunk(b'IEND', b''))
+                file.name = 'rollout.png'
+            message = await self.client.send_file(chat_id, file, force_document=document,
+                                                  caption=body['text'], reply_to=topic_id)
+            return {'message_id': message.id, 'chat_id': chat_id}
         if path == "/send":
             message = await self.client.send_message(chat_id, body["text"], reply_to=int(body.get("reply_to") or topic_id))
             return {"message_id": message.id, "chat_id": chat_id, "date": _json_default(message.date)}

@@ -1,0 +1,22 @@
+# GPT-only, one isolated lane. Both releases and their hooks are read-only fixtures.
+name = "core-rollout"
+credential_class = "sub"
+route = "gpt"
+model = "luna"
+claude_credentials = "shared-lane-copy"
+bot_pool = "env:OBS_TEST_TELEGRAM_BOT_TOKENS"
+bot_pool_exclude = ["env:OBS_TEST_TELEGRAM_BOT_TOKEN"]
+userbot_id_ref = "env:OBS_TEST_TELEGRAM_ALLOWED_USERS#0"
+needs_cliproxy = true
+subcredential = "codex-oauth-1"
+spend_cap_usd = 5.0
+
+[lane_env]
+OBS_AGENT_MODEL = "luna"
+OBS_DEFAULT_MODEL = "luna"
+OBS_EFFORT_LEVEL = "low"
+OBS_NEW_SESSION_EFFORT_LEVEL = "low"
+OBS_SHUTDOWN_SENTINEL = "/workspace/runtime/state/core-rollout.shutdown"
+OBS_CONTROL_DISABLE = "1"
+OBS_CLI_RELEASES_ROOT = "/workspace/runtime/state/rollout"
+OBS_ALERT_ROUTES = "/workspace/runtime/state/rollout-owners.json"

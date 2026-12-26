@@ -17,6 +17,8 @@ FIXTURE_PATHS = (
     ".mcp.json",
     "Projects/Personal Projects/Agentic/Agent Operations/scripts/",
     "Projects/Personal Projects/Agentic/Agentic Fractals/hooks/",
+    # The settings file names this Stop hook, not just scripts/ops and Fractals.
+    "Projects/Personal Projects/OBS Platform/Local LLM/Decision Model/turn_look.py",
 )
 FIXTURE_INSTRUCTIONS = (
     Path(__file__).resolve().parents[3] / "deploy/obs-e2e/fixture-vault/CLAUDE.md"
