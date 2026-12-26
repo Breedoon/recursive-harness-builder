@@ -68,19 +68,34 @@ def test_a_locked_table_is_not_put_aside(tmp_path):
     assert alarms and not list(tmp_path.glob("door.db.damaged-*"))
 
 
-def test_a_healthy_file_the_binary_just_made_is_not_moved(tmp_path):
+async def test_poll_retries_the_same_batch_after_repair(tmp_path, monkeypatch):
     table = UpdateTable(tmp_path / "door.db", "1")
-    table.put([_raw(1, 1)])
-    table._put_aside(sqlite3.DatabaseError("seen before the binary replaced it"))
-    assert not list(tmp_path.glob("door.db.damaged-*"))
-    assert len(table.open_rows()) == 1
+    marker = tmp_path / "door.damaged"
+    marker.write_text("damaged")
+    updates = [_raw(1, 1)]
+
+    async def poll(*args, **kwargs):
+        if post.await_count == 2:
+            assert not table._conn.execute("SELECT 1 FROM telegram").fetchall()
+            marker.unlink()
+        return updates
+
+    post = AsyncMock(side_effect=poll)
+    monkeypatch.setattr(HTTPXRequest, "post", post)
+    monkeypatch.setattr(tg, "_TELEGRAM_POLL_RETRY_DELAYS", (0.01,))
+    request = tg._TelegramPollingRequest()
+    request.record_updates = table.put
+    assert await asyncio.wait_for(request.post("https://x/bot1/getUpdates"), 2) == updates
+    assert post.await_count == 2 and post.await_args_list[0] == post.await_args_list[1]
+    assert [row["id"] for row in table.open_rows()] == [1]
 
 
-def test_a_dropped_table_is_made_again(tmp_path):
+def test_a_dropped_table_is_not_silently_replaced(tmp_path):
     table = UpdateTable(tmp_path / "door.db", "1")
     table._conn.execute("DROP TABLE telegram")
-    table.put([_raw(1, 1)])
-    assert [row["id"] for row in table.open_rows()] == [1]
+    with pytest.raises(tg.core_door.DoorClosed):
+        table.put([_raw(1, 1)])
+    assert (tmp_path / "door.damaged").is_file()
 
 
 async def test_the_alarm_reaches_the_inbox_of_the_agents(config, tmp_path, monkeypatch):
@@ -104,11 +119,12 @@ def test_the_table_is_written_before_the_position_moves(tmp_path):
     assert [row["id"] for row in table.open_rows()] == [1]
 
 
-def test_a_damaged_file_is_put_aside(tmp_path):
-    (tmp_path / "door.db").write_bytes(b"not a database" * 100)
-    assert UpdateTable(tmp_path / "door.db", "1").open_rows() == []
-    assert list(tmp_path.glob("door.db.damaged-*"))
-    assert (tmp_path / "door.damaged").read_text().startswith("door.db.damaged-"), "the binary mends from it"
+def test_a_damaged_file_is_left_for_mend(tmp_path):
+    path = tmp_path / "door.db"
+    path.write_bytes(b"not a database" * 100)
+    assert UpdateTable(path, "1").open_rows() == []
+    assert path.read_bytes() == b"not a database" * 100
+    assert (tmp_path / "door.damaged").is_file()
 
 
 def _shape(sql: str) -> tuple:

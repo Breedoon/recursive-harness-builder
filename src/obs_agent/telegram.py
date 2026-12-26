@@ -11573,10 +11573,7 @@ class TelegramBot:
         )
 
     def record_updates(self, updates: list[dict]) -> None:
-        """getUpdates returned: write them all before the library sees, and so confirms, any.
-
-        Never raises: what cannot be written is handled all the same.
-        """
+        """Save before confirmation. A damaged door leaves this batch at Telegram."""
         if self._update_table is not None:
             self._repeated_updates |= self._update_table.put(updates)
 
@@ -16157,7 +16154,7 @@ class TelegramBot:
         try:
             if door.damaged():
                 raise core_door.DoorClosed("the door's database is damaged; nothing goes on until somebody mends it")
-            if not door.exists():
+            if not await asyncio.to_thread(door.exists):
                 return {}
             if not self._core_started:
                 # After a crash. A turn that OBS starts again itself, however old, isn't touched.
@@ -16165,6 +16162,8 @@ class TelegramBot:
                         if s.session_id and (s.busy or s.route in self._pending_resume_entries)}
                 await asyncio.to_thread(core_runner.begins, _maint.max_age_from_env(), keep)
                 self._core_started = True
+            elif time.monotonic() - door.checked >= 3600:
+                await asyncio.to_thread(core_runner.check)
             return await asyncio.to_thread(door.due)
         except core_door.DoorClosed as exc:
             logger.warning("[core] nothing is shown or started now: %s", exc)
@@ -16182,9 +16181,9 @@ class TelegramBot:
         self._door_damage = why
         logger.error("[core] ALERT: the door's database is damaged: %s", why)
         self._alert_agents(
-            "The door's database is damaged, and everything on the new core stands still",
-            f"The database that brings messages to agents on the new core ({door.home}/door.db) is damaged: {why}. "
-            "Every agent on the core stands still, and new messages for them wait, until somebody mends it by hand: "
+            "The door's database is damaged; work in this folder stands still",
+            f"The database that brings messages to agents ({door.home}/door.db) is damaged: {why}. "
+            "Other folders can run. Telegram updates wait at Telegram until somebody mends this one by hand: "
             f"`obs-core mend '{door.home}'` (the binary is the one OBS runs, releases/core-…/obs-cli). It puts the "
             "damaged one aside, fills a new one from the conversation files, and prints what was open or waiting. "
             "Nothing of that goes on by itself: please see to it that whoever still needs an answer gets one, and "
@@ -20091,6 +20090,8 @@ class _TelegramPollingRequest(HTTPXRequest):
                     # obs-145: on disk before the library moves its position.
                     try:
                         self.record_updates(result)
+                    except core_door.DoorClosed as exc:
+                        raise NetworkError(str(exc)) from exc  # retry with the same offset
                     except Exception as exc:
                         logger.error("[update_table] could not save updates error=%s", type(exc).__name__)
             except BadRequest:

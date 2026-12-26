@@ -17,7 +17,6 @@ section "Telegram's messages". Nothing here logs message content.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import logging
 import os
@@ -26,6 +25,8 @@ import time
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
+
+from obs_agent.core_door import DoorClosed, note_damage
 
 logger = logging.getLogger("obs_agent.update_table")
 
@@ -108,11 +109,7 @@ def mark_done(conn: sqlite3.Connection, bot: str, chat: int, leads: Iterable, wh
 
 
 class UpdateTable:
-    """A net under message handling, never a gate: no method here raises.
-
-    OBS must never behave worse than without the table. A write or read that
-    fails returns "nothing known", calls ``on_trouble`` and lets OBS go on.
-    """
+    """On transient failures keep today's fallback. On damage, never confirm another batch."""
 
     def __init__(self, path: Path, bot_id: str, on_trouble=None) -> None:
         self._path = Path(path)
@@ -135,9 +132,14 @@ class UpdateTable:
             if self._current() == self._inode:
                 return self._conn
             self.close()
-            self._trouble("the file was deleted or replaced; opened the one that is there now")
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        os.close(os.open(self._path, os.O_CREAT | os.O_WRONLY, 0o600))  # it holds what people said
+        if not self._path.exists():
+            if any((self._path.parent / name).exists() for name in ("door.txt", "door.txt.old")):
+                raise sqlite3.DatabaseError("no such table: telegram")
+            try:
+                os.close(os.open(self._path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            except FileExistsError:
+                pass
         conn = sqlite3.connect(self._path, timeout=0.5, isolation_level=None)
         try:
             conn.row_factory = sqlite3.Row
@@ -145,49 +147,14 @@ class UpdateTable:
             # confirm it, so it must be on disk first.
             conn.execute("PRAGMA journal_mode=TRUNCATE")
             conn.execute("PRAGMA synchronous=FULL")
-            conn.executescript(SCHEMA)
+            if not conn.execute("PRAGMA user_version").fetchone()[0]:
+                conn.executescript(SCHEMA)
         except BaseException:
             conn.close()
             raise
         self._conn, self._inode = conn, self._current()
-        try:
-            conn.execute(
-                "DELETE FROM telegram WHERE state = 'done' AND came < ?", (_stamp(time.time() - _DONE_KEEP_SECONDS),)
-            )
-        except sqlite3.Error:
-            logger.warning("[update_table] could not drop old rows", exc_info=True)
+        conn.execute("DELETE FROM telegram WHERE state = 'done' AND came < ?", (_stamp(time.time() - _DONE_KEEP_SECONDS),))
         return conn
-
-    def _damaged(self) -> bool:
-        """Only SQLite's own integrity check says so; a lock or a timeout never does."""
-        if not self._path.is_file():
-            return False
-        try:
-            conn = sqlite3.connect(f"{self._path.resolve().as_uri()}?mode=rw", uri=True, timeout=0.5)
-            try:
-                return conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
-            finally:
-                conn.close()
-        except sqlite3.OperationalError:
-            return False  # busy, full, unreadable
-        except sqlite3.DatabaseError:
-            return True
-
-    def _put_aside(self, why: Exception) -> None:
-        """As the binary does it: rename under door.lock and leave door.damaged, which it mends from."""
-        home = self._path.parent
-        with (home / "door.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # held: try again at the next write
-            if not self._damaged():
-                return  # the binary was here first
-            name = f"{self._path.name}.damaged-{_stamp(time.time()).replace(':', '')}"
-            # The marker first: a crash between the two must not leave an empty database unannounced.
-            (home / "door.damaged").write_text(f"{name}\n{why}\n")
-            self._path.replace(home / name)
-            journal = home / f"{self._path.name}-journal"
-            if journal.exists():
-                journal.replace(home / f"{name}-journal")
-        self._trouble(f"damaged; put aside as {name}, starting empty")
 
     def _trouble(self, what: str) -> None:
         logger.error("[update_table] %s", what)
@@ -197,27 +164,19 @@ class UpdateTable:
             except Exception:
                 logger.warning("[update_table] could not raise the alarm", exc_info=True)
 
-    def _run(self, what: str, step, default):
-        for attempt in (1, 2):
+    def _run(self, what: str, step, default, *, intake=False):
+        home = self._path.parent
+        if not (home / "door.damaged").exists():
             try:
                 return step(self._connection())
             except Exception as exc:
-                try:
-                    if self._conn is not None and self._conn.in_transaction:
-                        self._conn.execute("ROLLBACK")
-                    broken = isinstance(exc, sqlite3.DatabaseError) and not isinstance(exc, sqlite3.OperationalError)
-                    if attempt == 1 and broken and self._damaged():
-                        self.close()
-                        self._put_aside(exc)
-                        continue
-                    if attempt == 1 and "no such table" in str(exc):
-                        self.close()  # opening again makes it
-                        continue
-                except Exception:
-                    logger.warning("[update_table] recovery failed", exc_info=True)
-                self.close()
-                self._trouble(f"{what} failed ({type(exc).__name__}); OBS goes on without it")
-                return default
+                self.close()  # rolls back too
+                note_damage(home, exc)
+                if not (home / "door.damaged").exists():
+                    self._trouble(f"{what} failed ({type(exc).__name__}); OBS goes on without it")
+                    return default
+        if intake:
+            raise DoorClosed("Telegram updates wait for repair")
         return default
 
     def close(self) -> None:
@@ -230,7 +189,7 @@ class UpdateTable:
 
     def put(self, updates: list[dict]) -> set[int]:
         """Write all updates in one step; returns the ids that were there already."""
-        return self._run("saving updates", lambda conn: self._put(conn, updates), set())
+        return self._run("saving updates", lambda conn: self._put(conn, updates), set(), intake=True)
 
     def _put(self, conn: sqlite3.Connection, updates: list[dict]) -> set[int]:
         repeats: set[int] = set()

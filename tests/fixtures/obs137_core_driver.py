@@ -14,6 +14,10 @@ import sys
 import time
 from pathlib import Path
 
+# A private run must never bind the live control socket or consume the live stop marker.
+os.environ['OBS_CONTROL_DISABLE'] = '1'
+os.environ['OBS_CONTROL_DIR'] = str(Path(sys.argv[1]).resolve() / 'control')
+os.environ['OBS_SHUTDOWN_SENTINEL'] = str(Path(sys.argv[1]).resolve() / 'shutdown-sentinel')
 sys.path.insert(0, str(Path(__file__).parent))
 
 import obs145_kill_driver as driver  # noqa: E402

@@ -14,6 +14,7 @@ import dataclasses
 import logging
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
@@ -88,7 +89,9 @@ def _updates_done(sessions: SessionManager, taken: list[tuple[int | None, Queued
 def _known_core() -> str | None:
     from obs_agent import cli_runtime
 
-    return next((str(p) for p in cli_runtime.known_cli_paths() if core_door.is_core_binary(p)), None)
+    paths = [p for p in cli_runtime.known_cli_paths() if core_door.is_core_binary(p) and os.access(p, os.X_OK)]
+    current = cli_runtime.load_canary(cli_runtime.canary_path()).cli_path
+    return current if current in paths else max(paths, key=os.path.getmtime, default=None)
 
 
 def knows(sessions: SessionManager) -> bool:
@@ -102,13 +105,20 @@ def knows(sessions: SessionManager) -> bool:
 def begins(seconds: float | None, keep: set[str | None]) -> None:
     """Once when OBS starts: old turns are stopped, and somebody watches the times of the agents that
     aren't OBS's."""
+    core = check()
     old = door().stop_old(seconds, keep)
     if old:
         logger.warning("[core] stopped turns from before the restart that were too old: %s", old)
+    subprocess.Popen([core, "wake", str(door().home)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def check() -> str:
     core = _known_core()
-    if core:
-        subprocess.Popen([core, "wake", str(door().home)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+    if not core:
+        raise DoorClosed("no installed core to check this door")
+    door().check(core)
+    return core
 
 
 def nothing_resumes() -> None:
@@ -153,8 +163,8 @@ async def launches(sessions: SessionManager) -> tuple[str, str | None] | None:
 
 async def may_launch(turn: tuple[str, str | None] | None) -> None:
     """A stop holds for everything its turn has set off, however late it comes."""
-    if turn is not None and await asyncio.to_thread(door().refused, *turn):
-        raise core_door.Refused("this turn was stopped, so it launches nothing any more")
+    if turn is not None:
+        await asyncio.to_thread(door().step, lambda db: None, write=False, caller=turn)
 
 
 async def stop(states: list[Any], by: str = "Telegram") -> list[Any]:
@@ -212,6 +222,7 @@ class CoreRunner:
         self._first: str | None = None
         self._said: asyncio.Queue[str] = asyncio.Queue()  # what the process says that isn't in the file
         self._starts = 0
+        self._progress = time.monotonic()
         self._seq = 0
         self.again = False  # a run that OBS's restart cut off
         self.note = ""  # goes in front of the first message if there's no text of its own
@@ -242,7 +253,10 @@ class CoreRunner:
         if file.exists() and not core_door.is_core_file(file):
             path = await asyncio.to_thread(self._take_over, file)
             sessions.set_session_id(Path(path).stem)
-        self._agent = await asyncio.to_thread(door().ensure, path, getattr(sessions, "launched_by", None))
+        known = await asyncio.to_thread(door().agent, path)
+        self._agent = known or Path(path).stem
+        self._new_path = path
+        self._caller = getattr(sessions, 'launched_by', None)
         if not file.exists() and sessions._should_inject_entry_file_context(sessions.session_id):
             self._first = build_entry_file_context_message(sessions.config)
 
@@ -304,6 +318,11 @@ class CoreRunner:
                         async for event in self._last_answer(now.path):
                             yield event
                 new = await asyncio.to_thread(core_door.read_rows, door().home, at, to)
+                if new.rows:
+                    self._starts, self._progress = 0, time.monotonic()
+                elif now.open and (self._starts >= MOST_STARTS or time.monotonic() - self._progress >= 60):
+                    await asyncio.to_thread(door().check, self._core, 30)
+                    self._progress = time.monotonic()
                 if {i for _, _, r in new.rows if r.get("type") == "obs-turn" for i in r["ids"]} - {
                         e["id"] for e in now.ended}:
                     # It ended after we asked. The database knew it before the file.
@@ -319,7 +338,6 @@ class CoreRunner:
             ended = {e["id"]: e for e in now.ended}
             over: list[str] = []
             for file, start, row in new.rows:
-                self._starts = 0
                 if Path(file).stem != self._sessions.session_id:
                     self._moves(Path(file).stem)
                 kind = row.get("type")
@@ -410,8 +428,14 @@ class CoreRunner:
             messages[0].text = f"{self.note}\n\n{messages[0].text}"
         messages[0].first = self._first
         taken = [*group, *([self._trigger] if text and self._trigger else [])]
-        await asyncio.to_thread(door().put, self._agent, messages,
-                                _updates_done(self._sessions, [(self._chat, i) for i in taken]))
+        try:
+            await asyncio.to_thread(door().put, self._agent, messages,
+                                    _updates_done(self._sessions, [(self._chat, i) for i in taken]),
+                                    self._new_path, self._caller)
+        except core_door.Refused:
+            self._sessions.launched_by = None
+            raise
+        self._caller = self._new_path = self._sessions.launched_by = None
         self._pending, self._first, self.note = rest, None, ""
 
     async def _pause(self, seconds: float) -> None:
