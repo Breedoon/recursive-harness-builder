@@ -732,6 +732,10 @@ class CoreRunner:
                                   notice_senders=senders)
             yield TurnEndEvent(is_error=True, error_key=f'error:{self._agent}:{failed_id}',
                                error_text=f"error: {why or 'the turn failed'}")
+        stopped = next((e for e in ended if e['goes'] != 'work' and e['how'] == 'stopped' and e['why']), None)
+        if stopped:
+            yield StatusEvent('core_notice', f"Stopped: {stopped['why']}",
+                              notice_key=f"stop:{self._agent}:{stopped['id']}")
         if "nothing" in hows:
             yield StatusEvent("status", "it ended without a text")
         if "dropped" in hows:
