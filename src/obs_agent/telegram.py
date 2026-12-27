@@ -14691,6 +14691,8 @@ class TelegramBot:
                                        if event.type == 'core_return' else
                                        'The provider refuses every request of this agent for now. Your message is kept, and it keeps trying.'
                                        if event.type == 'core_waiting' else
+                                       'The provider refused your message. The agent knows only that you sent it, when, and where the original is.'
+                                       if event.summary.startswith('The provider refused a message.') else
                                        'The provider could not accept all of your message. The original was kept; part was omitted.')
                         await asyncio.to_thread(core_rollout.return_notice, self._config.telegram_state_db_path,
                                                 event.notice_key, event.notice_senders, disposition)
