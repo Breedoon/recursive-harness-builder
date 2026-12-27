@@ -320,7 +320,8 @@ class CoreRunner:
     def __init__(self, session_manager: SessionManager, hook_state: Any, *, core: str, chat: int | None,
                  pending_messages: list[QueuedMessage | str] | None = None, trigger: QueuedMessage | None = None,
                  timer: str | None = None, source_id: str | None = None, topic: int | None = None,
-                 owner: str | None = None) -> None:
+                 owner: str | None = None, launcher: tuple[str, str] | None = None) -> None:
+        self._launcher = launcher
         self._owner = owner
         self._route = (_bot_id(session_manager), chat, topic or 0) if chat is not None else None
         self._source_id = source_id
@@ -605,6 +606,8 @@ class CoreRunner:
                 self._own, message.text = message.id, text
             if own and self._source_id:
                 message.sender = {'timer': self._timer} if self._timer else {'obs': 'task launch'}
+                if self._launcher and not self._timer:
+                    message.sender['launcher'] = dict(zip(('team', 'agent'), self._launcher))
             elif self._chat is not None and (item.telegram_message_id or 0) > 0:
                 sources[message.id] = (_bot_id(self._sessions), self._chat, item.telegram_message_id)
             self._items[message.id] = item
@@ -720,6 +723,10 @@ class CoreRunner:
             yield StatusEvent("status", f"waiting: {row.get('why') or 'no reason given'}")
         elif kind == "obs-alert":
             logger.warning("[core] agent=%s says: %s", self._agent, row.get("what"))
+            senders = await asyncio.to_thread(door().senders, self._agent, row.get('affected', []))
+            if senders:
+                yield StatusEvent('core_waiting', row['what'], notice_key=f"waiting:{self._agent}:{row['affected'][0]}",
+                                  notice_senders=senders)
 
     async def _ends(self, ended: list[dict]) -> AsyncIterator[Any]:
         hows = {e["how"] for e in ended if e["goes"] != "work"}

@@ -5301,6 +5301,13 @@ class TelegramBot:
             self._route_locks[route] = lock
         return lock
 
+    def _launcher_of(self, state: TelegramSessionState) -> tuple[str, str] | None:
+        """Team and agent of whoever started this one."""
+        lineage, team = tuple(state.agent_lineage or ()), self._get_parent_team_key(state)
+        if len(lineage) < 2 or not team:
+            return None
+        return team, agent_name_for_lineage(lineage[:-1], team_key=team)
+
     def _make_fork_task_launcher(self, route: TelegramRoute):
         async def _launch(args: dict[str, Any]) -> dict[str, Any]:
             return await self._launch_fork_task(route=route, args=args)
@@ -14268,6 +14275,7 @@ class TelegramBot:
             state.session_manager, state.hook_state, core=core, chat=state.route.chat_id, topic=state.route.thread_id,
             pending_messages=pending_messages, trigger=trigger_message, timer=triggered_schedule_id, source_id=source_id,
             owner=self._update_table.owner if self._update_table and _updates.delivering() else None,
+            launcher=self._launcher_of(state),
         ) if core else ConversationRunner(
             state.session_manager,
             state.hook_state,
@@ -14681,10 +14689,12 @@ class TelegramBot:
                         # or a provider error across an agent boundary.
                         disposition = ('The provider refused your message. Its original was kept.'
                                        if event.type == 'core_return' else
+                                       'The provider refuses every request of this agent for now. Your message is kept, and it keeps trying.'
+                                       if event.type == 'core_waiting' else
                                        'The provider could not accept all of your message. The original was kept; part was omitted.')
                         await asyncio.to_thread(core_rollout.return_notice, self._config.telegram_state_db_path,
                                                 event.notice_key, event.notice_senders, disposition)
-                    if event.type != 'core_return':
+                    if event.type not in ('core_return', 'core_waiting'):
                         await self._send_system_message(route=state.route, bot=bot, text=event.summary,
                                                         disable_notification=False, key=event.notice_key)
                     continue

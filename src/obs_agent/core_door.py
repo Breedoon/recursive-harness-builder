@@ -612,6 +612,8 @@ class Door:
             for mid in ids:
                 row = db.execute('SELECT sender FROM message WHERE agent=? AND id=?', (agent, mid)).fetchone()
                 value = json.loads(row['sender']) if row else None
+                if isinstance(value, dict):
+                    value = value.get('launcher') or value
                 if isinstance(value, dict) and value.get('team') and value.get('agent'):
                     origins.append((value['team'], value['agent']))
             return tuple(dict.fromkeys(origins))

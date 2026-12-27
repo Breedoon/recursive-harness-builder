@@ -350,6 +350,7 @@ class Watch:
         self.waiting = False
         self.since = time.monotonic()
         self.reported = False
+        self.calls = set()  # OBS's own tools that take long; the core says so once and waits
 
     def rows(self, home, agent, standing, batch):
         usage, metered = {}, set()
@@ -357,6 +358,10 @@ class Watch:
             kind = row.get('type')
             if kind == 'user':
                 self.seen.add(row.get('uuid'))
+                content = (row.get('message') or {}).get('content')
+                self.calls -= {b.get('tool_use_id') for b in content if isinstance(b, dict)} if isinstance(content, list) else set()
+            if kind == 'obs-state' and row.get('call'):
+                self.calls.add(row['call'])
             if kind == 'obs-usage':
                 metered.add(row['requestId'])
             if kind == 'obs-usage' or (kind == 'assistant' and row.get('requestId') not in metered):
@@ -368,8 +373,10 @@ class Watch:
                                   else 'settings guard reported a fault; inspect the pinned hooks')
                         alarm(self.path, reason, Path(file).stem, stop=False)
             if kind == 'obs-alert':
-                alarm(self.path, 'core hook reported a fault' if row.get('hook') else 'core reported a fault',
-                      Path(file).stem, stop=False)
+                alarm(self.path, 'core hook reported a fault' if row.get('hook') else
+                      'a tool of OBS is far past its time' if row.get('call') else
+                      'the provider refuses every request of an agent; input kept' if row.get('affected') else
+                      'core reported a fault', Path(file).stem, stop=False)
             if kind in ('obs-state', 'obs-tool', 'user', 'assistant', 'obs-request', 'obs-turn'):
                 self.waiting = row.get('state') == 'waiting' and bool(row.get('why'))
                 self.since = time.monotonic()
@@ -420,7 +427,8 @@ class Watch:
     def stalled(self, now, exhausted=False):
         # Longer than the core's longest silent stream timeout. A process
         # that repeatedly dies cannot still be in a visible network wait.
-        silent = time.monotonic() - self.since > 960
+        # A tool that OBS runs may take longer: the core has its own alarm for it.
+        silent = time.monotonic() - self.since > 960 and not (self.calls and now.runs)
         return now.open and not self.reported and not now.held and (silent or (exhausted and not now.runs))
 
 
