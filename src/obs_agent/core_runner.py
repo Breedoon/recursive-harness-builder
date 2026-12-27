@@ -618,10 +618,10 @@ class CoreRunner:
 
     def _moves(self, session: str) -> None:
         """The agent goes on in a new session."""
-        from obs_agent.cli_runtime import inherit_record
+        from obs_agent.cli_runtime import inherit_continuation
 
         old = self._sessions.session_id
-        inherit_record(old, session)
+        inherit_continuation(self._agent, session, self._sessions.config.telegram_state_db_path)
         self._sessions.set_session_id(session)
         logger.info("[core] agent=%s goes on in a new session %s after %s", self._agent, session, old)
 

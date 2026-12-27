@@ -392,13 +392,13 @@ class UpdateTable:
             'INSERT OR IGNORE INTO obs_start(id,bot,chat,topic) VALUES(?,?,?,?)',
             (mid, self._bot, chat, topic or 0)), None, intake=True)
 
-    def current_session(self, chat: int, topic: int | None) -> str | None:
+    def current_session(self, chat: int, topic: int | None) -> tuple[str, str] | None:
         def current(db):
             if db.execute('PRAGMA user_version').fetchone()[0]:
-                row = db.execute('SELECT a.path FROM obs_route r JOIN agent a ON a.id=r.agent '
+                row = db.execute('SELECT a.id,a.path FROM obs_route r JOIN agent a ON a.id=r.agent '
                                  'WHERE r.bot=? AND r.chat=? AND r.topic=?', (self._bot, chat, topic or 0)).fetchone()
                 if row:
-                    return Path(row[0]).stem
+                    return row[0], Path(row[1]).stem
         return self._run('reading session', current, None, intake=True)
 
     def reset_route(self, chat: int, topic: int | None) -> None:

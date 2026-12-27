@@ -590,6 +590,35 @@ def put_record(
         _warn_once(db_path, f"db:{exc.__class__.__name__}", f"could not record CLI runtime ({exc}); resumed canary sessions will use the bundled CLI")
 
 
+def inherit_continuation(agent: str, leaf: str, state_db_path: Path) -> None:
+    """An idle checkpoint can move the door before a runner sees it.
+
+    Copy only the owning core's existing assignment. Never move a successor
+    back to the core if another dispatcher already handed it to legacy.
+    """
+    from obs_agent.core_door import is_core_binary
+
+    if agent == leaf:
+        return
+    db = runtime_db_path(state_db_path)
+    record = get_record(db, agent)
+    if not record or not is_core_binary(record.cli_path) or get_record(db, leaf):
+        return
+    conn = _connect(db, create=True)
+    try:
+        now = time.time()
+        with conn:
+            conn.execute(
+                'INSERT INTO session_runtime(session_id,runtime,cli_path,updated_at,created_at,reason,'
+                'assignment,percentage,agent_name,team_name) '
+                "SELECT ?,runtime,cli_path,?,?,'core continuation',assignment,percentage,agent_name,team_name "
+                'FROM session_runtime WHERE session_id=? AND cli_path=? ON CONFLICT(session_id) DO NOTHING',
+                (leaf, now, now, agent, record.cli_path),
+            )
+    finally:
+        conn.close()
+
+
 def inherit_record(source_session_id: str | None, new_session_id: str | None, *, state_db_path: Path | str | None = None) -> None:
     """A fork or recovery copy continues the source's conversation: same binary.
 

@@ -14110,12 +14110,35 @@ class TelegramBot:
             # The child's visible notice changes on restart, its parent
             # generation does not. Reuse that generation across every resume.
             source_id = core_door.message_id('launch', fork_turn_task_id, record.launch_parent_message_id)
+        async def retained(exc):
+            # No runner owns the trigger yet. Put it back before the next
+            # queued arrival, for the regular per-route retry with backoff.
+            if not trigger_message or (trigger_message.telegram_message_id or 0) <= 0:
+                raise exc
+            if not any(item is trigger_message for item in pending_messages):
+                pending_messages.append(trigger_message)
+            state.pending_messages = pending_messages
+            self._refresh_crash_snapshot('preflight_wait')
+            if not quiet_error:
+                await self._send_system_message(route=state.route, bot=bot, text=f'waiting: {exc}',
+                                                disable_notification=True)
+            return _RunOutcome(assistant_text='', failed=True, error=str(exc))
+
         starts = []
         if self._update_table and _updates.delivering():
             if trigger_message and (trigger_message.telegram_message_id or 0) > 0:
-                current = self._update_table.current_session(state.route.chat_id, state.route.thread_id)
-                if current and current != state.session_id:
-                    await self._activate_route_session(state, current)
+                import sqlite3
+                from obs_agent.cli_runtime import inherit_continuation
+                try:
+                    current = self._update_table.current_session(state.route.chat_id, state.route.thread_id)
+                    if current:
+                        agent, leaf = current
+                        if agent != leaf:
+                            await asyncio.to_thread(inherit_continuation, agent, leaf, self._config.telegram_state_db_path)
+                        if leaf != state.session_id:
+                            await self._activate_route_session(state, leaf)
+                except (core_door.DoorClosed, sqlite3.Error, OSError) as exc:
+                    return await retained(exc)
             starts = [core_runner.as_message(item, state.route.chat_id).id for item in pending_messages
                       if item.callback_id or item.inbox_key]
             if source_id:
@@ -14148,6 +14171,8 @@ class TelegramBot:
                 state=state,
                 source="run_start",
             )
+        except core_door.DoorClosed as exc:
+            return await retained(exc)
         except Exception as exc:
             # Dead-topic fix (2026-10-12): never drop the turn silently. Tell the
             # topic once per (session, error); queued work stays owned by the route,
@@ -14184,18 +14209,7 @@ class TelegramBot:
         try:
             core = await asyncio.to_thread(core_runner.core_of, state.session_manager)
         except core_door.DoorClosed as exc:
-            # No runner owns the trigger yet. Put it back before the next
-            # queued arrival, for the regular per-route retry with backoff.
-            if trigger_message and (trigger_message.telegram_message_id or 0) > 0:
-                if not any(item is trigger_message for item in pending_messages):
-                    pending_messages.append(trigger_message)
-                state.pending_messages = pending_messages
-                self._refresh_crash_snapshot('preflight_wait')
-                if not quiet_error:
-                    await self._send_system_message(route=state.route, bot=bot, text=f'waiting: {exc}',
-                                                    disable_notification=True)
-                return _RunOutcome(assistant_text='', failed=True, error=str(exc))
-            raise
+            return await retained(exc)
         if not core:
             for mid in starts:
                 self._update_table.release(mid)
