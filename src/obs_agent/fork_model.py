@@ -52,9 +52,8 @@ def jsonl_model(path: Path | None) -> str | None:
     try:
         size = Path(path).stat().st_size
         with open(path, "rb") as fh:
-            if size > _TAIL:
-                fh.seek(size - _TAIL)
-            lines = fh.read().decode("utf-8", errors="ignore").splitlines()
+            from obs_agent.context_jsonl import session_tail
+            lines = session_tail(fh, size, _TAIL).decode("utf-8", errors="ignore").splitlines()
     except OSError:
         return None
     for line in reversed(lines):

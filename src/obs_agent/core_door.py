@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from obs_agent.context_jsonl import _projects_root
+from obs_agent.context_jsonl import _projects_root, committed_lines, core_framed
 
 PATIENCE_SECONDS = 30
 # What the database itself says to whatever names a turn that was stopped (the triggers in the core's base.rs).
@@ -47,7 +47,7 @@ class DoorClosed(RuntimeError):
 def is_core_file(path: Path) -> bool:
     try:
         with path.open("rb") as stream:
-            return stream.readline(65536).startswith(b'{"type":"obs-start"')
+            return core_framed(stream)
     except OSError:
         return False
 
@@ -523,8 +523,9 @@ class Door:
                 return self.step(work)
             with stream:
                 fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                checked = revision(os.fstat(stream.fileno()))
-                if any(not line.startswith(b'{') or not line.endswith(b'\n') for line in stream):
+                info = os.fstat(stream.fileno())
+                checked = revision(info)
+                if sum(map(len, committed_lines(stream, core=True))) != info.st_size:
                     raise DoorClosed('unfinished conversation write; let the core recover it first')
                 return self.step(work)
         except OSError as exc:

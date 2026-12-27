@@ -169,6 +169,47 @@ def find_session_jsonl(
     ).get(session_id)
 
 
+def core_framed(handle) -> bool:
+    header = handle.read(64)
+    handle.seek(0)
+    return bool(re.match(br'^\{"type"\s*:\s*"obs-start"', header))
+
+
+def uses_core_fence(handle) -> bool:
+    if not core_framed(handle):
+        return False
+    # Handback keeps the original header but changes the writer. Without
+    # proof of that handback, never guess that a fenced batch is visible.
+    from obs_agent import cli_runtime
+    from obs_agent.core_door import is_core_binary
+
+    record = cli_runtime.get_record(cli_runtime.runtime_db_path(), Path(handle.name).stem)
+    return record is None or is_core_binary(record.cli_path)
+
+
+def committed_lines(handle, *, core: bool | None = None):
+    """The core commits a batch by filling in its first brace last (file.rs:whole)."""
+    if core is None:
+        core = uses_core_fence(handle)
+    for line in handle:
+        if core and (not line.startswith(b'{') or not line.endswith(b'\n')):
+            break
+        yield line
+
+
+def committed_size(handle, size: int) -> int:
+    # The fence can be arbitrarily far before the final assistant row.
+    if uses_core_fence(handle):
+        return sum(map(len, committed_lines(handle, core=True)))
+    return size
+
+
+def session_tail(handle, size: int, limit: int) -> bytes:
+    size = committed_size(handle, size)
+    handle.seek(max(0, size - limit))
+    return handle.read(min(size, limit))
+
+
 _CONVERSATION_ROW_TYPES = frozenset({"user", "assistant"})
 
 
@@ -192,7 +233,7 @@ def session_jsonl_has_conversation(
         return None
     try:
         with path.open("rb") as handle:
-            for raw in handle:
+            for raw in committed_lines(handle):
                 if b'"type"' not in raw:
                     continue
                 try:
@@ -228,9 +269,9 @@ def load_jsonl_usage_snapshot(
     events: dict[str, tuple[str, int, tuple[int, int, int, int, int] | None]] = {}
 
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            for line_no, line in enumerate(handle, 1):
-                raw = line.strip()
+        with path.open("rb") as handle:
+            for line_no, line in enumerate(committed_lines(handle), 1):
+                raw = line.decode('utf-8', errors='replace').strip()
                 if not raw:
                     continue
                 try:

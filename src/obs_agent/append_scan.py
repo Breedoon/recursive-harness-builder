@@ -106,7 +106,10 @@ class AppendScanCache(Generic[S]):
         """The fold over every line of ``path``. Raises OSError like ``open``."""
         key = str(path)
         now = _monotonic()
+        from obs_agent.context_jsonl import committed_lines, uses_core_fence
+
         with open(path, "rb") as handle:
+            core = uses_core_fence(handle)
             st = os.fstat(handle.fileno())
             with self._lock:
                 cached = self._entries.get(key)
@@ -145,10 +148,9 @@ class AppendScanCache(Generic[S]):
                 self.full_scans += 1
             # Blocks keep a first scan of a large file from holding it all in memory.
             carry = b""
-            while True:
-                block = handle.read(_BLOCK_BYTES)
-                if not block:
-                    break
+            # The stored offset must never cross a still-uncommitted batch.
+            blocks = committed_lines(handle, core=True) if core else iter(lambda: handle.read(_BLOCK_BYTES), b'')
+            for block in blocks:
                 block = carry + block
                 cut = block.rfind(b"\n") + 1
                 if not cut:

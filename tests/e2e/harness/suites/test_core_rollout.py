@@ -233,11 +233,25 @@ def observe(self, *args, **kwargs):
         return
     proc = Path('/proc') / str(self.pid)
     fields = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
-    argv0 = os.fsdecode((proc / 'cmdline').read_bytes().split(b'\0')[0])
+    cmdline = (proc / 'cmdline').read_bytes()
+    empty_at_exec = not cmdline
+    if empty_at_exec:
+        # exec can release the parent before the kernel exposes argv. Re-read
+        # only an empty snapshot, on the very same child, before sending input.
+        for _ in range(100):
+            os.sched_yield()
+            cmdline = (proc / 'cmdline').read_bytes()
+            if cmdline:
+                break
+        again = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
+        assert (again[1], again[19]) == (fields[1], fields[19])
+        print('probe: empty initial argv, recovered:', bool(cmdline), 'pid:', self.pid, file=sys.stderr)
+    argv0 = os.fsdecode(cmdline.split(b'\0')[0])
     assert argv0 == self.args[0] and (proc / 'exe').samefile(argv0)
     assert int(fields[1]) == os.getpid()
     with witness.open('a') as out:
-        print(json.dumps(dict(pid=self.pid, start=int(fields[19]), ppid=os.getpid(), argv0=argv0)), file=out)
+        print(json.dumps(dict(pid=self.pid, start=int(fields[19]), ppid=os.getpid(), argv0=argv0,
+                              empty_at_exec=empty_at_exec)), file=out)
 subprocess.Popen.__init__ = observe
 runpy.run_path(sys.argv[0], run_name='__main__')
 '''

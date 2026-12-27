@@ -224,9 +224,9 @@ def install_session_effort_saver(saver: "Callable[[str, str], None] | None") -> 
 def _deep_transcript_model(path: Path, limit: int = 64 * 1024 * 1024) -> str | None:
     """The last assistant row's model, reading backwards in blocks (a large last row hides it)."""
     block = 1024 * 1024
+    from obs_agent.context_jsonl import committed_size
     with Path(path).open("rb") as fh:
-        fh.seek(0, os.SEEK_END)
-        end = pos = fh.tell()
+        end = pos = committed_size(fh, os.fstat(fh.fileno()).st_size)
         carry = b""
         while pos > 0 and end - pos < limit:
             start = max(0, pos - block)
@@ -527,9 +527,10 @@ class SessionManager:
             path = find_session_jsonl(session_id=session_id, cwd=self.config.vault_path)
             if path is None:
                 return False
-            with path.open("r", encoding="utf-8") as handle:
-                for line in handle:
-                    if ENTRY_FILE_SENTINEL not in line:
+            from obs_agent.context_jsonl import committed_lines
+            with path.open("rb") as handle:
+                for line in committed_lines(handle):
+                    if ENTRY_FILE_SENTINEL.encode() not in line:
                         continue
                     try:
                         obj = json.loads(line)
@@ -569,10 +570,11 @@ class SessionManager:
             )
             if path is None:
                 return None
-            with path.open("r", encoding="utf-8") as handle:
-                lines = handle.readlines()
+            from obs_agent.context_jsonl import committed_lines
+            with path.open("rb") as handle:
+                lines = list(committed_lines(handle))
             for line in reversed(lines):
-                if "isApiErrorMessage" not in line and '"error"' not in line:
+                if b"isApiErrorMessage" not in line and b'"error"' not in line:
                     continue
                 try:
                     obj = json.loads(line)

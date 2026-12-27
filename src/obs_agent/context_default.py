@@ -75,13 +75,14 @@ def cutover_timestamp(state_dir: Path, *, now: float | None = None) -> float | N
 
 
 @lru_cache(maxsize=1024)
-def _scan(path: str, size: int) -> tuple[float | None, float | None, int | None]:
+def _scan(path: str, revision: int, core: bool) -> tuple[float | None, float | None, int | None]:
     """(first timestamp, last compact_boundary timestamp, last call's context tokens)."""
     first = boundary = None
     last_ctx: int | None = None
     try:
+        from obs_agent.context_jsonl import committed_lines
         with open(path, "rb") as fh:
-            for n, raw in enumerate(fh):
+            for n, raw in enumerate(committed_lines(fh, core=core)):
                 if first is None and n < _HEAD_ROWS and b'"timestamp"' in raw:
                     try:
                         row = json.loads(raw)
@@ -112,7 +113,7 @@ def _scan(path: str, size: int) -> tuple[float | None, float | None, int | None]
                             last_ctx = ctx
     except OSError:
         return None, None, None
-    del size  # cache key only
+    del revision  # cache key only
     return first, boundary, last_ctx
 
 
@@ -139,16 +140,19 @@ def keeps_model_window(
     """
     if not session_id:
         return False
-    from obs_agent.context_jsonl import find_session_jsonl
+    from obs_agent.context_jsonl import find_session_jsonl, uses_core_fence
 
     path = find_session_jsonl(session_id=session_id, cwd=cwd)
     if path is None:
         return False
     try:
-        size = Path(path).stat().st_size
+        # Neither an in-place commit nor a handback needs to change the size.
+        with path.open('rb') as fh:
+            revision = os.fstat(fh.fileno()).st_ctime_ns
+            core = uses_core_fence(fh)
     except OSError:
         return True
-    first, boundary, last_ctx = _scan(str(path), size)
+    first, boundary, last_ctx = _scan(str(path), revision, core)
     if last_ctx is not None and last_ctx > line_tokens:
         return True
     if state_dir is None or not Path(state_dir).is_dir():

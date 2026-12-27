@@ -85,7 +85,7 @@ class LastCall:
 def last_model_call(jsonl_path: Path | None) -> LastCall:
     """Timestamp, model and context size of the last assistant record in a session JSONL.
 
-    Reads only the file's tail. Falls back to the file mtime when no assistant record is in the
+    Checks the committed tail. Falls back to the file mtime when no assistant record is in the
     tail (the mtime is the last write of any kind, so it never makes a session look colder).
     """
     if jsonl_path is None:
@@ -98,9 +98,8 @@ def last_model_call(jsonl_path: Path | None) -> LastCall:
         return LastCall(None, None, None, "none")
     try:
         with open(path, "rb") as fh:
-            if size > _TAIL_BYTES:
-                fh.seek(size - _TAIL_BYTES)
-            tail = fh.read().decode("utf-8", errors="replace")
+            from obs_agent.context_jsonl import session_tail
+            tail = session_tail(fh, size, _TAIL_BYTES).decode("utf-8", errors="replace")
     except OSError:
         return LastCall(mtime, None, None, "mtime")
     for line in reversed(tail.splitlines()):

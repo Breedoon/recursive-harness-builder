@@ -63,7 +63,7 @@ from obs_agent import event_tap as _event_tap
 from obs_agent.events import StatusEvent
 from obs_agent.hooks import HookState
 from obs_agent import core_door, core_rollout, core_runner
-from obs_agent.context_jsonl import find_session_jsonl, session_jsonl_has_conversation
+from obs_agent.context_jsonl import committed_lines, find_session_jsonl, session_jsonl_has_conversation
 from obs_agent.jsonl_health import (
     JsonlSessionHealth,
     futile_refusal_streak,
@@ -7715,8 +7715,8 @@ class TelegramBot:
         uuids: list[str] = []
         seen: set[str] = set()
         try:
-            with jsonl_path.open("r", encoding="utf-8") as handle:
-                for line in handle:
+            with jsonl_path.open("rb") as handle:
+                for line in committed_lines(handle):
                     raw = line.strip()
                     if not raw:
                         continue

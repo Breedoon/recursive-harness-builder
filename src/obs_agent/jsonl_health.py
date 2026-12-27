@@ -19,7 +19,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
 
-from obs_agent.context_jsonl import find_session_jsonl
+from obs_agent.context_jsonl import committed_lines, find_session_jsonl
 from obs_agent.core_door import is_core_file
 
 LOADED_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -453,15 +453,11 @@ def _analyze_jsonl_path_uncached(
     uuid_lines: dict[str, int] = {}
 
     with path.open("rb") as handle:
-        for line_no, line in enumerate(handle, 1):
+        for line_no, line in enumerate(committed_lines(handle, core=core_running), 1):
             # Temporary EOF can split a growing row (even a UTF-8 character).
             # Never read its continuation and descendants as separate rows in
             # this snapshot. Only legacy accepts a final row without a newline.
             final = not line.endswith(b"\n")
-            if core_running and (final or not line.startswith(b"{")):
-                # Even valid rows after a pending batch's first brace aren't
-                # committed yet. Never offer one as a reply or fork target.
-                break
             try:
                 raw = line.rstrip(b"\r\n").decode("utf-8")
             except UnicodeDecodeError:
