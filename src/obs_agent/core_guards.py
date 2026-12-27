@@ -17,7 +17,7 @@ from pathlib import Path
 
 def ready(hooks_dir: str | Path, settings_path: str | Path, guards_program: str | Path,
           *, memory_enabled: bool = False, user_hooks: dict[str, str] | None = None,
-          sdk_env: dict[str, str] | None = None) -> tuple[bool, str]:
+          sdk_env: dict[str, str] | None = None, running: bool = False) -> tuple[bool, str]:
     """Check required files and supported settings before activating the fixed guard.
 
     Launch with OBS_CORE_GUARDS_PROGRAM and OBS_CORE_GUARDS_SETTINGS set to these
@@ -50,13 +50,19 @@ def ready(hooks_dir: str | Path, settings_path: str | Path, guards_program: str 
                     if "alert" in json.loads(file.read_text()):
                         return False, f"a hook list replaces the alert command: {file.name}"
         # Use the pinned adapter's own live-reload validator. No hook is run here.
+        run = hooks_dir / 'run'
+        run.mkdir(mode=0o700, exist_ok=True)
         check_settings = subprocess.run(
             ['python3', '-B', str(guards_program), '--check-settings', str(settings_path)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            env={**os.environ, 'OBS_HOOK_SOCKET': str(run / 'preflight')},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
         )
-        if check_settings.returncode:
+        if running and check_settings.returncode == 3:
+            hooks = json.loads(check_settings.stdout)
+        elif check_settings.returncode:
             return False, 'the settings guard cannot load the current project hooks'
-        hooks = json.loads(settings_path.read_text())["hooks"]
+        else:
+            hooks = json.loads(settings_path.read_text())["hooks"]
         for groups in hooks.values():
             for group in groups:
                 for check in group["hooks"]:
@@ -74,4 +80,7 @@ def ready(hooks_dir: str | Path, settings_path: str | Path, guards_program: str 
             return False, "memory replacement is enabled but no checkpoint hook was found"
     except (OSError, ValueError, SyntaxError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired) as exc:
         return False, f"guard preflight could not read or validate configuration: {type(exc).__name__}"
+    if check_settings.returncode == 3:
+        import hashlib
+        return True, 'last-good:' + hashlib.sha256(json.dumps(hooks, sort_keys=True).encode()).hexdigest()
     return True, "required settings and guard files are readable; binary and end-to-end parity still require verification"

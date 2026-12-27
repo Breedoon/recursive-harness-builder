@@ -65,15 +65,20 @@ def _usage(path: Path, start: int, end: int, fresh_session: str | None = None) -
                 raise ValueError('incomplete transcript row')
             row = json.loads(line)
             kind = row.get('type')
-            if kind not in ('assistant', 'obs-usage'):
+            if kind not in ('assistant', 'obs-attempt', 'obs-usage'):
                 continue
             rid = row.get('requestId')
-            if kind == 'obs-usage':
+            if kind in ('obs-attempt', 'obs-usage'):
                 if not rid or not row.get('sessionId'):
                     raise ValueError('unidentified usage receipt')
                 receipts.add(rid)
                 if row['sessionId'] != (fresh_session or path.stem):
                     continue  # copied history, not a call in this session
+                if kind == 'obs-attempt':
+                    # No assistant projection or later retry can settle this id.
+                    messages.setdefault(rid, {'pos': pos, 'model': (row.get('message') or {}).get('model'),
+                                              **dict.fromkeys(names)})
+                    continue
             elif rid in receipts:
                 continue
             message = row.get('message') or {}

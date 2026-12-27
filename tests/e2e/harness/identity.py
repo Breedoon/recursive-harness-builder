@@ -40,8 +40,8 @@ def _idle_checkpoints(lane_dir, rows, events, new):
             continue
         previous, start = turns[-2:]
         if (previous['kind'] != 'turn_end' or previous.get('session_id') != sid or previous.get('failed')
-                or start['kind'] != 'turn_start' or start.get('session_id') != sid
-                or not previous['ts'] < build['ts'] < start['ts']):
+                or start['kind'] != 'turn_start' or not start.get('trigger_message_id')
+                or start.get('pid') != build['pid'] or not previous['ts'] < build['ts'] < start['ts']):
             continue
         history = _records(project / (str(UUID(sid)) + '.jsonl'))
         transition = history[-1] if history else {}
@@ -54,7 +54,12 @@ def _idle_checkpoints(lane_dir, rows, events, new):
                    start.get('trigger_message_id') for e in successor['turn_ends']):
             continue
         continuation = _records(project / (str(UUID(leaf)) + '.jsonl'))
-        if not continuation or continuation[0].get('type') != 'obs-start':
+        # OBS can follow the link before emitting turn_start. The native process
+        # still resumes the predecessor, and the successor must point back to it.
+        if (start.get('session_id') not in (sid, leaf) or not continuation
+                or continuation[0].get('type') != 'obs-start' or continuation[0].get('session') != leaf
+                or (continuation[0].get('from') or {}).get('session') != sid
+                or not any(p.get('resume') == sid and p['ppid'] == build['pid'] for p in successor['processes'])):
             continue
         row.update(status='MATCH', errors=[], idle_checkpoint={'to': leaf, 'next_build': following['seq']})
 

@@ -208,6 +208,7 @@ class Door:
                 isolation_level=None, check_same_thread=False,
             )
             db.row_factory = sqlite3.Row
+            db.execute("PRAGMA journal_mode=TRUNCATE")
             db.execute("PRAGMA synchronous=FULL")
             # A handback removes the executable rows, not their receipts or
             # the distinction between a completed turn and a stopped one.
@@ -527,7 +528,20 @@ class Door:
                 checked = revision(info)
                 if sum(map(len, committed_lines(stream, core=True))) != info.st_size:
                     raise DoorClosed('unfinished conversation write; let the core recover it first')
-                return self.step(work)
+                # A dead writer releases the file before its Bash watchdog has
+                # necessarily reaped its children. Match shell_guard::place.
+                owner = self._start(path).get('agent') or leaf.stem
+                key = owner.encode().hex()
+                guard = self.home.joinpath('.obs-shell', *(key[i:i+80] for i in range(0, len(key), 80)))
+                try:
+                    lifetime = (guard / 'lifetime').open('rb')
+                except FileNotFoundError:
+                    return self.step(work)
+                with lifetime:
+                    fcntl.flock(lifetime, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if (guard / 'lifetime.failure').exists() or any(p.name.startswith('pending-') for p in guard.iterdir()):
+                        raise DoorClosed('unconfirmed shell cleanup; cannot withdraw')
+                    return self.step(work)
         except OSError as exc:
             raise DoorClosed('cannot verify the conversation before withdrawal') from exc
 

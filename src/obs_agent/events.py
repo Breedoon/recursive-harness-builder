@@ -35,6 +35,7 @@ class StatusEvent:
     # Local adapter data. Keep it out of SSE and model messages.
     teammates: tuple[tuple[str, str, str], ...] = ()
     callback_ids: tuple[str, ...] = ()
+    notice_key: str | None = None
 
     def to_sse(self) -> str:
         """Serialize to SSE wire format.

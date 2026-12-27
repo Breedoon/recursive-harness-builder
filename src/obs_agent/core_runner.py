@@ -67,22 +67,20 @@ def core_of(sessions: SessionManager) -> str | None:
         return None
     managed = bool(record and (record.assignment or '').startswith('core:'))
     if managed or (canary.core is not None and not had):
-        sessions.core = core_rollout.choose(sessions, canary, record)
-        if sessions.core or not managed:
-            return sessions.core
+        chosen = core_rollout.choose(sessions, canary, record)
+        if chosen is not core_rollout.WITHDRAW:
+            sessions.core = chosen
+            return chosen
+        sessions.core = None
         # A stopped message goes in with the next input. Do not lose it by
         # taking the door away; defer withdrawal until the next quiet boundary.
         try:
             if alive(sessions):
                 raise DoorClosed('the previous run is still ending')
-            back_to_today(sessions.session_id, state_db, cwd=sessions.config.vault_path, automatic=True)
+            back_to_today(sessions.session_id, state_db, cwd=sessions.config.vault_path, automatic=True, pin=canary)
         except DoorClosed as exc:
             logger.info('Core withdrawal deferred: %s', exc)
             sessions.core = core_rollout.choose(sessions, canary, record, draining=True)
-            if not sessions.core:
-                core_rollout.alarm(core_rollout.database(state_db), 'cannot safely drain the door; input retained',
-                                   sessions.session_id, stop=False)
-                raise DoorClosed('required core guard or route unavailable; input retained') from exc
         return sessions.core
     sessions.core = had if had and os.access(had, os.X_OK) else None
     if core_door.is_core_binary(canary.cli_path) or had and not sessions.core:
@@ -168,7 +166,7 @@ def nothing_resumes() -> None:
 
 
 def back_to_today(session: str, state_db: Path | None = None, *, cwd: Path | None = None,
-                  automatic: bool = False) -> list[str]:
+                  automatic: bool = False, pin=None) -> list[str]:
     """Withdraw at the current leaf. A fork before its first turn has no door row yet."""
     from obs_agent import cli_runtime
 
@@ -182,10 +180,14 @@ def back_to_today(session: str, state_db: Path | None = None, *, cwd: Path | Non
     path = Door.path_of(cwd, session)
     if not door().exists():
         door().make(record.cli_path)
-    unread = door().give_up(None, drained=automatic, path=path)
-    # The outer pin is today's production obs-cli, not the SDK's bundled fallback.
-    canary = cli_runtime.load_canary(cli_runtime.canary_path(state_db))
+    # Use the same validated snapshot for withdrawal and the return binary.
+    # If replaying a committed withdrawal, wait for a valid return target.
+    canary = pin or cli_runtime.load_canary(cli_runtime.canary_path(state_db))
     old = canary.cli_path if canary.state == 'valid' and not core_door.is_core_binary(canary.cli_path) else None
+    if not old and (record.assignment or '').startswith('core:'):
+        core_rollout.alarm(core_rollout.database(state_db), 'return pin unavailable', session, stop=False)
+        raise DoorClosed('return pin unavailable; input retained')
+    unread = door().give_up(None, drained=automatic, path=path)
     runtime = cli_runtime.runtime_id_for_path(old, db_path=db) if old else cli_runtime.BUNDLED_RUNTIME
     cli_runtime.put_record(db, session, runtime, old, reason='taken back from the core',
                            assignment='percentage' if old else 'unselected', percentage=canary.percentage)
@@ -672,6 +674,8 @@ class CoreRunner:
             yield TurnEndEvent(jsonl_uuid=row.get("uuid"), message_role="assistant", has_text=said)
         elif kind == "user":
             yield TurnEndEvent(jsonl_uuid=row.get("uuid"), message_role="user", has_text=False)
+        elif kind == 'obs-state' and row.get('state') == 'continued' and row.get('notice'):
+            yield StatusEvent('core_notice', row['notice'], notice_key=f"notice:{self._agent}:{row['in']}")
         elif kind == "obs-state" and row.get("state") == "waiting":
             yield StatusEvent("status", f"waiting: {row.get('why') or 'no reason given'}")
         elif kind == "obs-alert":

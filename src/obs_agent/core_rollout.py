@@ -21,7 +21,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from obs_agent import cli_runtime as cli
-from obs_agent.core_door import is_core_binary
+from obs_agent.core_door import DoorClosed, is_core_binary
+
+WITHDRAW = object()  # only a valid pin can make this decision
 
 log = logging.getLogger(__name__)
 
@@ -129,9 +131,10 @@ def _rule(pin, family, agent, team, prior):
         if not isinstance(names, list) or not all(isinstance(n, str) and n.strip() for n in names):
             raise ValueError('bad core selector')
     pct = pin.get('percentage', 0)
-    if type(pct) not in (int, float) or not 0 <= pct <= 100 or not re.fullmatch('[a-f0-9]{7,40}', str(pin.get('release', ''))):
+    if (type(pct) not in (int, float) or not 0 <= pct <= 100 or not isinstance(pin.get('release'), str)
+            or not re.fullmatch('[a-f0-9]{7,40}', pin['release'])):
         raise ValueError('bad core release or percentage')
-    if not set(pin.get('routes', [])) <= {'gpt', 'claude', 'local'}:
+    if 'routes' not in pin or not set(pin['routes']) <= {'gpt', 'claude', 'local'}:
         raise ValueError('bad family')
     if not family or family not in pin.get('routes', []) or agent in pin.get('exclude_agents', []) or team in pin.get('exclude_teams', []):
         return None
@@ -163,30 +166,35 @@ def choose(sessions, canary, record, *, draining=False):
     agent = env.get('CLAUDE_CODE_AGENT_NAME', '').strip()
     team = env.get('CLAUDE_CODE_TEAM_NAME', '').strip()
     prior = record.assignment if record and (record.assignment or '').startswith('core:') else None
-    model = resolve_model_context(sessions.effective_model).model
-    family = model.split('-', 1)[0]
     sessions.core_compare = bool(canary.core or prior)
     sessions.core_assignment = prior
     if sid and not prior:  # no cold draws, including forks of today's chats
         return None
-    if not draining and (canary.core is None or is_core_binary(canary.cli_path)):
-        return None
-    if any(k in env for k in ('CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', 'OBS_CLI_PROXY_BASE_URL', 'OBS_CORE_ADDRESS')):
-        return None
-    base = env.get('ANTHROPIC_BASE_URL')
-    if base and not _is_cache_proxy_url(base, config.cache_proxy_port):
-        return None
-    if not base and not should_use_proxy(cache_proxy_enabled=config.cache_proxy_enabled):
-        return None
+    reason = 'core pin unavailable or invalid'
     try:
-        rule = prior if draining else _rule(canary.core, family, agent, team, prior)
-        # A stop closes new admissions; withdrawing an existing chat is an explicit pin change.
-        if not rule or (not prior and paused(path)):
+        if canary.state != 'valid' or is_core_binary(canary.cli_path):
+            raise ValueError(reason)
+        family = resolve_model_context(sessions.effective_model).model.split('-', 1)[0]
+        if prior and family not in ('gpt', 'claude', 'local'):
+            raise ValueError('unknown model family')
+        rule = prior if draining else None
+        if not draining and canary.core is not None:
+            rule = _rule(canary.core, family, agent, team, prior)
+        if not rule:
+            return WITHDRAW if prior else None
+        if not prior and paused(path):
             return None
+        reason = 'core proxy or model route unavailable'
+        base = env.get('ANTHROPIC_BASE_URL')
+        if (any(k in env for k in ('CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', 'OBS_CLI_PROXY_BASE_URL', 'OBS_CORE_ADDRESS'))
+                or (base and not _is_cache_proxy_url(base, config.cache_proxy_port))
+                or not should_use_proxy(cache_proxy_enabled=config.cache_proxy_enabled)):
+            raise ValueError(reason)
         from obs_agent import update_table
-        if not update_table.delivering():
-            alarm(path, 'core needs durable Telegram intake; check the update table mode', sid or '', stop=False)
-            return None
+        reason = 'core needs durable Telegram intake; check the update table mode'
+        if not update_table.configured():
+            raise ValueError(reason)
+        reason = 'core release or capability probe unavailable'
         binary = record.cli_path if prior else str(Path(cli.RELEASES_ROOT) / ('core-' + canary.core['release']) / 'obs-cli')
         if not binary or not cli.is_release_path(binary) or not is_core_binary(binary) or not os.access(binary, os.X_OK):
             raise ValueError('core release unavailable')
@@ -199,19 +207,23 @@ def choose(sessions, canary, record, *, draining=False):
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
         required = {b'obs-settings-guards-v1', b'obs-protected-edits-v1', b'responses-v1'}
         if not required <= set(probe.stdout.split()):
-            alarm(path, 'binary lacks required settings, protected-edit or GPT support', sid or '', stop=False)
-            return None
+            raise ValueError('required capabilities missing')
+        reason = 'required guard unavailable'
         settings = config.vault_path / '.claude/settings.json'
         snapshot = settings.read_bytes()
         ok, why = ready(folder / 'hooks', settings, folder / 'programs/guards.py',
-                        user_hooks=sessions.user_hooks, sdk_env=env)
+                        user_hooks=sessions.user_hooks, sdk_env=env, running=bool(prior))
         if not ok:
             log.error('Guard preflight failed: %s', why)
-            alarm(path, 'required guard unavailable', sid or '', stop=False)
-            return None
+            raise ValueError(reason)
         if settings.read_bytes() != snapshot:
             raise ValueError('settings changed during guard preflight')
-        digest = hashlib.sha256(json.dumps(json.loads(snapshot)['hooks'], sort_keys=True).encode()).hexdigest()
+        if why.startswith('last-good:'):
+            alarm(path, 'unknown settings event; retaining the last valid guards', sid or '', stop=False)
+            digest = why.removeprefix('last-good:')
+        else:
+            digest = hashlib.sha256(json.dumps(json.loads(snapshot)['hooks'], sort_keys=True).encode()).hexdigest()
+        reason = 'cannot record core guard inventory or binary'
         with store(path) as db:
             previous = db.execute('SELECT digest FROM inventory WHERE project=?', (str(settings),)).fetchone()
             if previous and previous[0] != digest:
@@ -222,7 +234,12 @@ def choose(sessions, canary, record, *, draining=False):
             raise ValueError('cannot persist core binary')
     except Exception as exc:
         log.warning('Core admission failed: %s', type(exc).__name__)
-        alarm(path, 'core admission or guard preflight failed', sid or '', stop=False)
+        try:
+            alarm(path, reason, sid or '', stop=False)
+        except (sqlite3.Error, OSError):
+            log.exception('Could not persist core alarm: %s', reason)
+        if prior:
+            raise DoorClosed(f'{reason}; input retained') from exc
         return None
     sessions.core_assignment = rule
     if prior:

@@ -118,9 +118,9 @@ async def test_rollout_midway(lane):
     topic, n = await lane.new_topic(), _nonce()
     first = await _say(lane, topic, 'Reply exactly READY.', 'READY')
     sid = on_core(first)
-    sent = await lane.send(topic, 'Make 24 separate sequential calls to mcp__obs-agent__session_info. '
-                           'Use only that tool. Never use Bash. One tool call per response; wait for its result each time. '
-                           'Keep going if a message arrives, include any requested word and finish with DONE.')
+    sent = await lane.send(topic, 'Call obs-agent session_info 24 times, sequentially, to sample this session’s token usage. '
+                           'Call that tool directly with {} once per response. Wait for each result before the next sample. '
+                           'After all 24 samples reply DONE and include any word I send while you work.')
     start = await lane.wait('turn_start', match={'trigger_message_id': sent.message_id})
     await _until_tool(lane, sid, float(start['ts']), 'mcp__obs-agent__session_info')
     later = await lane.send(topic, f'Include this word in the final answer: MID-{n}. Continue to 24 calls.')

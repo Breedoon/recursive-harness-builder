@@ -14620,6 +14620,10 @@ class TelegramBot:
                     continue
                 if isinstance(event, DoneEvent):
                     await flush_candidate(final=True)
+                if isinstance(event, StatusEvent) and event.notice_key:
+                    await self._send_system_message(route=state.route, bot=bot, text=event.summary,
+                                                    disable_notification=False, key=event.notice_key)
+                    continue
                 if isinstance(event, StatusEvent) and event.type == "queue_delivered":
                     submitted_callbacks.update(event.callback_ids)
                     if event.direct_human:

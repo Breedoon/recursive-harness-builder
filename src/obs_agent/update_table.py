@@ -61,16 +61,33 @@ def _stamp(at: float) -> str:
     return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
-def delivering() -> bool:
-    """False is watch mode, the default: everything is written down, nothing is sent again or held.
-
-    ``on`` in the mode file switches delivery on; read at every use, so no restart is needed.
-    """
+def configured() -> bool:
+    """Admission requires an explicit on, even if an existing route forces custody."""
     path = os.environ.get("OBS_UPDATE_TABLE_MODE_FILE") or "/workspace/runtime/state/obs-update-table-mode"
     try:
         return Path(path).read_text().strip() == "on"
     except (OSError, UnicodeDecodeError):
         return False
+
+
+def delivering() -> bool:
+    """The poll offset is shared. Never revert to watch and discard a core route's pending input."""
+    if configured():
+        return True
+    path = door_path()
+    if not path.exists():
+        return False
+    try:
+        from contextlib import closing
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='obs_route'").fetchone():
+                return False
+            return bool(db.execute('SELECT 1 FROM obs_route LIMIT 1').fetchone() or db.execute(
+                "SELECT 1 FROM telegram WHERE state!='done' AND why IN "
+                "('routed','normalizing','transcribing','core_stop') LIMIT 1").fetchone())
+    except (OSError, sqlite3.Error):
+        # On an unavailable door, don't acknowledge updates on the assumption it is empty.
+        return True
 
 
 def command_of(message: dict) -> str | None:

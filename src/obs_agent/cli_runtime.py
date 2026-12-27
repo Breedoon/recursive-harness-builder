@@ -270,7 +270,8 @@ def load_canary(path: Path) -> Canary:
         models=frozenset(name.lower() for name in _names(data.get("models"))),
         routes=frozenset(name.lower() for name in _names(data.get("routes", ["claude"]))),
         existing_when_cold=cold_flag,
-        core=data.get("core"),
+        # Only absence withdraws the overlay. An explicit null is malformed.
+        core=data.get("core") if data.get("core", True) is not None else False,
     )
 
 
