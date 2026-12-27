@@ -329,7 +329,8 @@ def test_new_session_in_the_middle(lane):
     lane.start()
     lane.say("M1 hello")
     lane.answered(1)
-    lane.server.steps[:] = [kit.error(413, "too long"), *[model] * 1000]
+    # Refused for as long as nothing has been cut.
+    lane.server.steps[:] = [lambda q: kit.error(413, "too long") if len(lane.files()) == 1 else model(q)] * 1000
     lane.say("M2 next")
     lane.answered(2)
     lane.settled()
