@@ -10,6 +10,7 @@ while a step is open.
 from __future__ import annotations
 
 import errno
+import fcntl
 import json
 import os
 import re
@@ -462,10 +463,24 @@ class Door:
         """The agent goes back to today's binary: its rows are taken away, unless something is still open or
         waiting. Gives back what it never read, such as messages from before a stop."""
         expected = agent
+        if path is None:
+            if not agent:
+                raise DoorClosed('no conversation to withdraw')
+            path = self.standing(agent).path
+        leaf = self.home / path
+
+        def revision(stat):
+            return stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns
 
         def work(db: sqlite3.Connection) -> list[str]:
-            owner = self.owner(db, path) if path else expected
-            if not owner and path and drained:
+            try:
+                current = revision(leaf.stat())
+            except FileNotFoundError:
+                current = None
+            if current != checked:
+                raise DoorClosed('the conversation changed during withdrawal')
+            owner = self.owner(db, path)
+            if not owner and drained and not expected:
                 # Even a fork without its first message may have a writer in preflight.
                 db.execute('INSERT OR IGNORE INTO withdrawn VALUES(?)', (Path(path).stem,))
                 return []
@@ -496,7 +511,24 @@ class Door:
             db.execute("DELETE FROM agent WHERE id = ?", (agent,))
             return unread
 
-        return self.step(work)
+        # Legacy appends without File::open's recovery. A quiet door alone
+        # doesn't rule out a dead writer's half-line or fenced multi-row batch.
+        # Scan outside the shared DB transaction; keep the core's file lock
+        # through commit and recheck the named leaf under the writer lock.
+        try:
+            try:
+                stream = leaf.open('rb')
+            except FileNotFoundError:
+                checked = None  # before the first turn
+                return self.step(work)
+            with stream:
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                checked = revision(os.fstat(stream.fileno()))
+                if any(not line.startswith(b'{') or not line.endswith(b'\n') for line in stream):
+                    raise DoorClosed('unfinished conversation write; let the core recover it first')
+                return self.step(work)
+        except OSError as exc:
+            raise DoorClosed('cannot verify the conversation before withdrawal') from exc
 
     def has_messages(self, agent: str) -> bool:
         return self.step(lambda db: db.execute("SELECT 1 FROM message WHERE agent = ?", (agent,)).fetchone(),
