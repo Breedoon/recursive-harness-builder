@@ -44,6 +44,10 @@ class DoorClosed(RuntimeError):
     """The database is damaged and waits for somebody to mend it, or nobody can open it."""
 
 
+class ShellPending(DoorClosed):
+    """Only the core may reconcile an abandoned foreground command."""
+
+
 def is_core_file(path: Path) -> bool:
     try:
         with path.open("rb") as stream:
@@ -536,11 +540,13 @@ class Door:
                 try:
                     lifetime = (guard / 'lifetime').open('rb')
                 except FileNotFoundError:
+                    if guard.is_dir() and any(p.name == 'lifetime.failure' or p.name.startswith('pending-') for p in guard.iterdir()):
+                        raise ShellPending('shell cleanup needed before withdrawal')
                     return self.step(work)
                 with lifetime:
                     fcntl.flock(lifetime, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     if (guard / 'lifetime.failure').exists() or any(p.name.startswith('pending-') for p in guard.iterdir()):
-                        raise DoorClosed('unconfirmed shell cleanup; cannot withdraw')
+                        raise ShellPending('shell cleanup needed before withdrawal')
                     return self.step(work)
         except OSError as exc:
             raise DoorClosed('cannot verify the conversation before withdrawal') from exc
@@ -600,6 +606,17 @@ class Door:
 
         return self.step(work, write=False)
 
+    def senders(self, agent: str, ids: list[str]) -> tuple[tuple[str, str], ...]:
+        def read(db):
+            origins = []
+            for mid in ids:
+                row = db.execute('SELECT sender FROM message WHERE agent=? AND id=?', (agent, mid)).fetchone()
+                value = json.loads(row['sender']) if row else None
+                if isinstance(value, dict) and value.get('team') and value.get('agent'):
+                    origins.append((value['team'], value['agent']))
+            return tuple(dict.fromkeys(origins))
+        return self.step(read, write=False)
+
     def last_answer(self, agent: str) -> str | None:
         row = self.step(lambda db: db.execute(
             "SELECT answer FROM message WHERE agent = ? AND state = 'over' AND goes <> 'work' ORDER BY ended DESC "
@@ -646,7 +663,11 @@ def read_rows(home: Path, at: str, to: int) -> Rows:
     """What's written since. The files are on disk when this returns, so that a place noted after it
     can't be further than the file after a power cut."""
     out: list[tuple[str, int, dict]] = []
+    visited = set()
     while True:
+        if at in visited:
+            raise DoorClosed('cycle in conversation continuations; repair the file')
+        visited.add(at)
         try:
             stream = open(home / at, "rb")
         except FileNotFoundError:

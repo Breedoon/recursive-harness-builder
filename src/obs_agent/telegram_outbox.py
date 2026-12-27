@@ -795,6 +795,10 @@ class Outbox:
                 continue
             pool = self.senders(chat)
             if not pool:
+                # Restoring a sender need not enqueue anything.
+                due = now + 5
+                earliest = min(earliest or due, due)
+                self._retry(row, RuntimeError('no sender available'), 5)
                 continue
             bots = self.topic_bots(route, pool, now)
             if not bots:
@@ -931,6 +935,9 @@ class Outbox:
             self.defer_until = time.time() + 2
             logger.error('outbox retry write failed seq=%d error=%s', row['seq'], type(exc).__name__)
             return
+        if row['attempts'] == 2 or row['attempts'] % 60 == 59:
+            from obs_agent import core_rollout
+            asyncio.create_task(core_rollout.warning(self.store._db_path, 'Telegram delivery repeatedly unavailable'))
         logger.warning('outbox retry seq=%d attempt=%d delay=%.2f error=%s',
                        row['seq'], row['attempts'] + 1, delay, type(error).__name__)
 
@@ -1021,11 +1028,10 @@ class Outbox:
                 charged = True
                 self.dispatching.discard(sender)
                 self.wake.set()
-                sent = await bot.send_message(chat_id=route.chat_id, message_thread_id=route.thread_id,
-                                              text=row['body'], parse_mode=row['mode'],
-                                              disable_web_page_preview=True,
-                                              disable_notification=bool(row['silent']) or probe,
-                                              **self.reply_kwargs(route, anchor))
+                sent = await asyncio.wait_for(bot.send_message(
+                    chat_id=route.chat_id, message_thread_id=route.thread_id,
+                    text=row['body'], parse_mode=row['mode'], disable_web_page_preview=True,
+                    disable_notification=bool(row['silent']) or probe, **self.reply_kwargs(route, anchor)), timeout=60)
                 message_id = sent.message_id
                 if not isinstance(message_id, int) or message_id <= 0:
                     raise ValueError('unconfirmed Telegram message')
@@ -1106,7 +1112,7 @@ class Outbox:
                 self.db.execute('UPDATE telegram_outbox SET failed=? WHERE seq=?', (type(exc).__name__, seq))
                 logger.error('outbox rejected seq=%d route=%s error=%s', seq, route, type(exc).__name__)
         except Exception as exc:
-            delay = min(60, 2 ** min(row['attempts'] + 1, 6))
+            delay = min(30, 2 ** min(row['attempts'] + 1, 5))
             if sender is not None and seq not in self.receipts:
                 self.flood(sender, delay)
             self._retry(row, exc, delay)

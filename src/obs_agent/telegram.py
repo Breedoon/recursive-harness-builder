@@ -220,6 +220,8 @@ _SUPER_TASK_MONITOR_TICK_SECONDS = 1.0
 _SCHEDULE_STOP_SUPPRESS_SECONDS = 3.0
 _SCHEDULE_IN_PROGRESS_PREFIX = "run in progress, started "
 _SCHEDULE_INTERRUPTED_PREFIX = "interrupted: run started "
+_SCHEDULE_WAITING = 'waiting for core: '
+_SCHEDULE_PENDING = (_SCHEDULE_IN_PROGRESS_PREFIX, _SCHEDULE_INTERRUPTED_PREFIX, _SCHEDULE_WAITING)
 _SCHEDULE_STOP_MAX_DEFERS = 5
 _TASK_OUTPUT_MAX_CHARS = 12_000
 _TASK_OUTPUT_SCAN_BYTES = 96_000
@@ -866,6 +868,7 @@ class _RunOutcome:
     error: str | None = None
     completion_notifies: bool = False
     human_input_delivered: bool = False
+    waiting_for_core: bool = False
     # The run's last assistant text block: what a parent's task notice carries.
     answer_text: str = ""
 
@@ -1312,6 +1315,7 @@ class TelegramBot:
         self._limit_resume_path = _db_path.with_name(f"{_db_path.stem}.limit-resume.json")
         self._load_limit_resumes()
         self._schedule_limit_streak: dict[str, int] = {}
+        self._schedule_wait: dict[str, tuple[float, int]] = {}
         self._primary_bot: Any | None = None
         self._media_group_receipt_ids: dict[tuple[int, int, int | None, str], list[int]] = {}
         self._voice_resumes: set[asyncio.Task[None]] = set()
@@ -6591,8 +6595,7 @@ class TelegramBot:
                 continue
             if record.trigger_kind != "interval" or record.interval_seconds is None:
                 continue
-            if record.last_error and record.last_error.startswith((_SCHEDULE_IN_PROGRESS_PREFIX,
-                                                                    _SCHEDULE_INTERRUPTED_PREFIX)):
+            if record.last_error and record.last_error.startswith(_SCHEDULE_PENDING):
                 continue  # preserve this occurrence through a crash resume
             if (
                 record.reset_session
@@ -6751,6 +6754,9 @@ class TelegramBot:
                                     record.schedule_id, record.generation, record.run_count, record.retry_attempt_count)
 
     def _advance_schedule(self, record, now_after, success):
+        self._schedule_wait.pop(self._schedule_message_id(record), None)
+        if record.trigger_kind == 'on_topic_stop':
+            record.next_run_at = None
         if success:
             record.run_count += 1
             record.retry_attempt_count = 0
@@ -6891,13 +6897,18 @@ class TelegramBot:
                     exc_info=True,
                 )
 
+        mid = self._schedule_message_id(record)
+        retry_at, delay = self._schedule_wait.get(mid, (0, 1))
+        if time.monotonic() < retry_at:
+            return False
+        resumed = (record.last_error or '').startswith(_SCHEDULE_PENDING)
+        reset_done = resumed and record.last_error != _SCHEDULE_WAITING + 'before reset'
         self._schedule_running_by_route.add(record.route)
         self._active_schedule_execution_by_route[record.route] = record.schedule_id
         try:
             async with lock:
                 if state.busy:
                     return False
-                mid = self._schedule_message_id(record)
                 if self._update_table and _updates.delivering():
                     receipt = (await asyncio.to_thread(core_runner.door().receipts, [mid])).get(mid)
                     if receipt in ('open', 'waiting'):
@@ -6910,7 +6921,11 @@ class TelegramBot:
                 composed_schedule_prompt = self._compose_schedule_prompt(record)
                 if self._update_table and _updates.delivering():
                     self._update_table.reserve(record.route.chat_id, record.route.thread_id, mid)
-                if record.reset_session:
+                if record.reset_session and not reset_done:
+                    # A passing failure must not turn a reset into a fresh
+                    # draw on the old binary while the running route is held.
+                    if state.session_id and self._update_table and _updates.delivering():
+                        await asyncio.to_thread(core_runner.core_of, state.session_manager)
                     # vault-b22t / obs-16: a reset ends the session, never the
                     # input queued for it; it becomes the fresh session's first
                     # input. Its reply targets belong to the old session.
@@ -6919,6 +6934,7 @@ class TelegramBot:
                         for item in [*state.pending_messages, *_drain_queue(state.hook_state.message_queue)]
                     ]
                     await self._reset_route_state(state)
+                    reset_done = True
                     state.pending_messages = carried
                     if carried:
                         logger.info("[route_reset] carried %d queued item(s) into the fresh session route=%s",
@@ -7005,6 +7021,20 @@ class TelegramBot:
                     except Exception:
                         logger.debug("Failed persisting interrupted schedule", exc_info=True)
             raise
+        except core_door.DoorClosed as exc:
+            # No fire was consumed. Leave the occurrence due on disk, including
+            # stop-triggered wakes; only the polling delay is process-local.
+            if self._owns_topic_schedule_record(record):
+                record.last_error = _SCHEDULE_WAITING + ('before reset' if not reset_done else 'after reset')
+                if record.next_run_at is None:
+                    record.next_run_at = now
+                self._persist_topic_schedule(record)
+                self._schedule_wait[mid] = (time.monotonic() + delay, min(30, delay * 2))
+                if delay == 1:
+                    await core_rollout.warning(self._config.telegram_state_db_path, 'scheduled input waiting', state.session_id)
+                    await self._send_system_message(route=record.route, bot=bot, text=f'waiting: {exc}',
+                                                    disable_notification=True, key=f'waiting:{mid}')
+            return False
         except Exception as exc:
             now_after = time.time()
             run_failed = True
@@ -7145,7 +7175,7 @@ class TelegramBot:
             record
             for record in self._topic_schedules_by_id.values()
             if record.enabled
-            and record.trigger_kind in {"interval", "cron"}
+            and (record.trigger_kind in {"interval", "cron"} or (record.last_error or '').startswith(_SCHEDULE_PENDING))
             and record.next_run_at is not None
             and record.next_run_at <= now
         ]
@@ -7235,6 +7265,8 @@ class TelegramBot:
                     self._register_topic_schedule(record)
                     continue
                 if record.trigger_kind == "interval" and record.interval_seconds is not None:
+                    if (record.last_error or '').startswith(_SCHEDULE_PENDING):
+                        continue
                     if self._schedule_window_not_started(record, now):
                         continue
                     try:
@@ -11782,14 +11814,17 @@ class TelegramBot:
             return
         policy = ("OBS will not acknowledge updates it could not save." if _updates.delivering() else
                   "In watch mode, a hard crash may lose an update that was not saved.")
-        self._alert_agents(
+        task = self._alert_agents(
             "Telegram message table is failing",
             f"OBS could not use its table of Telegram updates (door.db): {what}. {policy} Check the file and the disk.",
             f"update-table:{int(now // 3600)}",
         )
-        self._update_table_alarm_at = now
+        def delivered(done):
+            if not done.cancelled() and done.exception() is None:
+                self._update_table_alarm_at = now
+        task.add_done_callback(delivered)
 
-    def _alert_agents(self, summary: str, text: str, delivery_id: str) -> None:
+    def _alert_agents(self, summary: str, text: str, delivery_id: str) -> asyncio.Task:
         routes = json.loads(Path(os.environ.get(
             "OBS_ALERT_ROUTES", "/workspace/runtime/state/alert-routes.json")).read_text())
         owner = routes.get("routes", {}).get("update-table") or routes["trunk"]
@@ -11801,6 +11836,7 @@ class TelegramBot:
         }, delivery_id=delivery_id))
         self._detached_wake_tasks.add(task)
         task.add_done_callback(self._detached_wake_tasks.discard)
+        return task
 
     def _snapshot_after_stop(self) -> None:
         """Write the snapshot now: after a /stop, and when a turn has just begun."""
@@ -11900,7 +11936,11 @@ class TelegramBot:
                     continue
                 # A message waiting at a /stop starts no turn, so its starts do not count.
                 if row["state"] == "new":
-                    if row["tries"] >= _updates.MAX_TRIES:
+                    if row['tries'] >= _updates.MAX_TRIES and table.current_session(chat, row['topic']):
+                        # Repeated restarts are not evidence of delivery. The
+                        # core's stable id makes another ordered replay safe.
+                        self._update_table_trouble('core input still awaiting transfer after multiple restarts')
+                    elif row["tries"] >= _updates.MAX_TRIES:
                         table.done_messages(chat, [number], 'gave_up')
                         logger.error("[update_table] gave up on id=%s", row["id"])
                         self._tell(app.bot, TelegramRoute(chat, row["topic"]), number,
@@ -14113,16 +14153,20 @@ class TelegramBot:
         async def retained(exc):
             # No runner owns the trigger yet. Put it back before the next
             # queued arrival, for the regular per-route retry with backoff.
-            if not trigger_message or (trigger_message.telegram_message_id or 0) <= 0:
-                raise exc
-            if not any(item is trigger_message for item in pending_messages):
+            if source_id:
+                raise exc  # schedule or task generation retains its own id
+            if (trigger_message and not _maint.is_resume_note(user_text)
+                    and not any(item is trigger_message for item in pending_messages)):
                 pending_messages.append(trigger_message)
+            if not pending_messages:
+                raise exc  # already in the door; don't enqueue a recovery marker
             state.pending_messages = pending_messages
-            self._refresh_crash_snapshot('preflight_wait')
+            self._snapshot_after_stop()
+            await core_rollout.warning(self._config.telegram_state_db_path, 'input waiting at core preflight', state.session_id)
             if not quiet_error:
                 await self._send_system_message(route=state.route, bot=bot, text=f'waiting: {exc}',
                                                 disable_notification=True)
-            return _RunOutcome(assistant_text='', failed=True, error=str(exc))
+            return _RunOutcome(assistant_text='', failed=True, error=str(exc), waiting_for_core=True)
 
         starts = []
         if self._update_table and _updates.delivering():
@@ -14143,8 +14187,11 @@ class TelegramBot:
                       if item.callback_id or item.inbox_key]
             if source_id:
                 starts.append(source_id)
-            for mid in starts:
-                self._update_table.reserve(state.route.chat_id, state.route.thread_id, mid)
+            try:
+                for mid in starts:
+                    self._update_table.reserve(state.route.chat_id, state.route.thread_id, mid)
+            except core_door.DoorClosed as exc:
+                return await retained(exc)
 
         proceed, reply_to_message_id = await self._resolve_session_for_trigger(
             state=state,
@@ -14515,7 +14562,8 @@ class TelegramBot:
             state.session_manager.turn_direct_human = bool(direct_human)
             await self._wait_member_projection(self._route_inbox_target_keys_by_route.get(state.route))
             if core:
-                await runner.prepare()
+                await runner.prepare(lambda text: self._send_system_message(
+                    route=state.route, bot=bot, text=text, disable_notification=True))
             else:
                 await state.session_manager.get_client()
                 self._bind_state_session(state)
@@ -14605,6 +14653,7 @@ class TelegramBot:
             if isinstance(working_message_id, int):
                 trigger_status_ids.append(working_message_id)
             runner_events = runner.run(run_user_text)
+            last_wait = None
             async for event in runner_events:
                 if tracker:
                     if isinstance(event, StatusEvent) and event.type == 'status' and event.summary.startswith('waiting:'):
@@ -14620,9 +14669,24 @@ class TelegramBot:
                     continue
                 if isinstance(event, DoneEvent):
                     await flush_candidate(final=True)
+                if core and isinstance(event, StatusEvent) and event.type == 'status' and event.summary.startswith('waiting:'):
+                    if event.summary != last_wait:
+                        await self._send_system_message(route=state.route, bot=bot, text=event.summary,
+                                                        disable_notification=True)
+                        last_wait = event.summary
+                    continue
                 if isinstance(event, StatusEvent) and event.notice_key:
-                    await self._send_system_message(route=state.route, bot=bot, text=event.summary,
-                                                    disable_notification=False, key=event.notice_key)
+                    if event.notice_senders:
+                        # Send only the disposition, never echo a refused payload
+                        # or a provider error across an agent boundary.
+                        disposition = ('The provider refused your message. Its original was kept.'
+                                       if event.type == 'core_return' else
+                                       'The provider could not accept all of your message. The original was kept; part was omitted.')
+                        await asyncio.to_thread(core_rollout.return_notice, self._config.telegram_state_db_path,
+                                                event.notice_key, event.notice_senders, disposition)
+                    if event.type != 'core_return':
+                        await self._send_system_message(route=state.route, bot=bot, text=event.summary,
+                                                        disable_notification=False, key=event.notice_key)
                     continue
                 if isinstance(event, StatusEvent) and event.type == "queue_delivered":
                     submitted_callbacks.update(event.callback_ids)
@@ -15439,8 +15503,21 @@ class TelegramBot:
         if inbound_admitted and self._update_table is not None and _updates.delivering():
             # Slow normalization holds this topic only. No turn lock is held;
             # the poller and stops can still make progress while we wait.
+            warn_at = time.monotonic() + 30
+            delay = 0.1
             while (claim := self._update_table.route(route.chat_id, message_id)) is False:
-                await asyncio.sleep(0.1)
+                if delay >= 2:
+                    parts = self._update_table.orphan_before(route.chat_id, message_id, context.bot)
+                    if parts:
+                        self._replayed_updates[id(parts[0])] = parts
+                        context.application.update_queue.put_nowait(parts[0])
+                if time.monotonic() >= warn_at:
+                    await core_rollout.warning(self._config.telegram_state_db_path, 'ordered input waiting on predecessor')
+                    await self._send_system_message(route=route, bot=context.bot, text='waiting: earlier input is still being processed',
+                                                    disable_notification=True, key=f'ordered:{route.chat_id}:{message_id}')
+                    warn_at = time.monotonic() + 3600
+                await asyncio.sleep(delay)
+                delay = min(2, delay * 2)
             if claim is None:
                 return
         last_seen = self._last_inbound_message_id_by_route.get(route)
@@ -16455,6 +16532,7 @@ class TelegramBot:
             return await asyncio.to_thread(door.due)
         except core_door.DoorClosed as exc:
             logger.warning("[core] nothing is shown or started now: %s", exc)
+            await core_rollout.warning(self._config.telegram_state_db_path, 'core door unavailable; inputs retained')
             self._door_is_damaged(door)
             return {}
 
@@ -16466,9 +16544,8 @@ class TelegramBot:
             return  # not damaged, only out of reach for a moment
         if why == self._door_damage:
             return
-        self._door_damage = why
         logger.error("[core] ALERT: the door's database is damaged: %s", why)
-        self._alert_agents(
+        task = self._alert_agents(
             "The door's database is damaged; work in this folder stands still",
             f"The database that brings messages to agents ({door.home}/door.db) is damaged: {why}. "
             "Other folders can run. Telegram updates wait at Telegram until somebody mends this one by hand: "
@@ -16477,11 +16554,27 @@ class TelegramBot:
             "Nothing of that goes on by itself: please see to it that whoever still needs an answer gets one, and "
             "find out how it was damaged.",
             f"core-door:{why}")
+        def delivered(done):
+            if not done.cancelled() and done.exception() is None:
+                self._door_damage = why
+        task.add_done_callback(delivered)
 
     def _start_core(self, state: TelegramSessionState) -> None:
         if state.hook_state.stop_latched_at is not None or core_runner.alive(state.session_manager):
             return
-        task = asyncio.create_task(core_runner.start(state.session_manager))
+        if time.monotonic() < self._auto_delivery_backoff.get(state.route, (0, 0))[1]:
+            return
+
+        async def resume():
+            try:
+                await core_runner.start(state.session_manager)
+            except Exception:
+                self._record_auto_delivery_outcome(state.route, failed=True, core=True)
+                await core_rollout.warning(self._config.telegram_state_db_path, 'background core start failed', state.session_id)
+                raise
+            self._record_auto_delivery_outcome(state.route, failed=False)
+
+        task = asyncio.create_task(resume())
         self._background_delivery_tasks[state.route] = task
         self._detached_wake_tasks.add(task)
         task.add_done_callback(lambda done, route=state.route: self._on_background_delivery_done(route, done))
@@ -16569,17 +16662,18 @@ class TelegramBot:
                 self._record_auto_delivery_outcome(
                     state.route,
                     failed=raised or (isinstance(outcome, _RunOutcome) and outcome.failed),
+                    core=on_core or bool(getattr(outcome, 'waiting_for_core', False)),
                 )
 
-    def _record_auto_delivery_outcome(self, route: TelegramRoute, *, failed: bool) -> None:
+    def _record_auto_delivery_outcome(self, route: TelegramRoute, *, failed: bool, core: bool = False) -> None:
         """Exponential backoff for auto-delivery that keeps failing (vault-qjit)."""
         if not failed:
             self._auto_delivery_backoff.pop(route, None)
             return
         failures = self._auto_delivery_backoff.get(route, (0, 0.0))[0] + 1
         delay = min(
-            _AUTO_DELIVERY_BACKOFF_BASE_SECONDS * (2 ** (failures - 1)),
-            _AUTO_DELIVERY_BACKOFF_MAX_SECONDS,
+            (2 if core else _AUTO_DELIVERY_BACKOFF_BASE_SECONDS) * (2 ** min(failures - 1, 10)),
+            30 if core else _AUTO_DELIVERY_BACKOFF_MAX_SECONDS,
         )
         self._auto_delivery_backoff[route] = (failures, time.monotonic() + delay)
         logger.warning(
@@ -17695,6 +17789,10 @@ class TelegramBot:
             lines.append(f"Latest content preview: {preview}")
         return "\n".join(lines)
 
+    def _core_inbox(self, state):
+        return bool(self._update_table and _updates.delivering() and self._update_table.current_session(
+            state.route.chat_id, state.route.thread_id))
+
     def _queue_running_team_worker_notice(
         self,
         *,
@@ -18561,7 +18659,10 @@ class TelegramBot:
                 when = self._try_parse_rfc3339_timestamp(stamp)
                 if when is not None:
                     self._recent_inbox_wakes[wake_id] = when
-                    self._refresh_crash_snapshot("inbox_wake")
+                    if self._update_table and _updates.delivering():
+                        self._snapshot_after_stop()
+                    else:
+                        self._refresh_crash_snapshot("inbox_wake")
 
         # vault-5lko: name the sender's team when it differs from the
         # recipient's, so the recipient can reply. Display only; dedup above
@@ -18640,7 +18741,9 @@ class TelegramBot:
             if state is None:
                 return {"delivered": False, "reason": "recipient has no current route binding"}
             try:
-                queued = payload.get("_batch") or self._has_wake_worthy_queue(state)
+                # An idle core route needs the same durable inbox identity as
+                # a busy one, not the temporary id of a Telegram status marker.
+                queued = payload.get("_batch") or self._has_wake_worthy_queue(state) or self._core_inbox(state)
                 woken = not queued and await self._maybe_wake_route_inbox_target(
                     state=state,
                     team_name=team_name,
@@ -18726,7 +18829,7 @@ class TelegramBot:
 
         child_state = self._get_state(record.child_route, create=False)
         if child_state is not None and (
-            payload.get("_batch") or child_state.busy or self._has_wake_worthy_queue(child_state)
+            payload.get("_batch") or child_state.busy or self._has_wake_worthy_queue(child_state) or self._core_inbox(child_state)
             or child_state.hook_state.pause_queue_delivery
             or self._get_route_lock(child_state.route).locked()
         ):

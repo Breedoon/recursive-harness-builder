@@ -98,6 +98,8 @@ def as_message(item: QueuedMessage, chat: int | None, *, timer: str | None = Non
         id, sender = message_id("callback", item.callback_id), {"obs": "a child's task"}
     elif item.inbox_key:
         id, sender = message_id("inbox", *item.inbox_key), {"obs": f"{item.inbox_key[1]}'s inbox"}
+        if item.teammate:
+            sender.update(team=item.teammate[0], agent=item.teammate[1])
     else:
         id = message_id("obs", spare or os.urandom(16).hex())
         sender = {"person": "Telegram"} if item.direct_human else {"timer": timer} if timer else {"obs": "a notice"}
@@ -187,7 +189,21 @@ def back_to_today(session: str, state_db: Path | None = None, *, cwd: Path | Non
     if not old and (record.assignment or '').startswith('core:'):
         core_rollout.alarm(core_rollout.database(state_db), 'return pin unavailable', session, stop=False)
         raise DoorClosed('return pin unavailable; input retained')
-    unread = door().give_up(None, drained=automatic, path=path)
+    try:
+        unread = door().give_up(None, drained=automatic, path=path)
+    except core_door.ShellPending:
+        # Never signal by PID here. The core must first claim ownership and
+        # check the boot, lifetime barrier and per-command identity itself.
+        try:
+            rc = subprocess.run([record.cli_path, 'reconcile-shell', str(door().home / path)],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=15).returncode
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise DoorClosed('shell recovery unavailable; deferring withdrawal') from exc
+        if rc == 3:
+            core_rollout.alarm(core_rollout.database(state_db), 'shell cleanup uncertain', session, stop=False)
+        elif rc:
+            raise DoorClosed('shell recovery busy; deferring withdrawal')
+        unread = door().give_up(None, drained=automatic, path=path)
     runtime = cli_runtime.runtime_id_for_path(old, db_path=db) if old else cli_runtime.BUNDLED_RUNTIME
     cli_runtime.put_record(db, session, runtime, old, reason='taken back from the core',
                            assignment='percentage' if old else 'unselected', percentage=canary.percentage)
@@ -195,7 +211,7 @@ def back_to_today(session: str, state_db: Path | None = None, *, cwd: Path | Non
         saved = cli_runtime.get_record(db, session)
         if not saved or saved.cli_path != old:
             core_rollout.alarm(core_rollout.database(state_db), 'return to previous program not recorded', session)
-            raise RuntimeError('cannot confirm runtime withdrawal; not launching another owner')
+            raise DoorClosed('cannot confirm runtime withdrawal; input retained')
     return unread
 
 
@@ -309,6 +325,7 @@ class CoreRunner:
         self._route = (_bot_id(session_manager), chat, topic or 0) if chat is not None else None
         self._source_id = source_id
         self._sessions = session_manager
+        self._selection = getattr(session_manager, '_pending_cli_runtime', None)
         self._hooks = hook_state
         self._core = core
         self._chat = chat
@@ -342,15 +359,24 @@ class CoreRunner:
             return [item for item in self._pending if item is not self._trigger]
         return self._pending
 
-    async def prepare(self) -> None:
+    async def _warn(self, reason):
+        await core_rollout.warning(self._sessions.config.telegram_state_db_path, reason, self._sessions.session_id)
+
+    async def prepare(self, waiting=None) -> None:
         """Knows the agent before anything else: a new one gets its id here."""
+        notified = False
         while True:
             try:
                 return await self._prepare()
             except DoorClosed as exc:
-                logger.warning("[core] waiting session=%s: %s", self._sessions.session_id, exc)
                 if self._hooks.interrupt_requested:
                     raise
+                if not notified:
+                    logger.warning("[core] waiting session=%s: %s", self._sessions.session_id, exc)
+                    await self._warn('core preparation waiting')
+                    if waiting:
+                        await waiting(f'waiting: {exc}')
+                    notified = True
                 await asyncio.sleep(2)
 
     async def _prepare(self) -> None:
@@ -363,8 +389,13 @@ class CoreRunner:
             from obs_agent import cli_runtime
             db = cli_runtime.runtime_db_path(sessions.config.telegram_state_db_path)
             record = await asyncio.to_thread(cli_runtime.get_record, db, sessions.session_id)
+            if not record and self._selection and self._selection.cli_path == self._core:
+                # A fresh allocation is private until the first transfer. Retry
+                # its original draw rather than assigning a different binary.
+                await asyncio.to_thread(cli_runtime.put_selection, db, sessions.session_id, self._selection)
+                record = await asyncio.to_thread(cli_runtime.get_record, db, sessions.session_id)
             if not record or record.cli_path != self._core or record.assignment != sessions.core_assignment:
-                raise RuntimeError('core assignment not durable; refusing to leave input in an untracked door')
+                raise DoorClosed('core assignment not durable; retaining input until the record can be verified')
         path = Door.path_of(cwd, sessions.session_id)
         file = door().home / path
         if file.exists() and not core_door.is_core_file(file):
@@ -405,6 +436,7 @@ class CoreRunner:
     async def run(self, text: str) -> AsyncIterator[Any]:
         """Leaves the messages and follows the agent until nothing waits or is open. Without a text of
         its own and without messages it only follows."""
+        waits = None
         while True:
             try:
                 await self._leave(text)
@@ -415,7 +447,10 @@ class CoreRunner:
                     yield ResponseEndEvent()
                     yield DoneEvent()
                     return
-                yield StatusEvent("status", f"waiting: {exc}")
+                if waits != str(exc):
+                    waits = str(exc)
+                    await self._warn('core input transfer waiting')
+                    yield StatusEvent("status", f"waiting: {exc}")
                 await asyncio.sleep(2)
         if self._new_path and not await asyncio.to_thread(door().agent, self._new_path):
             # The snapshot preceded the transfer. Nothing to follow yet;
@@ -451,14 +486,16 @@ class CoreRunner:
                 if waits != str(exc):
                     waits = str(exc)
                     logger.warning("[core] waiting agent=%s: %s", self._agent, exc)
+                    await self._warn('core reader waiting; check door and file')
                     yield StatusEvent("status", f"waiting: {exc}")
-                await self._pause(2)
+                await asyncio.sleep(2)
                 continue
             if watch:
                 if new.rows or now.ended:
                     await asyncio.to_thread(watch.rows, door().home, self._agent, now, new.rows)
                 if watch.stalled(now, self._starts >= MOST_STARTS):
-                    await asyncio.to_thread(core_rollout.alarm, watch.path, 'no progress and no visible wait', self._agent)
+                    await asyncio.to_thread(core_rollout.alarm, watch.path, 'no progress or repeated failed starts', self._agent,
+                                            stop=not watch.waiting or self._starts >= MOST_STARTS)
                     watch.reported = True
             # Report the last disposition only at completion. Setting OBS's
             # interrupt hook mid-run would also stop the next input's tools.
@@ -506,9 +543,10 @@ class CoreRunner:
                 await asyncio.to_thread(door().shown, self._agent, *noted, over)
             while not self._said.empty():
                 detail = self._said.get_nowait()
-                if watch and detail.removeprefix('waiting: ').strip():
-                    watch.waiting = True
-                yield StatusEvent("status", detail)
+                if detail != waits:
+                    waits = detail
+                    await self._warn('core reports a wait; check storage, guards and provider')
+                    yield StatusEvent("status", detail)
             if done:
                 if watch:
                     await asyncio.to_thread(watch.finish, door(), self._agent, now.path, self._accepted)
@@ -675,7 +713,9 @@ class CoreRunner:
         elif kind == "user":
             yield TurnEndEvent(jsonl_uuid=row.get("uuid"), message_role="user", has_text=False)
         elif kind == 'obs-state' and row.get('state') == 'continued' and row.get('notice'):
-            yield StatusEvent('core_notice', row['notice'], notice_key=f"notice:{self._agent}:{row['in']}")
+            senders = await asyncio.to_thread(door().senders, self._agent, row.get('affected', []))
+            yield StatusEvent('core_notice', row['notice'], notice_key=f"notice:{self._agent}:{row['in']}",
+                              notice_senders=senders)
         elif kind == "obs-state" and row.get("state") == "waiting":
             yield StatusEvent("status", f"waiting: {row.get('why') or 'no reason given'}")
         elif kind == "obs-alert":
@@ -686,6 +726,10 @@ class CoreRunner:
         why = next((e["why"] for e in ended if e["why"]), None)
         if "failed" in hows:
             failed_id = next(e['id'] for e in ended if e['goes'] != 'work' and e['how'] == 'failed')
+            senders = await asyncio.to_thread(door().senders, self._agent, [e['id'] for e in ended if e['how'] == 'failed'])
+            if senders:
+                yield StatusEvent('core_return', why or 'the turn failed', notice_key=f'failed:{self._agent}:{failed_id}',
+                                  notice_senders=senders)
             yield TurnEndEvent(is_error=True, error_key=f'error:{self._agent}:{failed_id}',
                                error_text=f"error: {why or 'the turn failed'}")
         if "nothing" in hows:

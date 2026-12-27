@@ -42,6 +42,8 @@ def store(path):
             CREATE TABLE IF NOT EXISTS alarms(id INTEGER PRIMARY KEY, at REAL, reason TEXT,
                 session TEXT, stop INTEGER, sent INTEGER DEFAULT 0, cleared INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS previous(session TEXT PRIMARY KEY, model TEXT, at REAL, id TEXT, tokens INTEGER, cached INTEGER);
+            CREATE TABLE IF NOT EXISTS returns(key TEXT, team TEXT, agent TEXT, at REAL, text TEXT, sent INTEGER DEFAULT 0,
+                PRIMARY KEY(key, team, agent));
         ''')
         db.execute('BEGIN IMMEDIATE')
         yield db
@@ -62,6 +64,14 @@ def alarm(path, reason, session='', *, stop=True):
         _alarm(db, reason, session, stop)
 
 
+async def warning(state, reason, session=''):
+    # A full disk must not make reporting the fault consume the input.
+    try:
+        await asyncio.to_thread(alarm, database(state), reason, session or '', stop=False)
+    except (sqlite3.Error, OSError):
+        log.exception('Core alarm storage failed: %s session=%s', reason, session)
+
+
 def paused(path):
     if not path.exists():
         return False
@@ -69,22 +79,40 @@ def paused(path):
         return bool(db.execute('SELECT 1 FROM alarms WHERE stop AND NOT cleared').fetchone())
 
 
+def return_notice(state, key, senders, text):
+    with store(database(state)) as db:
+        db.executemany('INSERT OR IGNORE INTO returns(key,team,agent,at,text) VALUES(?,?,?,?,?)',
+                       [(key, team, agent, time.time(), text) for team, agent in senders])
+
+
 def _pending(path):
     if not path.exists():
         return []
     with contextlib.closing(sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True)) as db:
         rows = db.execute('SELECT id,at,reason,session,stop FROM alarms WHERE NOT sent ORDER BY id LIMIT 8').fetchall()
+        notices = []
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='returns'").fetchone():
+            for n, team, agent, at, text in db.execute('SELECT rowid,team,agent,at,text FROM returns WHERE NOT sent'):
+                sender = {'team': team, 'agent': agent}
+                notices.append((sender, sender, -n, at, text, '', False))
     if not rows:
-        return []
-    routes = json.loads(Path(os.environ.get('OBS_ALERT_ROUTES', '/workspace/runtime/state/alert-routes.json')).read_bytes())
-    owners = routes.get('routes', {})
-    owner = owners.get('core-rollout') or owners.get('cache-health') or routes['trunk']
-    return [(owner, routes['trunk'], *row) for row in rows]
+        return notices
+    try:
+        routes = json.loads(Path(os.environ.get('OBS_ALERT_ROUTES', '/workspace/runtime/state/alert-routes.json')).read_bytes())
+        owners = routes.get('routes', {})
+        owner = owners.get('core-rollout') or owners.get('cache-health') or routes['trunk']
+        return notices + [(owner, routes['trunk'], *row) for row in rows]
+    except (OSError, ValueError, KeyError, AttributeError):
+        log.exception('No rollout alarm route; will retry')
+        return notices
 
 
 def _sent(path, n):
     with store(path) as db:
-        db.execute('UPDATE alarms SET sent=1 WHERE id=?', (n,))
+        if n < 0:
+            db.execute('UPDATE returns SET sent=1 WHERE rowid=?', (-n,))
+        else:
+            db.execute('UPDATE alarms SET sent=1 WHERE id=?', (n,))
 
 
 async def deliver(state, route_status, notify):
@@ -97,6 +125,8 @@ async def deliver(state, route_status, notify):
             summary = 'Core rollout stopped' if stop else 'Core rollout warning'
             detail = 'New conversations use the previous binary. ' if stop else ''
             text = f'{summary}: {reason}. {detail}Session: {session or "n/a"}. See Moving agents, alarm {n}.'
+            if n < 0:
+                summary, text = 'Message delivery notice', reason
             stamp = datetime.fromtimestamp(at, timezone.utc).isoformat()
             for owner in ([primary] if primary == trunk else [primary, trunk]):
                 if not isinstance(owner, dict) or not owner.get('team') or not owner.get('agent'):
@@ -119,6 +149,10 @@ async def deliver(state, route_status, notify):
                 if result and result.get('delivered'):
                     await asyncio.to_thread(_sent, path, n)
                     break
+            else:
+                log.error('Core notice %s has no reachable destination; will retry', n)
+                if n < 0:
+                    await warning(state, 'cannot deliver notice to original sender')
     except Exception:
         log.exception('Could not deliver core rollout alarm; will retry')
 
@@ -386,7 +420,7 @@ class Watch:
     def stalled(self, now, exhausted=False):
         # Longer than the core's longest silent stream timeout. A process
         # that repeatedly dies cannot still be in a visible network wait.
-        silent = not self.waiting and time.monotonic() - self.since > 960
+        silent = time.monotonic() - self.since > 960
         return now.open and not self.reported and not now.held and (silent or (exhausted and not now.runs))
 
 

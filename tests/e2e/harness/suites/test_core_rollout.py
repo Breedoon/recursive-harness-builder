@@ -437,6 +437,8 @@ standing.held = 'waiting on a real hold'
 assert not watch.stalled(standing)
 standing.held = None
 watch.waiting = True
+assert watch.stalled(standing)  # a stale explanation cannot hide a stuck process forever
+watch.since = time.monotonic()
 assert not watch.stalled(standing)
 assert watch.stalled(standing, exhausted=True)
 door.step(lambda db: db.execute("UPDATE message SET state='over',how='stopped',shown=1 WHERE id=?", (late,)))

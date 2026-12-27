@@ -36,6 +36,7 @@ class StatusEvent:
     teammates: tuple[tuple[str, str, str], ...] = ()
     callback_ids: tuple[str, ...] = ()
     notice_key: str | None = None
+    notice_senders: tuple[tuple[str, str], ...] = ()
 
     def to_sse(self) -> str:
         """Serialize to SSE wire format.

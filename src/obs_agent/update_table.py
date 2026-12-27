@@ -133,6 +133,9 @@ class UpdateTable:
         self._path = Path(path)
         self._bot = bot_id
         self.owner = os.urandom(16).hex()
+        if Path('/proc/self/stat').exists():
+            birth = Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19]
+            self.owner = f'{os.getpid()}:{birth}:{self.owner}'
         self._on_trouble = on_trouble
         self._conn: sqlite3.Connection | None = None
         self._inode: tuple[int, int] | None = None
@@ -292,6 +295,36 @@ class UpdateTable:
             db.execute('COMMIT')
             return claimed
         return self._run('routing input', work, False)
+
+    def orphan_before(self, chat: int, lead: int, bot):
+        """A second dispatcher may predate the first one's last poll. Recover
+        a whole group only after its owning process has demonstrably ended."""
+        from telegram import Update
+        from obs_agent.core_door import process_runs
+
+        def recover(db):
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute(f'''SELECT {_LEAD},json_extract(raw,'$.obs_owner') FROM telegram
+                    WHERE bot=? AND chat=? AND state!='done' AND why IN ('normalizing','transcribing','routed')
+                      AND topic IS (SELECT topic FROM telegram WHERE bot=? AND chat=? AND message=?)
+                      AND rowid < (SELECT rowid FROM telegram WHERE bot=? AND chat=? AND message=?)
+                    ORDER BY rowid LIMIT 1''', (self._bot, chat, self._bot, chat, lead, self._bot, chat, lead)).fetchone()
+                if not row or not row[1] or row[1] == self.owner:
+                    return []
+                parts = row[1].split(':')
+                if len(parts) != 3 or process_runs(int(parts[0]), int(parts[1])):
+                    return []
+                group = db.execute(f'''SELECT id,raw FROM telegram WHERE bot=? AND chat=?
+                    AND state!='done' AND {_LEAD}=? ORDER BY rowid''', (self._bot, chat, row[0])).fetchall()
+                raw = [json.loads(part[1]) for part in group]
+                if not all(item.get('obs_owner') == row[1] for item in raw):
+                    return []
+                updates = [Update.de_json(item, bot) for item in raw]
+                db.executemany("UPDATE telegram SET why='normalizing',raw=json_set(raw,'$.obs_owner',?) WHERE bot=? AND id=?",
+                               [(self.owner, self._bot, part[0]) for part in group])
+                return updates
+        return self._run('recovering predecessor', recover, [])
 
     def _write(self, sql: str, args: Iterable) -> bool:
         args = tuple(args)

@@ -448,7 +448,7 @@ class TelegramInboundNormalizer:
                     and kept.stat().st_size == spec.size_bytes):
                 stored_path = kept
             else:
-                telegram_file = await spec.source.get_file()
+                telegram_file = await asyncio.wait_for(spec.source.get_file(), timeout=60)
                 stored_path = await self._download_file(telegram_file, dest_dir, spec)
         except Exception as exc:
             detail = _normalize_whitespace(str(exc)) or type(exc).__name__
@@ -533,7 +533,7 @@ class TelegramInboundNormalizer:
         )
         sanitized_name = self._sanitize_filename(spec.original_filename, suffix=suffix)
         stored_path = dest_dir / sanitized_name
-        await telegram_file.download_to_drive(custom_path=stored_path)
+        await asyncio.wait_for(telegram_file.download_to_drive(custom_path=stored_path), timeout=120)
         return stored_path
 
     async def _run_transcription(
