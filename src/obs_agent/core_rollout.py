@@ -362,6 +362,10 @@ class Watch:
                 self.calls -= {b.get('tool_use_id') for b in content if isinstance(b, dict)} if isinstance(content, list) else set()
             if kind == 'obs-state' and row.get('call'):
                 self.calls.add(row['call'])
+            if kind == 'obs-tool-child' and row.get('status') != 'started':
+                self.calls.discard(row.get('id'))
+            if kind == 'obs-turn':
+                self.calls.clear()
             if kind == 'obs-usage':
                 metered.add(row['requestId'])
             if kind == 'obs-usage' or (kind == 'assistant' and row.get('requestId') not in metered):
@@ -377,7 +381,7 @@ class Watch:
                       'a tool of OBS is far past its time' if row.get('call') else
                       'the provider refuses every request of an agent; input kept' if row.get('affected') else
                       'core reported a fault', Path(file).stem, stop=False)
-            if kind in ('obs-state', 'obs-tool', 'user', 'assistant', 'obs-request', 'obs-turn'):
+            if kind in ('obs-state', 'obs-tool', 'obs-tool-child', 'user', 'assistant', 'obs-request', 'obs-turn'):
                 self.waiting = row.get('state') == 'waiting' and bool(row.get('why'))
                 self.since = time.monotonic()
         for session, rows in usage.items():
