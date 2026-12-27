@@ -1124,7 +1124,11 @@ class SessionManager:
         """Create and connect a new SDK client with bounded retries."""
         from obs_agent.config import is_claude_model
 
-        if options.resume:
+        from obs_agent.core_door import is_core_binary
+
+        # Only the legacy reader needs parent overlays. The core owns its
+        # replay and must open the file first to recover a fenced write.
+        if options.resume and not is_core_binary(options.cli_path):
             from obs_agent.jsonl_health import analyze_session_jsonl
             from obs_agent.jsonl_replay import prepare_session_replay
 

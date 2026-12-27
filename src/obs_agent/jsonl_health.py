@@ -424,7 +424,8 @@ def analyze_jsonl_path(
             if cached is not None:
                 _analysis_cache.move_to_end(key)
                 return cached
-    health = _analyze_jsonl_path_uncached(path=path, session_id=session_id, branch_uuid=branch_uuid)
+    health = _analyze_jsonl_path_uncached(path=path, session_id=session_id, branch_uuid=branch_uuid,
+                                          core_running=core_running)
     if core_running:
         # The new core goes on from any row by itself (an open call gets a stand-in result), so
         # nothing in its file is cut or recovered for it (obs-137).
@@ -445,7 +446,7 @@ def analyze_jsonl_path(
 
 
 def _analyze_jsonl_path_uncached(
-    *, path: Path, session_id: str | None = None, branch_uuid: str | None = None,
+    *, path: Path, session_id: str | None, branch_uuid: str | None, core_running: bool,
 ) -> JsonlSessionHealth:
     entries: list[_ParsedEntry] = []
     by_uuid: dict[str, _ParsedEntry] = {}
@@ -455,8 +456,12 @@ def _analyze_jsonl_path_uncached(
         for line_no, line in enumerate(handle, 1):
             # Temporary EOF can split a growing row (even a UTF-8 character).
             # Never read its continuation and descendants as separate rows in
-            # this snapshot. Still accept a complete final row without a newline.
+            # this snapshot. Only legacy accepts a final row without a newline.
             final = not line.endswith(b"\n")
+            if core_running and (final or not line.startswith(b"{")):
+                # Even valid rows after a pending batch's first brace aren't
+                # committed yet. Never offer one as a reply or fork target.
+                break
             try:
                 raw = line.rstrip(b"\r\n").decode("utf-8")
             except UnicodeDecodeError:
